@@ -2,3 +2,9 @@
 resolver = "2"
 members = ["firmware-rs/device", "firmware-rs/protocol", "firmware-rs/vault-core"]
 
+[patch.crates-io]
+# esp-nvs 0.6.3's ESP-HAL 1.0.0 semver range excludes the prerelease used by
+# the matching bare-metal Embassy stack, so the local manifests pin that set.
+esp-nvs = { path = "firmware-rs/vendor/esp-nvs" }
+esp-storage = { path = "firmware-rs/vendor/esp-storage" }
+
