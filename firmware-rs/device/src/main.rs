@@ -1,0 +1,149 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use embassy_executor::Spawner;
+use esp_hal::timer::timg::TimerGroup;
+
+#[cfg(all(
+    feature = "passkey-store",
+    any(feature = "chip-s2", feature = "chip-s3")
+))]
+mod cbor;
+mod commands;
+#[cfg(all(
+    feature = "passkey-store",
+    any(feature = "chip-s2", feature = "chip-s3")
+))]
+mod ctap;
+#[cfg(all(
+    feature = "passkey-store",
+    any(feature = "chip-s2", feature = "chip-s3")
+))]
+mod ctaphid;
+#[cfg(all(
+    feature = "passkey-store",
+    any(feature = "chip-s2", feature = "chip-s3")
+))]
+mod fido_crypto;
+#[cfg(all(
+    feature = "passkey-store",
+    any(feature = "chip-s2", feature = "chip-s3")
+))]
+mod resident;
+mod storage;
+#[cfg(any(
+    feature = "chip-s2",
+    all(feature = "chip-s3", feature = "passkey-store")
+))]
+mod usb_cdc;
+
+#[cfg(not(any(
+    feature = "chip-c3",
+    feature = "chip-s2",
+    feature = "chip-s3",
+    feature = "chip-c6"
+)))]
+compile_error!("select exactly one chip feature: chip-c3, chip-s2, chip-s3, or chip-c6");
+
+#[cfg(any(
+    all(feature = "chip-c3", feature = "chip-s2"),
+    all(feature = "chip-c3", feature = "chip-s3"),
+    all(feature = "chip-c3", feature = "chip-c6"),
+    all(feature = "chip-s2", feature = "chip-s3"),
+    all(feature = "chip-s2", feature = "chip-c6"),
+    all(feature = "chip-s3", feature = "chip-c6"),
+))]
+compile_error!("select exactly one chip feature");
+
+use esp_backtrace as _;
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+#[esp_hal_embassy::main]
+async fn main(_spawner: Spawner) {
+    let peripherals = esp_hal::init(esp_hal::Config::default());
+    let timers = TimerGroup::new(peripherals.TIMG0);
+
+    // NVS page indexes and the decrypted Vault container use alloc collections.
+    // Keep the heap bounded so the firmware can still run without an RTOS heap.
+    esp_alloc::heap_allocator!(size: 224 * 1024);
+
+    // This thread-mode Embassy executor and timer driver run directly on the
+    // chip. No FreeRTOS/esp-rtos scheduler is started here.
+    esp_hal_embassy::init(timers.timer0);
+
+    let store =
+        storage::PersistentStore::open(esp_storage::FlashStorage::new()).ok();
+    use esp_hal::gpio::{Input, InputConfig, Pull};
+    #[cfg(feature = "chip-s3")]
+    let boot_button = Input::new(
+        peripherals.GPIO0,
+        InputConfig::default().with_pull(Pull::Up),
+    );
+    #[cfg(not(feature = "chip-s3"))]
+    let boot_button = Input::new(
+        peripherals.GPIO9,
+        InputConfig::default().with_pull(Pull::Up),
+    );
+    #[cfg(all(feature = "passkey-store", not(feature = "chip-s3")))]
+    let passkey_button = Some(Input::new(
+        peripherals.GPIO0,
+        InputConfig::default().with_pull(Pull::Up),
+    ));
+    #[cfg(any(not(feature = "passkey-store"), feature = "chip-s3"))]
+    let passkey_button = None;
+    let mut commands = commands::DeviceCommands::new(store, boot_button, passkey_button);
+    #[cfg(feature = "passkey-store")]
+    if commands.initialize_passkeys().is_err() {
+        // Keep the app link available to report storage errors through status.
+    }
+
+    #[cfg(any(
+        feature = "chip-c3",
+        feature = "chip-c6",
+        all(feature = "chip-s3", not(feature = "passkey-store"))
+    ))]
+    {
+        use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
+        let (mut rx, mut tx) = UsbSerialJtag::new(peripherals.USB_DEVICE)
+            .into_async()
+            .split();
+        let _ = espcrypt_protocol::serve_lines::<40_960, 12_288, _, _, _>(
+            &mut rx,
+            &mut tx,
+            &mut commands,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "chip-s2", feature = "passkey-store"))]
+    usb_cdc::serve_composite(
+        peripherals.USB_FS,
+        peripherals.GPIO20,
+        peripherals.GPIO19,
+        &mut commands,
+    )
+    .await;
+
+    #[cfg(all(feature = "chip-s2", not(feature = "passkey-store")))]
+    usb_cdc::serve(
+        peripherals.USB_FS,
+        peripherals.GPIO20,
+        peripherals.GPIO19,
+        &mut commands,
+    )
+    .await;
+
+    #[cfg(all(feature = "chip-s3", feature = "passkey-store"))]
+    usb_cdc::serve_composite(
+        peripherals.USB_FS,
+        peripherals.GPIO20,
+        peripherals.GPIO19,
+        &mut commands,
+    )
+    .await;
+
+    core::future::pending::<()>().await;
+}
