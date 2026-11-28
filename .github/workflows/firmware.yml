@@ -40,6 +40,20 @@ jobs:
           else
             espsecure.py generate_signing_key --version 2 --scheme rsa3072 espcrypt/secure_boot_signing_key.pem
           fi
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            fingerprint=$(openssl rsa -in espcrypt/secure_boot_signing_key.pem -modulus -noout 2>/dev/null | sed 's/^Modulus=//' | xxd -r -p | sha256sum | cut -d' ' -f1)
+            if [ "$fingerprint" != a261f6bce5e8dcdc8670e8e285275934b342c535d43ac66b2fac88d2faf8d1fd ]; then
+              echo "::error::FIRMWARE_SIGNING_KEY does not match the key pinned by the manager app"; exit 1
+            fi
+          fi
+      - name: Install Rust Xtensa toolchain
+        uses: esp-rs/xtensa-toolchain@v1
+        with:
+          buildtargets: esp32s2,esp32s3
+          version: latest
+      - name: Install espflash
+        shell: bash
+        run: cargo install espflash --locked
       - name: Build
         shell: bash
         env:
@@ -50,6 +64,14 @@ jobs:
           python esp32-passkey/build.py
           mkdir -p out
           cp espcrypt/dist/esp32*-vault*-*.bin esp32-passkey/dist/*.bin out/
+      - name: Build and package Embassy firmware
+        shell: bash
+        env:
+          FIRMWARE_VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          . $IDF_PATH/export.sh >/dev/null
+          rustup component add rust-src --toolchain esp
+          python firmware-rs/package.py
       - name: Check signatures
         shell: bash
         run: |
