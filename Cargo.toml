@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["firmware-rs/protocol", "firmware-rs/vault-core"]
+
