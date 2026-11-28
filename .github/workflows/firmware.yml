@@ -42,7 +42,7 @@ jobs:
           fi
           if [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
             fingerprint=$(openssl rsa -in espcrypt/secure_boot_signing_key.pem -modulus -noout 2>/dev/null | sed 's/^Modulus=//' | xxd -r -p | sha256sum | cut -d' ' -f1)
-            if [ "$fingerprint" != a261f6bce5e8dcdc8670e8e285275934b342c535d43ac66b2fac88d2faf8d1fd ]; then
+            if [ "$fingerprint" != f7e7305c8a6c183a6c964dcbf19de709212fa02e5b38bb04558983baa01f4e56 ]; then
               echo "::error::FIRMWARE_SIGNING_KEY does not match the key pinned by the manager app"; exit 1
             fi
           fi
@@ -60,10 +60,8 @@ jobs:
           FIRMWARE_VERSION: ${{ steps.v.outputs.version }}
         run: |
           . $IDF_PATH/export.sh >/dev/null
-          python espcrypt/build.py
-          python esp32-passkey/build.py
           mkdir -p out
-          cp espcrypt/dist/esp32*-vault*-*.bin esp32-passkey/dist/*.bin out/
+          python bootloader/build.py
       - name: Build and package Embassy firmware
         shell: bash
         env:
