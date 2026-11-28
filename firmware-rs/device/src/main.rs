@@ -6,6 +6,11 @@ extern crate alloc;
 use embassy_executor::Spawner;
 use esp_hal::timer::timg::TimerGroup;
 
+#[cfg(feature = "chip-s2")]
+#[unsafe(link_section = ".dram2_uninit")]
+static mut S2_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 128 * 1024]> =
+    core::mem::MaybeUninit::uninit();
+
 #[cfg(all(
     feature = "passkey-store",
     any(feature = "chip-s2", feature = "chip-s3")
@@ -64,7 +69,7 @@ esp_bootloader_esp_idf::esp_app_desc!(
         Some(version) => version,
         None => env!("CARGO_PKG_VERSION"),
     },
-    env!("CARGO_PKG_NAME"),
+    "espcrypt",
     esp_bootloader_esp_idf::BUILD_TIME,
     esp_bootloader_esp_idf::BUILD_DATE,
     esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
@@ -79,12 +84,20 @@ async fn main(_spawner: Spawner) {
     let peripherals = esp_hal::init(esp_hal::Config::default());
     let timers = TimerGroup::new(peripherals.TIMG0);
 
-    // NVS page indexes and the decrypted Vault container use alloc collections.
-    // Keep the heap bounded so the firmware can still run without an RTOS heap.
+    #[cfg(feature = "chip-s2")]
+    {
+        esp_alloc::heap_allocator!(size: 96 * 1024);
+        unsafe {
+            esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+                core::ptr::addr_of_mut!(S2_RECLAIMED_HEAP).cast::<u8>(),
+                128 * 1024,
+                esp_alloc::MemoryCapability::Internal.into(),
+            ));
+        }
+    }
+    #[cfg(not(feature = "chip-s2"))]
     esp_alloc::heap_allocator!(size: 224 * 1024);
 
-    // This thread-mode Embassy executor and timer driver run directly on the
-    // chip. No FreeRTOS/esp-rtos scheduler is started here.
     esp_hal_embassy::init(timers.timer0);
 
     let store = storage::PersistentStore::open(esp_storage::FlashStorage::new()).ok();
@@ -110,7 +123,6 @@ async fn main(_spawner: Spawner) {
         commands::DeviceCommands::new(peripherals.RNG, store, boot_button, passkey_button);
     #[cfg(feature = "passkey-store")]
     if commands.initialize_passkeys().is_err() {
-        // Keep the app link available to report storage errors through status.
     }
 
     #[cfg(any(
