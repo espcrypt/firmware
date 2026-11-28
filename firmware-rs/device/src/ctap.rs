@@ -368,7 +368,7 @@ impl Ctap {
         if !has_es256 {
             return CTAP_UNSUPPORTED_ALGORITHM;
         }
-        let mut flags = 0x01 | 0x40; // UP | AT
+        let mut flags = 0x01 | 0x40;
         if let Some(auth) = pin_auth {
             if pin_protocol != 1 {
                 return CTAP_PIN_AUTH_INVALID;
@@ -380,7 +380,7 @@ impl Ctap {
             if auth.len() != 16 || !constant_time_equal(&expected[..16], auth) {
                 return CTAP_PIN_AUTH_INVALID;
             }
-            flags |= 0x04; // UV
+            flags |= 0x04;
         } else {
             if uv_requested {
                 return CTAP_UNSUPPORTED_OPTION;
