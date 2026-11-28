@@ -76,7 +76,7 @@ jobs:
         run: |
           . $IDF_PATH/export.sh >/dev/null
           for f in out/*-ota.bin; do
-            espsecure.py verify_signature --version 2 --keyfile espcrypt/secure_boot_signing_key.pem "$f"
+            espsecure.py verify_signature --version 2 --keyfile keys/firmware-signing-key.pem "$f"
           done
           rm -f keys/firmware-signing-key.pem
           cd out && sha256sum *.bin > SHA256SUMS && cat SHA256SUMS
