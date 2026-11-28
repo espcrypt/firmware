@@ -70,7 +70,7 @@ jobs:
         run: |
           . $IDF_PATH/export.sh >/dev/null
           rustup component add rust-src --toolchain esp
-          python firmware-rs/package.py
+          python package.py
       - name: Check signatures
         shell: bash
         run: |
