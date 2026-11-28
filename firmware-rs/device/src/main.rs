@@ -74,8 +74,7 @@ async fn main(_spawner: Spawner) {
     // chip. No FreeRTOS/esp-rtos scheduler is started here.
     esp_hal_embassy::init(timers.timer0);
 
-    let store =
-        storage::PersistentStore::open(esp_storage::FlashStorage::new()).ok();
+    let store = storage::PersistentStore::open(esp_storage::FlashStorage::new()).ok();
     use esp_hal::gpio::{Input, InputConfig, Pull};
     #[cfg(feature = "chip-s3")]
     let boot_button = Input::new(
@@ -94,7 +93,8 @@ async fn main(_spawner: Spawner) {
     ));
     #[cfg(any(not(feature = "passkey-store"), feature = "chip-s3"))]
     let passkey_button = None;
-    let mut commands = commands::DeviceCommands::new(store, boot_button, passkey_button);
+    let mut commands =
+        commands::DeviceCommands::new(peripherals.RNG, store, boot_button, passkey_button);
     #[cfg(feature = "passkey-store")]
     if commands.initialize_passkeys().is_err() {
         // Keep the app link available to report storage errors through status.
@@ -120,7 +120,7 @@ async fn main(_spawner: Spawner) {
 
     #[cfg(all(feature = "chip-s2", feature = "passkey-store"))]
     usb_cdc::serve_composite(
-        peripherals.USB_FS,
+        peripherals.USB0,
         peripherals.GPIO20,
         peripherals.GPIO19,
         &mut commands,
@@ -129,7 +129,7 @@ async fn main(_spawner: Spawner) {
 
     #[cfg(all(feature = "chip-s2", not(feature = "passkey-store")))]
     usb_cdc::serve(
-        peripherals.USB_FS,
+        peripherals.USB0,
         peripherals.GPIO20,
         peripherals.GPIO19,
         &mut commands,
@@ -138,7 +138,7 @@ async fn main(_spawner: Spawner) {
 
     #[cfg(all(feature = "chip-s3", feature = "passkey-store"))]
     usb_cdc::serve_composite(
-        peripherals.USB_FS,
+        peripherals.USB0,
         peripherals.GPIO20,
         peripherals.GPIO19,
         &mut commands,
