@@ -736,7 +736,7 @@ impl Ctap {
 
     fn write_assertion<T: Platform>(
         writer: &mut Writer,
-        credential_id: &[u8; 33],
+        credential_id: &[u8],
         rp_id_hash: &[u8; 32],
         client_data_hash: &[u8; 32],
         flags: u8,
