@@ -22,7 +22,9 @@ const RADIO_WIFI_MIRROR: u32 = 1 << 1;
 pub struct DeviceRng(Rng);
 
 impl DeviceRng {
-    fn new() -> Self { Self(Rng::new()) }
+    fn new(peripheral: esp_hal::peripherals::RNG<'_>) -> Self {
+        Self(Rng::new(peripheral))
+    }
     fn fill_random(&mut self, out: &mut [u8]) {
         for chunk in out.chunks_mut(4) {
             let bytes = self.0.random().to_le_bytes();
@@ -70,12 +72,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
         ))]
-        let mut rng = DeviceRng::new();
+        let mut rng = DeviceRng::new(rng_peripheral);
         #[cfg(not(all(
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
         )))]
-        let rng = DeviceRng::new();
+        let rng = DeviceRng::new(rng_peripheral);
         #[cfg(all(
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
@@ -404,7 +406,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .unwrap_or(0);
         let credentials = resident_count(store);
         let stats = store.entry_counts().unwrap_or_default();
-        let mac = esp_hal::soc::efuse::Efuse::mac_address();
+        let mac = esp_hal::efuse::Efuse::mac_address();
         let device_id = alloc::format!(
             "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
             mac[0],
@@ -1181,7 +1183,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         let kid = hex_lower(&client[..8]);
         let key_base64 = STANDARD.encode(&client[8..40]);
-        let mac = esp_hal::soc::efuse::Efuse::mac_address();
+        let mac = esp_hal::efuse::Efuse::mac_address();
         let device_id = alloc::format!(
             "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
             mac[0],
@@ -1279,7 +1281,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 blob.fill(0);
             }
         }
-        let mac = esp_hal::soc::efuse::Efuse::mac_address();
+        let mac = esp_hal::efuse::Efuse::mac_address();
         let device_id = alloc::format!(
             "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
             mac[0],
