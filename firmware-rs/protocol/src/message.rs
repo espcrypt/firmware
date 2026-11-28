@@ -1,0 +1,148 @@
+use alloc::{borrow::Cow, string::String};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Request<'a> {
+    pub id: Option<u64>,
+    #[serde(borrow)]
+    pub command: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    pub pin: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    pub new_pin: Option<Cow<'a, str>>,
+    pub object_id: Option<i64>,
+    #[serde(borrow)]
+    pub label: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    pub app: Option<Cow<'a, str>>,
+    pub private: Option<bool>,
+    pub size: Option<f64>,
+    #[serde(borrow)]
+    pub data: Option<Cow<'a, str>>,
+    pub offset: Option<i64>,
+    pub rev: Option<u32>,
+}
+
+impl<'a> Request<'a> {
+    pub fn decode(line: &'a [u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(line)
+    }
+
+    pub fn command(&self) -> Option<Command> {
+        self.command.as_deref().and_then(Command::parse)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultReply<T> {
+    pub id: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
+    pub result: Option<T>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PasskeyReply<T> {
+    pub id: i64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<T>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Status,
+    InitStorage,
+    SetupPin,
+    Unlock,
+    Lock,
+    ChangePin,
+    List,
+    Random,
+    Create,
+    Read,
+    Delete,
+    Rename,
+    SshList,
+    SshGenerate,
+    SshSign,
+    BackupExport,
+    BackupImportBegin,
+    BackupImportWrite,
+    BackupImportEnd,
+    PasskeyStatus,
+    PasskeyList,
+    PasskeyDelete,
+    PasskeySetTouch,
+    PasskeySetPin,
+    PasskeyChangePin,
+    PasskeyReset,
+    PasskeyWink,
+    PasskeyExport,
+    PasskeyImport,
+    RadioGet,
+    RadioSet,
+    RadioPair,
+    RadioUnpair,
+    RadioDevConfirm,
+    RadioLoop,
+    OtaBegin,
+    OtaWrite,
+    OtaAbort,
+    OtaEnd,
+    Download,
+    Restart,
+}
+
+impl Command {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "status" => Self::Status,
+            "init_storage" => Self::InitStorage,
+            "setup_pin" => Self::SetupPin,
+            "unlock" => Self::Unlock,
+            "lock" => Self::Lock,
+            "change_pin" => Self::ChangePin,
+            "list" => Self::List,
+            "random" => Self::Random,
+            "create" => Self::Create,
+            "read" => Self::Read,
+            "delete" => Self::Delete,
+            "rename" => Self::Rename,
+            "ssh_list" => Self::SshList,
+            "ssh_generate" => Self::SshGenerate,
+            "ssh_sign" => Self::SshSign,
+            "backup_export" => Self::BackupExport,
+            "backup_import_begin" => Self::BackupImportBegin,
+            "backup_import_write" => Self::BackupImportWrite,
+            "backup_import_end" => Self::BackupImportEnd,
+            "passkey_status" => Self::PasskeyStatus,
+            "passkey_list" => Self::PasskeyList,
+            "passkey_delete" => Self::PasskeyDelete,
+            "passkey_set_touch" => Self::PasskeySetTouch,
+            "passkey_set_pin" => Self::PasskeySetPin,
+            "passkey_change_pin" => Self::PasskeyChangePin,
+            "passkey_reset" => Self::PasskeyReset,
+            "passkey_wink" => Self::PasskeyWink,
+            "passkey_export" => Self::PasskeyExport,
+            "passkey_import" => Self::PasskeyImport,
+            "radio_get" => Self::RadioGet,
+            "radio_set" => Self::RadioSet,
+            "radio_pair" => Self::RadioPair,
+            "radio_unpair" => Self::RadioUnpair,
+            "radio_devconfirm" => Self::RadioDevConfirm,
+            "radio_loop" => Self::RadioLoop,
+            "ota_begin" => Self::OtaBegin,
+            "ota_write" => Self::OtaWrite,
+            "ota_abort" => Self::OtaAbort,
+            "ota_end" => Self::OtaEnd,
+            "download" => Self::Download,
+            "restart" => Self::Restart,
+            _ => return None,
+        })
+    }
+}
