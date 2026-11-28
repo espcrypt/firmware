@@ -19,10 +19,28 @@ use crate::storage::PersistentStore;
 // bit 1 in radio.h (bit 0 is intentionally unused).
 const RADIO_WIFI_MIRROR: u32 = 1 << 1;
 
+pub struct DeviceRng(Rng);
+
+impl DeviceRng {
+    fn new() -> Self { Self(Rng::new()) }
+    fn fill_random(&mut self, out: &mut [u8]) {
+        for chunk in out.chunks_mut(4) {
+            let bytes = self.0.random().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+}
+
+impl RandomSource for DeviceRng {
+    fn fill_random(&mut self, out: &mut [u8]) {
+        DeviceRng::fill_random(self, out);
+    }
+}
+
 pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     store: Option<PersistentStore<T>>,
     vault: Vault,
-    rng: Rng,
+    rng: DeviceRng,
     import_buffer: Option<Vec<u8>>,
     import_received: usize,
     import_revision: u32,
@@ -52,12 +70,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
         ))]
-        let mut rng = Rng::new();
+        let mut rng = DeviceRng::new();
         #[cfg(not(all(
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
         )))]
-        let rng = Rng::new();
+        let rng = DeviceRng::new();
         #[cfg(all(
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
@@ -386,9 +404,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .unwrap_or(0);
         let credentials = resident_count(store);
         let stats = store.entry_counts().unwrap_or_default();
-        let mac =
-            esp_hal::efuse::interface_mac_address(esp_hal::efuse::InterfaceMacAddress::Station);
-        let mac = mac.as_bytes();
+        let mac = esp_hal::soc::efuse::Efuse::mac_address();
         let device_id = alloc::format!(
             "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
             mac[0],
@@ -1165,9 +1181,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         let kid = hex_lower(&client[..8]);
         let key_base64 = STANDARD.encode(&client[8..40]);
-        let mac =
-            esp_hal::efuse::interface_mac_address(esp_hal::efuse::InterfaceMacAddress::Station);
-        let mac = mac.as_bytes();
+        let mac = esp_hal::soc::efuse::Efuse::mac_address();
         let device_id = alloc::format!(
             "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
             mac[0],
@@ -1265,9 +1279,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 blob.fill(0);
             }
         }
-        let mac =
-            esp_hal::efuse::interface_mac_address(esp_hal::efuse::InterfaceMacAddress::Station);
-        let mac = mac.as_bytes();
+        let mac = esp_hal::soc::efuse::Efuse::mac_address();
         let device_id = alloc::format!(
             "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
             mac[0],
@@ -2122,7 +2134,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn random_u16(rng: &mut Rng) -> u16 {
+fn random_u16(rng: &mut DeviceRng) -> u16 {
     let mut bytes = [0u8; 2];
     rng.fill_random(&mut bytes);
     u16::from_le_bytes(bytes)
@@ -2144,12 +2156,6 @@ const fn chip_name() -> &'static str {
     #[cfg(feature = "chip-s3")]
     {
         "ESP32-S3"
-    }
-}
-
-impl RandomSource for Rng {
-    fn fill_random(&mut self, out: &mut [u8]) {
-        self.read(out);
     }
 }
 
