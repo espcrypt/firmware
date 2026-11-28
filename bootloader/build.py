@@ -35,7 +35,7 @@ def run(target: str, *args: str) -> None:
 
 
 def main() -> None:
-    key = ROOT.parent / "espcrypt" / "secure_boot_signing_key.pem"
+    key = ROOT.parent / "keys" / "firmware-signing-key.pem"
     if not key.is_file():
         raise SystemExit("firmware signing key is missing")
     if idf_command() == ["idf.py"] and shutil.which("idf.py") is None:
