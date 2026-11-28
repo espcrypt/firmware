@@ -1,7 +1,7 @@
 use alloc::{vec, vec::Vec};
 
 use embassy_time::Timer;
-use esp_hal::{gpio::Input, rng::Rng};
+use esp_hal::gpio::Input;
 use esp_nvs::platform::Platform;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
@@ -59,7 +59,7 @@ pub struct Ctap {
 }
 
 impl Ctap {
-    pub fn new(rng: &mut Rng) -> Self {
+    pub fn new(rng: &mut crate::commands::DeviceRng) -> Self {
         let mut result = Self {
             pin_token: [0; 32],
             ka_private: [0; 32],
@@ -73,13 +73,13 @@ impl Ctap {
         result
     }
 
-    fn forget_session(&mut self, rng: &mut Rng) {
+    fn forget_session(&mut self, rng: &mut crate::commands::DeviceRng) {
         self.pin_token.zeroize();
         rng.fill_random(&mut self.pin_token);
         self.next_assertion = None;
     }
 
-    fn new_key_agreement(&mut self, rng: &mut Rng) {
+    fn new_key_agreement(&mut self, rng: &mut crate::commands::DeviceRng) {
         let mut seed = [0u8; 32];
         rng.fill_random(&mut seed);
         if let Some(private) = fido_crypto::private_from_seed(&seed) {
@@ -96,7 +96,7 @@ impl Ctap {
         &mut self,
         request: &[u8],
         store: &mut PersistentStore<T>,
-        rng: &mut Rng,
+        rng: &mut crate::commands::DeviceRng,
         boot_button: &Input<'static>,
     ) -> Vec<u8> {
         if request.is_empty() {
@@ -177,7 +177,7 @@ impl Ctap {
         encoded: &[u8],
         writer: &mut Writer,
         store: &mut PersistentStore<T>,
-        rng: &mut Rng,
+        rng: &mut crate::commands::DeviceRng,
         button: &Input<'static>,
     ) -> u8 {
         let mut reader = Reader::new(encoded);
@@ -814,7 +814,7 @@ impl Ctap {
         encoded: &[u8],
         writer: &mut Writer,
         store: &mut PersistentStore<T>,
-        rng: &mut Rng,
+        rng: &mut crate::commands::DeviceRng,
     ) -> u8 {
         let mut reader = Reader::new(encoded);
         let Some(pairs) = reader.map() else {
@@ -906,7 +906,7 @@ impl Ctap {
         shared: &[u8; 32],
         _writer: &mut Writer,
         store: &mut PersistentStore<T>,
-        rng: &mut Rng,
+        rng: &mut crate::commands::DeviceRng,
     ) -> u8 {
         let (Some(pin_auth), Some(new_pin_encrypted)) = (pin_auth, new_pin_encrypted) else {
             return CTAP_MISSING_PARAMETER;
@@ -996,7 +996,7 @@ impl Ctap {
         shared: &[u8; 32],
         writer: &mut Writer,
         store: &mut PersistentStore<T>,
-        rng: &mut Rng,
+        rng: &mut crate::commands::DeviceRng,
     ) -> u8 {
         let Some(pin_hash_encrypted) = pin_hash_encrypted else {
             return CTAP_MISSING_PARAMETER;
@@ -1034,7 +1034,7 @@ impl Ctap {
         &mut self,
         given: &[u8; 16],
         store: &mut PersistentStore<T>,
-        rng: &mut Rng,
+        rng: &mut crate::commands::DeviceRng,
     ) -> u8 {
         let retries = pin_retries(store);
         if retries == 0 {
@@ -1068,7 +1068,7 @@ impl Ctap {
     fn reset<T: Platform>(
         &mut self,
         store: &mut PersistentStore<T>,
-        rng: &mut Rng,
+        rng: &mut crate::commands::DeviceRng,
     ) -> Result<(), ()> {
         let revision = store
             .read_u32(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("rev"))
