@@ -1179,6 +1179,7 @@ dependencies = [
  "esp-hal",
  "esp-hal-embassy",
  "esp-nvs",
+ "esp-println",
  "esp-storage",
  "espcrypt-protocol",
  "espcrypt-vault-core",
