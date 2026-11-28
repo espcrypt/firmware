@@ -42,7 +42,7 @@ jobs:
             espsecure.py generate_signing_key --version 2 --scheme rsa3072 keys/firmware-signing-key.pem
           fi
           if [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
-            fingerprint=$(openssl rsa -in keys/firmware-signing-key.pem -modulus -noout 2>/dev/null | sed 's/^Modulus=//' | xxd -r -p | sha256sum | cut -d' ' -f1)
+            fingerprint=$(python3 -c 'import hashlib, subprocess; m=subprocess.check_output(["openssl", "rsa", "-in", "keys/firmware-signing-key.pem", "-modulus", "-noout"], stderr=subprocess.DEVNULL).decode().strip().split("=", 1)[1]; print(hashlib.sha256(bytes.fromhex(m)).hexdigest())')
             if [ "$fingerprint" != f7e7305c8a6c183a6c964dcbf19de709212fa02e5b38bb04558983baa01f4e56 ]; then
               echo "::error::FIRMWARE_SIGNING_KEY does not match the key pinned by the manager app"; exit 1
             fi
