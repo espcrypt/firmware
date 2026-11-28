@@ -989,7 +989,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             name
         };
         // Unknown flag bits are discarded by the original firmware at load.
-        flags &= RADIO_WIFI_MIRROR;
         serde_json::json!({
             "name": name,
             "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0 },
@@ -1609,7 +1608,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             wipe_value(&mut objects);
             return (false, Some("signing failed"), Value::Null);
         }
-        let result = SigningKey::from_slice(&private)
+        let result: Option<p256::ecdsa::Signature> = SigningKey::from_slice(&private)
             .ok()
             .and_then(|key| key.sign_prehash(&digest).ok());
         private.fill(0);
