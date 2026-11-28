@@ -38,6 +38,22 @@ mod fido_crypto;
 ))]
 mod resident;
 mod storage;
+mod led_config {
+    pub enum Pattern {
+        SlowBlink,
+        FastBlink,
+        Blink,
+        TriplePulse,
+        Solid,
+    }
+
+    pub struct ActionConfig {
+        pub color: [u8; 3],
+        pub pattern: Pattern,
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/led_config.rs"));
+}
 #[cfg(any(
     feature = "chip-s2",
     all(feature = "chip-s3", feature = "passkey-store")
@@ -69,7 +85,7 @@ esp_bootloader_esp_idf::esp_app_desc!(
         Some(version) => version,
         None => env!("CARGO_PKG_VERSION"),
     },
-    "espcrypt",
+    env!("ESPCRYPT_FIRMWARE_NAME"),
     esp_bootloader_esp_idf::BUILD_TIME,
     esp_bootloader_esp_idf::BUILD_DATE,
     esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
