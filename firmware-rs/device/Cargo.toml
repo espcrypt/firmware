@@ -23,6 +23,7 @@ embassy-futures = { version = "0.1", default-features = false, optional = true }
 embedded-io = { version = "0.6", default-features = false }
 embedded-io-async = { version = "0.6", default-features = false }
 esp-backtrace = { version = "0.20", default-features = false, features = ["panic-handler", "println"] }
+esp-println = { version = "0.18", default-features = false, features = ["no-op"] }
 esp-bootloader-esp-idf = { version = "=0.5.0", default-features = false }
 esp-nvs = { version = "=0.6.3", default-features = false }
 esp-storage = { version = "=0.7.0", default-features = false }
