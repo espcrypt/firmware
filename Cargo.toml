@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["device", "protocol", "vault-core"]
+
+[patch.crates-io]
+esp-nvs = { path = "vendor/esp-nvs" }
+esp-storage = { path = "vendor/esp-storage" }
+

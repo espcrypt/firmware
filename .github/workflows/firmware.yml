@@ -33,31 +33,52 @@ jobs:
           KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
         run: |
           . $IDF_PATH/export.sh >/dev/null
+          mkdir -p keys
           if [ -n "$KEY" ]; then
-            printf '%s\n' "$KEY" > espcrypt/secure_boot_signing_key.pem
+            printf '%s\n' "$KEY" > keys/firmware-signing-key.pem
           elif [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
             echo "::error::FIRMWARE_SIGNING_KEY is not set; refusing to release unsigned firmware"; exit 1
           else
-            espsecure.py generate_signing_key --version 2 --scheme rsa3072 espcrypt/secure_boot_signing_key.pem
+            espsecure.py generate_signing_key --version 2 --scheme rsa3072 keys/firmware-signing-key.pem
           fi
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            fingerprint=$(openssl rsa -in keys/firmware-signing-key.pem -modulus -noout 2>/dev/null | sed 's/^Modulus=//' | xxd -r -p | sha256sum | cut -d' ' -f1)
+            if [ "$fingerprint" != f7e7305c8a6c183a6c964dcbf19de709212fa02e5b38bb04558983baa01f4e56 ]; then
+              echo "::error::FIRMWARE_SIGNING_KEY does not match the key pinned by the manager app"; exit 1
+            fi
+          fi
+      - name: Install Rust Xtensa toolchain
+        uses: esp-rs/xtensa-toolchain@v1
+        with:
+          buildtargets: esp32s2,esp32s3
+          version: latest
+      - name: Install espflash
+        shell: bash
+        run: cargo install espflash --locked
       - name: Build
         shell: bash
         env:
           FIRMWARE_VERSION: ${{ steps.v.outputs.version }}
         run: |
           . $IDF_PATH/export.sh >/dev/null
-          python espcrypt/build.py
-          python esp32-passkey/build.py
           mkdir -p out
-          cp espcrypt/dist/esp32*-vault*-*.bin esp32-passkey/dist/*.bin out/
+          python bootloader/build.py
+      - name: Build and package Embassy firmware
+        shell: bash
+        env:
+          FIRMWARE_VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          . $IDF_PATH/export.sh >/dev/null
+          rustup component add rust-src --toolchain esp
+          python package.py
       - name: Check signatures
         shell: bash
         run: |
           . $IDF_PATH/export.sh >/dev/null
           for f in out/*-ota.bin; do
-            espsecure.py verify_signature --version 2 --keyfile espcrypt/secure_boot_signing_key.pem "$f"
+            espsecure.py verify_signature --version 2 --keyfile keys/firmware-signing-key.pem "$f"
           done
-          rm -f espcrypt/secure_boot_signing_key.pem
+          rm -f keys/firmware-signing-key.pem
           cd out && sha256sum *.bin > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
