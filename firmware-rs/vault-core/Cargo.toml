@@ -9,4 +9,5 @@ publish = false
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 sha2 = { version = "0.10", default-features = false }
 zeroize = { version = "1", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
