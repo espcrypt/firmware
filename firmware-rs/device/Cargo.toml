@@ -1,0 +1,21 @@
+[package]
+name = "espcrypt-firmware"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+
+[features]
+default = []
+chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3"]
+chip-s2 = ["esp-hal/esp32s2", "esp-hal-embassy/esp32s2"]
+chip-s3 = ["esp-hal/esp32s3", "esp-hal-embassy/esp32s3"]
+chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6"]
+
+[dependencies]
+esp-hal = { version = "=1.2.3", default-features = false, features = ["rt", "exception-handler", "unstable"] }
+esp-hal-embassy = { version = "=0.9.1", default-features = false, features = ["executors"] }
+embassy-executor = { version = "0.7", default-features = false }
+espcrypt-protocol = { path = "../protocol" }
+espcrypt-vault-core = { path = "../vault-core" }
+
