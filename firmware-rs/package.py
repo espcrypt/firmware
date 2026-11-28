@@ -15,6 +15,7 @@ TARGETS = (
     ("esp32s3", "xtensa-esp32s3-none-elf", "chip-s3,passkey-only", "passkey"),
     ("esp32s3", "xtensa-esp32s3-none-elf", "chip-s3,passkey-store", "vaultkey"),
 )
+APP_OFFSET = 0x40000
 APP_SIZE = 0x100000
 
 
