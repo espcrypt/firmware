@@ -1173,6 +1173,7 @@ dependencies = [
  "embassy-usb",
  "embedded-io 0.6.1",
  "embedded-io-async 0.6.1",
+ "embedded-storage",
  "esp-alloc",
  "esp-backtrace",
  "esp-bootloader-esp-idf",
