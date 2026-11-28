@@ -376,7 +376,7 @@ impl Ctap {
             if !pin_is_set(store) {
                 return CTAP_PIN_NOT_SET;
             }
-            let expected = fido_crypto::hmac_sha256(&self.pin_token, &[client_data_hash]);
+            let expected = fido_crypto::hmac_sha256(&self.pin_token, &[&client_data_hash]);
             if auth.len() != 16 || !constant_time_equal(&expected[..16], auth) {
                 return CTAP_PIN_AUTH_INVALID;
             }
@@ -590,7 +590,7 @@ impl Ctap {
             if !pin_is_set(store) {
                 return CTAP_PIN_NOT_SET;
             }
-            let expected = fido_crypto::hmac_sha256(&self.pin_token, &[client_data_hash]);
+            let expected = fido_crypto::hmac_sha256(&self.pin_token, &[&client_data_hash]);
             if auth.len() != 16 || !constant_time_equal(&expected[..16], auth) {
                 return CTAP_PIN_AUTH_INVALID;
             }
@@ -1107,34 +1107,32 @@ impl Drop for Ctap {
     }
 }
 
-fn wait_presence<T: Platform>(
+async fn wait_presence<T: Platform>(
     store: &mut PersistentStore<T>,
     button: &Input<'static>,
-) -> impl core::future::Future<Output = bool> + '_ {
+) -> bool {
     let automatic = store
         .read_u32(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("touch"))
         .ok()
         .flatten()
         .unwrap_or(0)
         == 1;
-    async move {
-        if automatic {
+    if automatic {
+        return true;
+    }
+    let mut released = !button.is_low();
+    let mut elapsed = 0;
+    while elapsed < 30_000 {
+        let down = button.is_low();
+        if !down {
+            released = true;
+        } else if released {
             return true;
         }
-        let mut released = !button.is_low();
-        let mut elapsed = 0;
-        while elapsed < 30_000 {
-            let down = button.is_low();
-            if !down {
-                released = true;
-            } else if released {
-                return true;
-            }
-            Timer::after_millis(10).await;
-            elapsed += 10;
-        }
-        false
+        Timer::after_millis(10).await;
+        elapsed += 10;
     }
+    false
 }
 
 fn read_cose_public(reader: &mut Reader<'_>) -> Option<[u8; 64]> {
