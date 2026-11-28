@@ -11,15 +11,35 @@ use espcrypt_protocol::{AsyncLineHandler, Command, Request, VaultReply};
 use espcrypt_vault_core::{RandomSource, Vault, VaultError, VaultStorage};
 use heapless::Vec as FixedVec;
 use p256::ecdsa::{SigningKey, signature::hazmat::PrehashSigner};
+use rsa::{
+    BigUint, RsaPublicKey,
+    pss::{Signature as RsaPssSignature, VerifyingKey as RsaPssVerifyingKey},
+    signature::hazmat::PrehashVerifier,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::storage::PersistentStore;
 
-// Keep the legacy radio NVS bit assignments exactly: RADIO_WIFI_MIRROR is
-// bit 1 in radio.h (bit 0 is intentionally unused).
 const RADIO_WIFI_MIRROR: u32 = 1 << 1;
+const OTA_SIGNATURE_SECTOR: usize = 4096;
+const OTA_RSA_BLOCK_SIZE: usize = 1216;
+const OTA_SIGNING_KEY_HASH: [u8; 32] = [
+    0xf7, 0xe7, 0x30, 0x5c, 0x8a, 0x6c, 0x18, 0x3a, 0x6c, 0x96, 0x4d, 0xcb, 0xf1, 0x9d, 0xe7, 0x09,
+    0x21, 0x2f, 0xa0, 0x2e, 0x5b, 0x38, 0xbb, 0x04, 0x55, 0x89, 0x83, 0xba, 0xa0, 0x1f, 0x4e, 0x56,
+];
+
+fn ota_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
 
 pub struct DeviceRng(Rng);
 
@@ -410,6 +430,94 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         OtaUpdater::new(flash, partition_table).map_err(|_| ())
     }
 
+    fn ota_signature_check(image_size: usize) -> Result<(), &'static str> {
+        if image_size < OTA_SIGNATURE_SECTOR * 2 {
+            return Err("firmware image is too small to contain a signed app");
+        }
+
+        let mut flash = esp_storage::FlashStorage::new();
+        let mut partition_table = [0u8; PARTITION_TABLE_MAX_LEN];
+        let Ok(mut updater) = Self::ota_updater(&mut flash, &mut partition_table) else {
+            return Err("could not read OTA partition table");
+        };
+        let Ok((mut partition, _)) = updater.next_partition() else {
+            return Err("could not find next OTA partition");
+        };
+
+        let body_size = image_size - OTA_SIGNATURE_SECTOR;
+        let mut hasher = Sha256::new();
+        let mut chunk = [0u8; 1024];
+        let mut offset = 0usize;
+        while offset < body_size {
+            let count = (body_size - offset).min(chunk.len());
+            if partition.read(offset as u32, &mut chunk[..count]).is_err() {
+                return Err("could not read firmware image from flash");
+            }
+            hasher.update(&chunk[..count]);
+            offset += count;
+        }
+        let image_digest: [u8; 32] = hasher.finalize().into();
+        let mut sector = [0u8; OTA_SIGNATURE_SECTOR];
+        if partition.read(body_size as u32, &mut sector).is_err() {
+            return Err("could not read firmware signature block from flash");
+        }
+
+        let mut found_block = false;
+        let mut found_digest = false;
+        let mut found_key = false;
+        for block in sector.chunks_exact(OTA_RSA_BLOCK_SIZE) {
+            if block[0] != 0xe7 || block[1] != 0x02 {
+                continue;
+            }
+            found_block = true;
+            if u32::from_le_bytes(block[1196..1200].try_into().unwrap())
+                != ota_crc32(&block[..1196])
+                || block[4..36] != image_digest
+            {
+                continue;
+            }
+            found_digest = true;
+
+            let mut modulus = [0u8; 384];
+            for (dst, src) in modulus.iter_mut().zip(block[36..420].iter().rev()) {
+                *dst = *src;
+            }
+            if Sha256::digest(modulus).as_slice() != OTA_SIGNING_KEY_HASH {
+                continue;
+            }
+            found_key = true;
+            let exponent = u32::from_le_bytes(block[420..424].try_into().unwrap());
+            let exponent = BigUint::from(exponent);
+            let public_key = match RsaPublicKey::new(BigUint::from_bytes_be(&modulus), exponent) {
+                Ok(key) => key,
+                Err(_) => continue,
+            };
+            let mut signature_bytes = [0u8; 384];
+            for (dst, src) in signature_bytes
+                .iter_mut()
+                .zip(block[812..1196].iter().rev())
+            {
+                *dst = *src;
+            }
+            let Ok(signature) = RsaPssSignature::try_from(signature_bytes.as_slice()) else {
+                continue;
+            };
+            let verifier = RsaPssVerifyingKey::<Sha256>::new_with_salt_len(public_key, 32);
+            if verifier.verify_prehash(&image_digest, &signature).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(if !found_block {
+            "firmware image has no RSA-3072 signature block"
+        } else if !found_digest {
+            "firmware image digest or signature-block CRC is invalid"
+        } else if !found_key {
+            "firmware image is signed with an unknown key"
+        } else {
+            "firmware RSA-PSS signature is invalid"
+        })
+    }
+
     fn ota_begin(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
         if self.ota_active {
             return (
@@ -418,8 +526,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 Value::Null,
             );
         }
-        let Some(size) = size.filter(|n| n.is_finite() && *n >= 32.0 && *n <= 0x1e0000 as f64)
-        else {
+        let Some(size) = size.filter(|n| {
+            n.is_finite() && *n >= (OTA_SIGNATURE_SECTOR * 2) as f64 && *n <= 0x1e0000 as f64
+        }) else {
             return (
                 false,
                 Some("firmware image is empty or invalid"),
@@ -514,11 +623,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         if self.ota_first_byte != Some(0xe9) {
             self.ota_abort();
-            return (
-                false,
-                Some("firmware signature or image validation failed"),
-                Value::Null,
-            );
+            return (false, Some("firmware image header is invalid"), Value::Null);
+        }
+        if let Err(reason) = Self::ota_signature_check(self.ota_expected) {
+            self.ota_abort();
+            return (false, Some(reason), Value::Null);
         }
         let mut flash = esp_storage::FlashStorage::new();
         let mut partition_table = [0u8; PARTITION_TABLE_MAX_LEN];
@@ -577,6 +686,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             mac[5]
         );
         serde_json::json!({
+            "firmware": if cfg!(feature = "passkey-only") { "passkey" } else { "vaultkey" },
+            "version": crate::ESP_APP_DESC.version(),
+            "chip": chip_name(),
+            "rgbLed": false,
+            "combined": !cfg!(feature = "passkey-only"),
             "deviceId": device_id,
             "pinSet": pin_set,
             "pinRetries": retries as u8,
@@ -1122,8 +1236,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 else {
                     continue;
                 };
-                // Legacy client_t is kid[8], key[32], label[32]. The secret key is
-                // never included in status and the temporary NVS copy is wiped.
                 if raw.len() == 72 {
                     let mut kid = String::with_capacity(16);
                     for byte in &raw[..8] {
@@ -1147,7 +1259,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
             name
         };
-        // Unknown flag bits are discarded by the original firmware at load.
         serde_json::json!({
             "name": name,
             "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0 },
@@ -1488,7 +1599,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "uptime": embassy_time::Instant::now().as_secs(),
             "resetReason": "unknown",
             "passkey": passkey_enabled,
-            "firmware": if passkey_enabled { "vaultkey" } else { "vault" },
+            "firmware": if cfg!(feature = "passkey-only") { "passkey" } else if passkey_enabled { "vaultkey" } else { "vault" },
             "radio": radio,
             "storage": storage
         })
@@ -2030,8 +2141,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             wipe_value(result);
         }
         let mut out = FixedVec::new();
-        // Responses fit the fixed reply buffer; a failure falls back to the
-        // compact, valid legacy-shaped failure record.
         if out.extend_from_slice(&encoded).is_err() {
             let mut fallback = serde_json::to_vec(&VaultReply {
                 id: id as u32,
@@ -2115,7 +2224,6 @@ fn resident_key(slot: usize) -> esp_nvs::Key {
         b'0' + (slot / 10) as u8,
         b'0' + (slot % 10) as u8,
     ];
-    // Resident slots are rk00..rk49, all ASCII and within NVS's key limit.
     esp_nvs::Key::from_slice(&name)
 }
 
