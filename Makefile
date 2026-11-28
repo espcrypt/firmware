@@ -18,7 +18,7 @@ bootloader:
 
 firmware:
 	@test -n "$(IDF_PATH)" || (echo 'Set IDF_PATH to your ESP-IDF installation' >&2; exit 1)
-	. "$(IDF_PATH)/export.sh" >/dev/null && rustup component add rust-src --toolchain esp && $(PYTHON) package.py
+	. "$(IDF_PATH)/export.sh" >/dev/null && $(PYTHON) package.py
 
 package: firmware
 

@@ -69,7 +69,6 @@ jobs:
           FIRMWARE_VERSION: ${{ steps.v.outputs.version }}
         run: |
           . $IDF_PATH/export.sh >/dev/null
-          rustup component add rust-src --toolchain esp
           python package.py
       - name: Check signatures
         shell: bash
