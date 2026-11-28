@@ -1,0 +1,1268 @@
+use alloc::{vec, vec::Vec};
+
+use embassy_time::Timer;
+use esp_hal::gpio::Input;
+use esp_nvs::platform::Platform;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
+
+use crate::{
+    cbor::{Reader, Writer},
+    fido_crypto,
+    resident::{self, Resident},
+    storage::{PASSKEY_NAMESPACE, PersistentStore},
+};
+
+const CTAP_OK: u8 = 0x00;
+const CTAP_INVALID_COMMAND: u8 = 0x01;
+const CTAP_INVALID_PARAMETER: u8 = 0x02;
+const CTAP_CREDENTIAL_EXCLUDED: u8 = 0x19;
+const CTAP_UNSUPPORTED_ALGORITHM: u8 = 0x26;
+const CTAP_KEY_STORE_FULL: u8 = 0x28;
+const CTAP_INVALID_CBOR: u8 = 0x12;
+const CTAP_MISSING_PARAMETER: u8 = 0x14;
+const CTAP_UNSUPPORTED_OPTION: u8 = 0x2b;
+const CTAP_KEEPALIVE_CANCEL: u8 = 0x2d;
+const CTAP_USER_ACTION_TIMEOUT: u8 = 0x2f;
+const CTAP_NOT_ALLOWED: u8 = 0x30;
+const CTAP_PIN_INVALID: u8 = 0x31;
+const CTAP_PIN_BLOCKED: u8 = 0x32;
+const CTAP_PIN_AUTH_INVALID: u8 = 0x33;
+const CTAP_PIN_AUTH_BLOCKED: u8 = 0x34;
+const CTAP_PIN_NOT_SET: u8 = 0x35;
+const CTAP_PIN_REQUIRED: u8 = 0x36;
+const CTAP_PIN_POLICY: u8 = 0x37;
+const CTAP_REQUEST_TOO_LARGE: u8 = 0x39;
+const CTAP_OTHER: u8 = 0x7f;
+const MAX_MESSAGE: usize = 2048;
+const AAGUID: [u8; 16] = [
+    0x7a, 0x4e, 0x2c, 0x91, 0x5b, 0x63, 0x4f, 0x0d, 0x9e, 0x21, 0xc4, 0x86, 0x3f, 0xb5, 0x10, 0x58,
+];
+
+struct NextAssertion {
+    slots: [u8; 50],
+    count: usize,
+    next: usize,
+    rp_id_hash: [u8; 32],
+    client_data_hash: [u8; 32],
+    flags: u8,
+    at: embassy_time::Instant,
+}
+
+pub struct Ctap {
+    pin_token: [u8; 32],
+    ka_private: [u8; 32],
+    ka_public: [u8; 64],
+    failures_since_boot: u8,
+    started_at: embassy_time::Instant,
+    next_assertion: Option<NextAssertion>,
+}
+
+impl Ctap {
+    pub fn new(rng: &mut crate::commands::DeviceRng) -> Self {
+        let mut result = Self {
+            pin_token: [0; 32],
+            ka_private: [0; 32],
+            ka_public: [0; 64],
+            failures_since_boot: 0,
+            started_at: embassy_time::Instant::now(),
+            next_assertion: None,
+        };
+        result.forget_session(rng);
+        result.new_key_agreement(rng);
+        result
+    }
+
+    fn forget_session(&mut self, rng: &mut crate::commands::DeviceRng) {
+        self.pin_token.zeroize();
+        rng.fill_random(&mut self.pin_token);
+        self.next_assertion = None;
+    }
+
+    fn new_key_agreement(&mut self, rng: &mut crate::commands::DeviceRng) {
+        let mut seed = [0u8; 32];
+        rng.fill_random(&mut seed);
+        if let Some(private) = fido_crypto::private_from_seed(&seed) {
+            if let Some(public) = fido_crypto::public_from_private(&private) {
+                self.ka_private.zeroize();
+                self.ka_private = private;
+                self.ka_public = public;
+            }
+        }
+        seed.zeroize();
+    }
+
+    pub async fn handle<T: Platform>(
+        &mut self,
+        request: &[u8],
+        store: &mut PersistentStore<T>,
+        rng: &mut crate::commands::DeviceRng,
+        boot_button: &Input<'static>,
+    ) -> Vec<u8> {
+        if request.is_empty() {
+            return vec![CTAP_INVALID_CBOR];
+        }
+        let mut writer = Writer::new(MAX_MESSAGE - 1);
+        let status = match request[0] {
+            0x01 => {
+                self.make_credential(&request[1..], &mut writer, store, rng, boot_button)
+                    .await
+            }
+            0x04 => self.get_info(&mut writer, store),
+            0x06 => self.client_pin(&request[1..], &mut writer, store, rng),
+            0x07 => {
+                if self.started_at.elapsed().as_millis() > 10_000 {
+                    CTAP_NOT_ALLOWED
+                } else if !wait_presence(store, boot_button).await {
+                    CTAP_USER_ACTION_TIMEOUT
+                } else if self.reset(store, rng).is_err() {
+                    CTAP_OTHER
+                } else {
+                    CTAP_OK
+                }
+            }
+            0x0b => {
+                if wait_presence(store, boot_button).await {
+                    CTAP_OK
+                } else {
+                    CTAP_USER_ACTION_TIMEOUT
+                }
+            }
+            0x02 => {
+                self.get_assertion(&request[1..], &mut writer, store, boot_button)
+                    .await
+            }
+            0x08 => self.get_next_assertion(&mut writer, store),
+            _ => CTAP_INVALID_COMMAND,
+        };
+        if status != CTAP_OK {
+            return vec![status];
+        }
+        if writer.overflowed() {
+            return vec![CTAP_REQUEST_TOO_LARGE];
+        }
+        let mut response = Vec::with_capacity(writer.as_slice().len() + 1);
+        response.push(CTAP_OK);
+        response.extend_from_slice(writer.as_slice());
+        response
+    }
+
+    fn get_info<T: Platform>(&self, writer: &mut Writer, store: &mut PersistentStore<T>) -> u8 {
+        writer.map(5);
+        writer.int(1);
+        writer.array(1);
+        writer.text("FIDO_2_0");
+        writer.int(3);
+        writer.bytes(&AAGUID);
+        writer.int(4);
+        writer.map(4);
+        writer.text("rk");
+        writer.boolean(true);
+        writer.text("up");
+        writer.boolean(true);
+        writer.text("plat");
+        writer.boolean(false);
+        writer.text("clientPin");
+        writer.boolean(pin_is_set(store));
+        writer.int(5);
+        writer.uint(MAX_MESSAGE as u64);
+        writer.int(6);
+        writer.array(1);
+        writer.uint(1);
+        CTAP_OK
+    }
+
+    async fn make_credential<T: Platform>(
+        &mut self,
+        encoded: &[u8],
+        writer: &mut Writer,
+        store: &mut PersistentStore<T>,
+        rng: &mut crate::commands::DeviceRng,
+        button: &Input<'static>,
+    ) -> u8 {
+        let mut reader = Reader::new(encoded);
+        let Some(pairs) = reader.map() else {
+            return CTAP_INVALID_CBOR;
+        };
+        let mut client_data_hash = None;
+        let mut rp_hash = None;
+        let mut record = Resident::new();
+        let mut have_rp = false;
+        let mut have_user = false;
+        let mut have_parameters = false;
+        let mut has_es256 = false;
+        let mut resident_key_requested = false;
+        let mut uv_requested = false;
+        let mut pin_auth: Option<&[u8]> = None;
+        let mut pin_protocol = 0i64;
+        let mut exclude_items: Option<&[u8]> = None;
+
+        for _ in 0..pairs {
+            let Some(key) = reader.int() else {
+                return CTAP_INVALID_CBOR;
+            };
+            match key {
+                1 => {
+                    let Some(bytes) = reader.bytes().filter(|bytes| bytes.len() == 32) else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    client_data_hash = Some(bytes);
+                }
+                2 => {
+                    let Some(fields) = reader.map() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    for _ in 0..fields {
+                        let Some(name) = reader.text() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        if name == b"id" {
+                            let Some(rp_id) = reader.text() else {
+                                return CTAP_INVALID_CBOR;
+                            };
+                            if rp_id.is_empty() || rp_id.len() > resident::RP_ID_MAX {
+                                return CTAP_INVALID_CBOR;
+                            }
+                            if !record.set_rp_id_bytes(rp_id) {
+                                return CTAP_INVALID_CBOR;
+                            }
+                            let digest: [u8; 32] = Sha256::digest(rp_id).into();
+                            record.0[33..65].copy_from_slice(&digest);
+                            rp_hash = Some(digest);
+                            have_rp = true;
+                        } else if !reader.skip() {
+                            return CTAP_INVALID_CBOR;
+                        }
+                    }
+                }
+                3 => {
+                    let Some(fields) = reader.map() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    for _ in 0..fields {
+                        let Some(name) = reader.text() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        match name {
+                            b"id" => {
+                                let Some(id) = reader.bytes() else {
+                                    return CTAP_INVALID_CBOR;
+                                };
+                                if !record.set_user_id(id) {
+                                    return CTAP_INVALID_CBOR;
+                                }
+                                have_user = true;
+                            }
+                            b"name" | b"displayName" if reader.peek_type() == Some(3) => {
+                                let Some(value) = reader.text() else {
+                                    return CTAP_INVALID_CBOR;
+                                };
+                                let (offset, end) = if name == b"name" {
+                                    (259, 324)
+                                } else {
+                                    (324, 389)
+                                };
+                                record.0[offset..end].fill(0);
+                                let count = value.len().min(end - offset - 1);
+                                record.0[offset..offset + count].copy_from_slice(&value[..count]);
+                            }
+                            _ if !reader.skip() => return CTAP_INVALID_CBOR,
+                            _ => {}
+                        }
+                    }
+                }
+                4 => {
+                    let Some(count) = reader.array() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    have_parameters = true;
+                    for _ in 0..count {
+                        let Some(fields) = reader.map() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        let mut public_key = false;
+                        let mut algorithm = 0i64;
+                        for _ in 0..fields {
+                            let Some(name) = reader.text() else {
+                                return CTAP_INVALID_CBOR;
+                            };
+                            match name {
+                                b"type" => {
+                                    let Some(value) = reader.text() else {
+                                        return CTAP_INVALID_CBOR;
+                                    };
+                                    public_key = value == b"public-key";
+                                }
+                                b"alg" => {
+                                    let Some(value) = reader.int() else {
+                                        return CTAP_INVALID_CBOR;
+                                    };
+                                    algorithm = value;
+                                }
+                                _ if !reader.skip() => return CTAP_INVALID_CBOR,
+                                _ => {}
+                            }
+                        }
+                        has_es256 |= public_key && algorithm == -7;
+                    }
+                }
+                5 => {
+                    exclude_items = reader.item();
+                    if exclude_items.is_none() {
+                        return CTAP_INVALID_CBOR;
+                    }
+                }
+                7 => {
+                    let Some(fields) = reader.map() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    for _ in 0..fields {
+                        let Some(name) = reader.text() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        let Some(value) = reader.boolean() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        match name {
+                            b"rk" => resident_key_requested = value,
+                            b"uv" => uv_requested = value,
+                            b"up" if !value => return 0x2c,
+                            _ => {}
+                        }
+                    }
+                }
+                8 => {
+                    let Some(bytes) = reader.bytes() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    pin_auth = Some(bytes);
+                }
+                9 => {
+                    let Some(value) = reader.int() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    pin_protocol = value;
+                }
+                _ if !reader.skip() => return CTAP_INVALID_CBOR,
+                _ => {}
+            }
+        }
+
+        if pin_auth.is_some_and(|auth| auth.is_empty()) {
+            return if wait_presence(store, button).await {
+                if pin_is_set(store) {
+                    CTAP_PIN_INVALID
+                } else {
+                    CTAP_PIN_NOT_SET
+                }
+            } else {
+                CTAP_USER_ACTION_TIMEOUT
+            };
+        }
+        let (Some(client_data_hash), Some(rp_hash)) = (client_data_hash, rp_hash) else {
+            return CTAP_MISSING_PARAMETER;
+        };
+        if !have_rp || !have_user || !have_parameters {
+            return CTAP_MISSING_PARAMETER;
+        }
+        if !has_es256 {
+            return CTAP_UNSUPPORTED_ALGORITHM;
+        }
+        let mut flags = 0x01 | 0x40;
+        if let Some(auth) = pin_auth {
+            if pin_protocol != 1 {
+                return CTAP_PIN_AUTH_INVALID;
+            }
+            if !pin_is_set(store) {
+                return CTAP_PIN_NOT_SET;
+            }
+            let expected = fido_crypto::hmac_sha256(&self.pin_token, &[&client_data_hash]);
+            if auth.len() != 16 || !constant_time_equal(&expected[..16], auth) {
+                return CTAP_PIN_AUTH_INVALID;
+            }
+            flags |= 0x04;
+        } else {
+            if uv_requested {
+                return CTAP_UNSUPPORTED_OPTION;
+            }
+            if pin_is_set(store) {
+                return CTAP_PIN_REQUIRED;
+            }
+        }
+
+        if let Some(items) = exclude_items {
+            let mut excluded = Reader::new(items);
+            let Some(count) = excluded.array() else {
+                return CTAP_INVALID_CBOR;
+            };
+            for _ in 0..count {
+                let Some(fields) = excluded.map() else {
+                    return CTAP_INVALID_CBOR;
+                };
+                for _ in 0..fields {
+                    let Some(name) = excluded.text() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    if name == b"id" {
+                        let Some(id) = excluded.bytes() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        if credential_id_valid(store, id, &rp_hash) {
+                            let _ = wait_presence(store, button).await;
+                            return CTAP_CREDENTIAL_EXCLUDED;
+                        }
+                    } else if !excluded.skip() {
+                        return CTAP_INVALID_CBOR;
+                    }
+                }
+            }
+        }
+
+        if resident_key_requested && resident::count(store) >= resident::RECORDS_MAX {
+            let replaces = (0..resident::RECORDS_MAX).any(|slot| {
+                resident::get(store, slot).is_some_and(|saved| {
+                    saved.rp_id_hash() == rp_hash && saved.user_id() == record.user_id()
+                })
+            });
+            if !replaces {
+                return CTAP_KEY_STORE_FULL;
+            }
+        }
+        if !wait_presence(store, button).await {
+            return CTAP_USER_ACTION_TIMEOUT;
+        }
+
+        let Some(mut master) = resident::master_key(store) else {
+            return CTAP_OTHER;
+        };
+        let mut nonce = [0u8; 16];
+        rng.fill_random(&mut nonce);
+        let tag = fido_crypto::hmac_sha256(&master, &[b"tag", &rp_hash, &nonce]);
+        let mut credential_id = [0u8; 33];
+        credential_id[0] = 1;
+        credential_id[1..17].copy_from_slice(&nonce);
+        credential_id[17..].copy_from_slice(&tag[..16]);
+        let mut seed = fido_crypto::hmac_sha256(&master, &[b"key", &rp_hash, &nonce]);
+        master.zeroize();
+        let private_result = fido_crypto::private_from_seed(&seed);
+        seed.zeroize();
+        let Some(mut private) = private_result else {
+            return CTAP_OTHER;
+        };
+        let Some(public) = fido_crypto::public_from_private(&private) else {
+            private.zeroize();
+            return CTAP_OTHER;
+        };
+        record.0[..33].copy_from_slice(&credential_id);
+        if resident_key_requested && !resident::put(store, &mut record) {
+            private.zeroize();
+            return CTAP_KEY_STORE_FULL;
+        }
+
+        let counter = resident::next_counter(store);
+        let mut auth_data = Vec::with_capacity(256);
+        auth_data.extend_from_slice(&rp_hash);
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&counter.to_be_bytes());
+        auth_data.extend_from_slice(&AAGUID);
+        auth_data.push(0);
+        auth_data.extend_from_slice(&(credential_id.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(&credential_id);
+        let mut cose = Writer::new(128);
+        put_cose_public(&mut cose, &public, -7);
+        auth_data.extend_from_slice(cose.as_slice());
+        let digest = hash_parts(&auth_data, client_data_hash);
+        let Some(signature) = fido_crypto::sign_digest_der(&private, &digest) else {
+            private.zeroize();
+            return CTAP_OTHER;
+        };
+        private.zeroize();
+
+        writer.map(3);
+        writer.int(1);
+        writer.text("packed");
+        writer.int(2);
+        writer.bytes(&auth_data);
+        writer.int(3);
+        writer.map(2);
+        writer.text("alg");
+        writer.int(-7);
+        writer.text("sig");
+        writer.bytes(&signature);
+        CTAP_OK
+    }
+
+    async fn get_assertion<T: Platform>(
+        &mut self,
+        encoded: &[u8],
+        writer: &mut Writer,
+        store: &mut PersistentStore<T>,
+        button: &Input<'static>,
+    ) -> u8 {
+        let mut reader = Reader::new(encoded);
+        let Some(pairs) = reader.map() else {
+            return CTAP_INVALID_CBOR;
+        };
+        let mut rp_hash = None;
+        let mut client_data_hash = None;
+        let mut allow_list = None;
+        let mut up = true;
+        let mut uv = false;
+        let mut pin_auth = None;
+        let mut pin_protocol = 0i64;
+        for _ in 0..pairs {
+            let Some(key) = reader.int() else {
+                return CTAP_INVALID_CBOR;
+            };
+            match key {
+                1 => {
+                    let Some(rp_id) = reader.text().filter(|rp_id| !rp_id.is_empty()) else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    rp_hash = Some(Sha256::digest(rp_id).into());
+                }
+                2 => {
+                    let Some(hash) = reader.bytes().filter(|hash| hash.len() == 32) else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    client_data_hash = Some(hash.try_into().unwrap_or([0; 32]));
+                }
+                3 => {
+                    allow_list = reader.item();
+                    if allow_list.is_none() {
+                        return CTAP_INVALID_CBOR;
+                    }
+                }
+                5 => {
+                    let Some(options) = reader.map() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    for _ in 0..options {
+                        let Some(name) = reader.text() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        let Some(value) = reader.boolean() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        match name {
+                            b"up" => up = value,
+                            b"uv" => uv = value,
+                            b"rk" => return 0x2c,
+                            _ => {}
+                        }
+                    }
+                }
+                6 => {
+                    let Some(auth) = reader.bytes() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    pin_auth = Some(auth);
+                }
+                7 => {
+                    let Some(protocol) = reader.int() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    pin_protocol = protocol;
+                }
+                _ if !reader.skip() => return CTAP_INVALID_CBOR,
+                _ => {}
+            }
+        }
+        if pin_auth.is_some_and(|auth| auth.is_empty()) {
+            return if wait_presence(store, button).await {
+                if pin_is_set(store) {
+                    CTAP_PIN_INVALID
+                } else {
+                    CTAP_PIN_NOT_SET
+                }
+            } else {
+                CTAP_USER_ACTION_TIMEOUT
+            };
+        }
+        let (Some(rp_id_hash), Some(client_data_hash)) = (rp_hash, client_data_hash) else {
+            return CTAP_MISSING_PARAMETER;
+        };
+        let mut flags = 0;
+        if let Some(auth) = pin_auth {
+            if pin_protocol != 1 {
+                return CTAP_PIN_AUTH_INVALID;
+            }
+            if !pin_is_set(store) {
+                return CTAP_PIN_NOT_SET;
+            }
+            let expected = fido_crypto::hmac_sha256(&self.pin_token, &[&client_data_hash]);
+            if auth.len() != 16 || !constant_time_equal(&expected[..16], auth) {
+                return CTAP_PIN_AUTH_INVALID;
+            }
+            flags |= 0x04;
+        } else if uv {
+            return CTAP_UNSUPPORTED_OPTION;
+        }
+
+        self.next_assertion = None;
+        let mut slots = [0u8; 50];
+        let count;
+        let mut credential_id = [0u8; 33];
+        let mut total;
+        if let Some(encoded_allow) = allow_list {
+            let mut allow = Reader::new(encoded_allow);
+            let Some(credential_count) = allow.array() else {
+                return CTAP_INVALID_CBOR;
+            };
+            let mut selected = false;
+            for _ in 0..credential_count {
+                let Some(fields) = allow.map() else {
+                    return CTAP_INVALID_CBOR;
+                };
+                for _ in 0..fields {
+                    let Some(name) = allow.text() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    if name == b"id" {
+                        let Some(id) = allow.bytes() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        if !selected && credential_id_valid(store, id, &rp_id_hash) {
+                            credential_id.copy_from_slice(id);
+                            selected = true;
+                        }
+                    } else if !allow.skip() {
+                        return CTAP_INVALID_CBOR;
+                    }
+                }
+            }
+            if !selected {
+                return 0x2e;
+            }
+            count = 0;
+            total = 1;
+        } else {
+            let mut found = 0;
+            for slot in 0..resident::RECORDS_MAX {
+                if resident::get(store, slot)
+                    .is_some_and(|record| record.rp_id_hash() == rp_id_hash)
+                {
+                    let mut index = found;
+                    while index > 0 {
+                        let previous = resident::get(store, slots[index - 1] as usize)
+                            .map_or(0, |record| record.created());
+                        let current =
+                            resident::get(store, slot).map_or(0, |record| record.created());
+                        if previous >= current {
+                            break;
+                        }
+                        slots[index] = slots[index - 1];
+                        index -= 1;
+                    }
+                    slots[index] = slot as u8;
+                    found += 1;
+                }
+            }
+            if found == 0 {
+                return 0x2e;
+            }
+            count = found;
+            total = found;
+            let Some(first) = resident::get(store, slots[0] as usize) else {
+                return CTAP_OTHER;
+            };
+            credential_id.copy_from_slice(first.credential_id());
+        }
+
+        if up {
+            if !wait_presence(store, button).await {
+                self.next_assertion = None;
+                return CTAP_USER_ACTION_TIMEOUT;
+            }
+            flags |= 0x01;
+        }
+        let user = resident::find(store, &credential_id).map(|(_, record)| record);
+        if allow_list.is_none() && total > 1 {
+            self.next_assertion = Some(NextAssertion {
+                slots,
+                count,
+                next: 1,
+                rp_id_hash,
+                client_data_hash,
+                flags,
+                at: embassy_time::Instant::now(),
+            });
+        }
+        Self::write_assertion(
+            writer,
+            &credential_id,
+            &rp_id_hash,
+            &client_data_hash,
+            flags,
+            user.as_ref(),
+            total,
+            store,
+        )
+    }
+
+    fn get_next_assertion<T: Platform>(
+        &mut self,
+        writer: &mut Writer,
+        store: &mut PersistentStore<T>,
+    ) -> u8 {
+        let Some(state) = self.next_assertion.as_mut() else {
+            return CTAP_NOT_ALLOWED;
+        };
+        if state.next >= state.count || state.at.elapsed().as_millis() > 30_000 {
+            self.next_assertion = None;
+            return CTAP_NOT_ALLOWED;
+        }
+        let Some(record) = resident::get(store, state.slots[state.next] as usize) else {
+            return CTAP_OTHER;
+        };
+        state.next += 1;
+        state.at = embassy_time::Instant::now();
+        let state_done = state.next >= state.count;
+        let status = Self::write_assertion(
+            writer,
+            record.credential_id(),
+            &state.rp_id_hash,
+            &state.client_data_hash,
+            state.flags,
+            Some(&record),
+            1,
+            store,
+        );
+        if state_done {
+            self.next_assertion = None;
+        }
+        status
+    }
+
+    fn write_assertion<T: Platform>(
+        writer: &mut Writer,
+        credential_id: &[u8],
+        rp_id_hash: &[u8; 32],
+        client_data_hash: &[u8; 32],
+        flags: u8,
+        user: Option<&Resident>,
+        total: usize,
+        store: &mut PersistentStore<T>,
+    ) -> u8 {
+        let Some(mut master) = resident::master_key(store) else {
+            return CTAP_OTHER;
+        };
+        let mut seed =
+            fido_crypto::hmac_sha256(&master, &[b"key", rp_id_hash, &credential_id[1..17]]);
+        master.zeroize();
+        let private_result = fido_crypto::private_from_seed(&seed);
+        seed.zeroize();
+        let Some(mut private) = private_result else {
+            return CTAP_OTHER;
+        };
+        let mut auth_data = [0u8; 37];
+        auth_data[..32].copy_from_slice(rp_id_hash);
+        auth_data[32] = flags;
+        auth_data[33..].copy_from_slice(&resident::next_counter(store).to_be_bytes());
+        let digest = hash_parts(&auth_data, client_data_hash);
+        let Some(signature) = fido_crypto::sign_digest_der(&private, &digest) else {
+            private.zeroize();
+            return CTAP_OTHER;
+        };
+        private.zeroize();
+
+        let mut fields = 3 + if user.is_some() { 1 } else { 0 } + if total > 1 { 1 } else { 0 };
+        writer.map(fields);
+        writer.int(1);
+        writer.map(2);
+        writer.text("id");
+        writer.bytes(credential_id);
+        writer.text("type");
+        writer.text("public-key");
+        writer.int(2);
+        writer.bytes(&auth_data);
+        writer.int(3);
+        writer.bytes(&signature);
+        if let Some(user) = user {
+            let names = flags & 0x04 != 0 && total > 1;
+            let username = user.user_name();
+            let display_name = user.display_name();
+            fields = 1
+                + if names && !username.is_empty() { 1 } else { 0 }
+                + if names && !display_name.is_empty() {
+                    1
+                } else {
+                    0
+                };
+            writer.int(4);
+            writer.map(fields);
+            writer.text("id");
+            writer.bytes(user.user_id());
+            if names && !username.is_empty() {
+                writer.text("name");
+                writer.text(&username);
+            }
+            if names && !display_name.is_empty() {
+                writer.text("displayName");
+                writer.text(&display_name);
+            }
+        }
+        if total > 1 {
+            writer.int(5);
+            writer.uint(total as u64);
+        }
+        CTAP_OK
+    }
+
+    fn client_pin<T: Platform>(
+        &mut self,
+        encoded: &[u8],
+        writer: &mut Writer,
+        store: &mut PersistentStore<T>,
+        rng: &mut crate::commands::DeviceRng,
+    ) -> u8 {
+        let mut reader = Reader::new(encoded);
+        let Some(pairs) = reader.map() else {
+            return CTAP_INVALID_CBOR;
+        };
+        let mut protocol = 0i64;
+        let mut subcommand = 0i64;
+        let mut platform_public = None;
+        let mut pin_auth = None;
+        let mut new_pin_encrypted = None;
+        let mut pin_hash_encrypted = None;
+        for _ in 0..pairs {
+            let Some(key) = reader.int() else {
+                return CTAP_INVALID_CBOR;
+            };
+            let valid = match key {
+                1 => reader.int().map(|v| protocol = v).is_some(),
+                2 => reader.int().map(|v| subcommand = v).is_some(),
+                3 => read_cose_public(&mut reader)
+                    .map(|v| platform_public = Some(v))
+                    .is_some(),
+                4 => reader.bytes().map(|v| pin_auth = Some(v)).is_some(),
+                5 => reader
+                    .bytes()
+                    .map(|v| new_pin_encrypted = Some(v))
+                    .is_some(),
+                6 => reader
+                    .bytes()
+                    .map(|v| pin_hash_encrypted = Some(v))
+                    .is_some(),
+                _ => reader.skip(),
+            };
+            if !valid {
+                return CTAP_INVALID_CBOR;
+            }
+        }
+        if protocol != 1 {
+            return CTAP_INVALID_PARAMETER;
+        }
+        match subcommand {
+            1 => {
+                writer.map(1);
+                writer.int(3);
+                writer.uint(pin_retries(store) as u64);
+                CTAP_OK
+            }
+            2 => {
+                writer.map(1);
+                writer.int(1);
+                put_cose_public(writer, &self.ka_public, -25);
+                CTAP_OK
+            }
+            3 | 4 | 5 => {
+                let Some(peer_public) = platform_public else {
+                    return CTAP_MISSING_PARAMETER;
+                };
+                let Some(mut ecdh) = fido_crypto::ecdh(&self.ka_private, &peer_public) else {
+                    return CTAP_INVALID_PARAMETER;
+                };
+                let mut shared: [u8; 32] = Sha256::digest(ecdh).into();
+                ecdh.zeroize();
+                let status = match subcommand {
+                    3 | 4 => self.set_or_change_pin(
+                        subcommand,
+                        pin_auth,
+                        new_pin_encrypted,
+                        pin_hash_encrypted,
+                        &shared,
+                        writer,
+                        store,
+                        rng,
+                    ),
+                    5 => self.get_pin_token(pin_hash_encrypted, &shared, writer, store, rng),
+                    _ => CTAP_INVALID_PARAMETER,
+                };
+                shared.zeroize();
+                status
+            }
+            _ => CTAP_INVALID_PARAMETER,
+        }
+    }
+
+    fn set_or_change_pin<T: Platform>(
+        &mut self,
+        subcommand: i64,
+        pin_auth: Option<&[u8]>,
+        new_pin_encrypted: Option<&[u8]>,
+        pin_hash_encrypted: Option<&[u8]>,
+        shared: &[u8; 32],
+        _writer: &mut Writer,
+        store: &mut PersistentStore<T>,
+        rng: &mut crate::commands::DeviceRng,
+    ) -> u8 {
+        let (Some(pin_auth), Some(new_pin_encrypted)) = (pin_auth, new_pin_encrypted) else {
+            return CTAP_MISSING_PARAMETER;
+        };
+        if subcommand == 4 && pin_hash_encrypted.is_none() {
+            return CTAP_MISSING_PARAMETER;
+        }
+        if new_pin_encrypted.len() < 64
+            || new_pin_encrypted.len() > 256
+            || new_pin_encrypted.len() % 16 != 0
+        {
+            return CTAP_PIN_POLICY;
+        }
+        if subcommand == 3 && pin_is_set(store) {
+            return CTAP_NOT_ALLOWED;
+        }
+        if subcommand == 4 && !pin_is_set(store) {
+            return CTAP_PIN_NOT_SET;
+        }
+        let mut expected = if subcommand == 3 {
+            fido_crypto::hmac_sha256(shared, &[new_pin_encrypted])
+        } else {
+            fido_crypto::hmac_sha256(
+                shared,
+                &[new_pin_encrypted, pin_hash_encrypted.unwrap_or_default()],
+            )
+        };
+        if pin_auth.len() != 16 || !constant_time_equal(&expected[..16], pin_auth) {
+            expected.zeroize();
+            return CTAP_PIN_AUTH_INVALID;
+        }
+        expected.zeroize();
+        if subcommand == 4 {
+            let pin_hash_encrypted = pin_hash_encrypted.unwrap_or_default();
+            if pin_hash_encrypted.len() != 16 {
+                return CTAP_INVALID_PARAMETER;
+            }
+            let Some(mut given) = fido_crypto::aes256_cbc(false, shared, pin_hash_encrypted) else {
+                return CTAP_INVALID_PARAMETER;
+            };
+            if given.len() != 16 {
+                given.zeroize();
+                return CTAP_INVALID_PARAMETER;
+            }
+            let mut hash: [u8; 16] = match given.as_slice().try_into() {
+                Ok(hash) => hash,
+                Err(_) => {
+                    given.zeroize();
+                    return CTAP_INVALID_PARAMETER;
+                }
+            };
+            given.zeroize();
+            let result = self.verify_pin_hash(&hash, store, rng);
+            hash.zeroize();
+            if result != CTAP_OK {
+                return result;
+            }
+        }
+        let Some(mut padded) = fido_crypto::aes256_cbc(false, shared, new_pin_encrypted) else {
+            return CTAP_OTHER;
+        };
+        let pin_len = padded
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(padded.len());
+        if !(4..=63).contains(&pin_len) {
+            padded.zeroize();
+            return CTAP_PIN_POLICY;
+        }
+        let digest = Sha256::digest(&padded[..pin_len]);
+        padded.zeroize();
+        let mut pin_hash = [0u8; 16];
+        pin_hash.copy_from_slice(&digest[..16]);
+        let saved = save_pin_hash(store, &pin_hash);
+        pin_hash.zeroize();
+        if saved {
+            self.forget_session(rng);
+            CTAP_OK
+        } else {
+            CTAP_OTHER
+        }
+    }
+
+    fn get_pin_token<T: Platform>(
+        &mut self,
+        pin_hash_encrypted: Option<&[u8]>,
+        shared: &[u8; 32],
+        writer: &mut Writer,
+        store: &mut PersistentStore<T>,
+        rng: &mut crate::commands::DeviceRng,
+    ) -> u8 {
+        let Some(pin_hash_encrypted) = pin_hash_encrypted else {
+            return CTAP_MISSING_PARAMETER;
+        };
+        if pin_hash_encrypted.len() != 16 {
+            return CTAP_MISSING_PARAMETER;
+        }
+        if !pin_is_set(store) {
+            return CTAP_PIN_NOT_SET;
+        }
+        let Some(mut given) = fido_crypto::aes256_cbc(false, shared, pin_hash_encrypted) else {
+            return CTAP_OTHER;
+        };
+        let Ok(mut hash) = <[u8; 16]>::try_from(given.as_slice()) else {
+            given.zeroize();
+            return CTAP_OTHER;
+        };
+        given.zeroize();
+        let status = self.verify_pin_hash(&hash, store, rng);
+        hash.zeroize();
+        if status != CTAP_OK {
+            return status;
+        }
+        let Some(mut encrypted) = fido_crypto::aes256_cbc(true, shared, &self.pin_token) else {
+            return CTAP_OTHER;
+        };
+        writer.map(1);
+        writer.int(2);
+        writer.bytes(&encrypted);
+        encrypted.zeroize();
+        CTAP_OK
+    }
+
+    fn verify_pin_hash<T: Platform>(
+        &mut self,
+        given: &[u8; 16],
+        store: &mut PersistentStore<T>,
+        rng: &mut crate::commands::DeviceRng,
+    ) -> u8 {
+        let retries = pin_retries(store);
+        if retries == 0 {
+            return CTAP_PIN_BLOCKED;
+        }
+        if self.failures_since_boot >= 3 {
+            return CTAP_PIN_AUTH_BLOCKED;
+        }
+        set_pin_retries(store, retries - 1);
+        let Some(mut stored) = read_pin_hash(store) else {
+            return CTAP_PIN_NOT_SET;
+        };
+        let valid = constant_time_equal(&stored, given);
+        stored.zeroize();
+        if !valid {
+            self.new_key_agreement(rng);
+            self.failures_since_boot = self.failures_since_boot.saturating_add(1);
+            if retries - 1 == 0 {
+                return CTAP_PIN_BLOCKED;
+            }
+            if self.failures_since_boot >= 3 {
+                return CTAP_PIN_AUTH_BLOCKED;
+            }
+            return CTAP_PIN_INVALID;
+        }
+        set_pin_retries(store, 8);
+        self.failures_since_boot = 0;
+        CTAP_OK
+    }
+
+    fn reset<T: Platform>(
+        &mut self,
+        store: &mut PersistentStore<T>,
+        rng: &mut crate::commands::DeviceRng,
+    ) -> Result<(), ()> {
+        let revision = store
+            .read_u32(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("rev"))
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        store.erase_namespace(&PASSKEY_NAMESPACE).map_err(|_| ())?;
+        let mut master = [0u8; 32];
+        rng.fill_random(&mut master);
+        store.set_resident_sequence(0);
+        let result = store
+            .write_blob(
+                &PASSKEY_NAMESPACE,
+                &esp_nvs::Key::from_str("master"),
+                &master,
+            )
+            .and_then(|()| {
+                store.write_u32(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("rev"), revision)
+            });
+        master.zeroize();
+        result.map_err(|_| ())?;
+        self.failures_since_boot = 0;
+        self.forget_session(rng);
+        self.new_key_agreement(rng);
+        Ok(())
+    }
+}
+
+impl Drop for Ctap {
+    fn drop(&mut self) {
+        self.pin_token.zeroize();
+        self.ka_private.zeroize();
+        self.ka_public.zeroize();
+        self.next_assertion = None;
+    }
+}
+
+async fn wait_presence<T: Platform>(
+    store: &mut PersistentStore<T>,
+    button: &Input<'static>,
+) -> bool {
+    let automatic = store
+        .read_u32(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("touch"))
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        == 1;
+    if automatic {
+        return true;
+    }
+    let mut released = !button.is_low();
+    let mut elapsed = 0;
+    while elapsed < 30_000 {
+        let down = button.is_low();
+        if !down {
+            released = true;
+        } else if released {
+            return true;
+        }
+        Timer::after_millis(10).await;
+        elapsed += 10;
+    }
+    false
+}
+
+fn read_cose_public(reader: &mut Reader<'_>) -> Option<[u8; 64]> {
+    let pairs = reader.map()?;
+    let mut public = [0u8; 64];
+    let mut have_x = false;
+    let mut have_y = false;
+    for _ in 0..pairs {
+        let key = reader.int()?;
+        if key == -2 || key == -3 {
+            let bytes = reader.bytes()?;
+            if bytes.len() != 32 {
+                return None;
+            }
+            let offset = if key == -2 { 0 } else { 32 };
+            public[offset..offset + 32].copy_from_slice(bytes);
+            if key == -2 {
+                have_x = true;
+            } else {
+                have_y = true;
+            }
+        } else if !reader.skip() {
+            return None;
+        }
+    }
+    (have_x && have_y).then_some(public)
+}
+
+fn put_cose_public(writer: &mut Writer, public: &[u8; 64], algorithm: i64) {
+    writer.map(5);
+    writer.int(1);
+    writer.int(2);
+    writer.int(3);
+    writer.int(algorithm);
+    writer.int(-1);
+    writer.int(1);
+    writer.int(-2);
+    writer.bytes(&public[..32]);
+    writer.int(-3);
+    writer.bytes(&public[32..]);
+}
+
+fn credential_id_valid<T: Platform>(
+    store: &mut PersistentStore<T>,
+    credential_id: &[u8],
+    rp_id_hash: &[u8; 32],
+) -> bool {
+    if credential_id.len() != 33 || credential_id[0] != 1 {
+        return false;
+    }
+    let Some(mut master) = resident::master_key(store) else {
+        return false;
+    };
+    let tag = fido_crypto::hmac_sha256(&master, &[b"tag", rp_id_hash, &credential_id[1..17]]);
+    master.zeroize();
+    constant_time_equal(&tag[..16], &credential_id[17..])
+}
+
+fn hash_parts(left: &[u8], right: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(left);
+    hash.update(right);
+    hash.finalize().into()
+}
+
+fn pin_is_set<T: Platform>(store: &mut PersistentStore<T>) -> bool {
+    let Some(mut hash) = read_pin_hash(store) else {
+        return false;
+    };
+    hash.zeroize();
+    true
+}
+
+fn read_pin_hash<T: Platform>(store: &mut PersistentStore<T>) -> Option<[u8; 16]> {
+    let mut blob = store
+        .read_blob(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("pin"))
+        .ok()??;
+    if blob.len() != 16 {
+        blob.zeroize();
+        return None;
+    }
+    let hash = blob.as_slice().try_into().ok();
+    blob.zeroize();
+    hash
+}
+
+fn save_pin_hash<T: Platform>(store: &mut PersistentStore<T>, hash: &[u8; 16]) -> bool {
+    store
+        .write_blob(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("pin"), hash)
+        .and_then(|()| set_pin_retries(store, 8))
+        .and_then(|()| bump_revision(store))
+        .is_ok()
+}
+
+fn pin_retries<T: Platform>(store: &mut PersistentStore<T>) -> u8 {
+    store
+        .read_u32(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("retries"))
+        .ok()
+        .flatten()
+        .unwrap_or(8) as u8
+}
+
+fn set_pin_retries<T: Platform>(
+    store: &mut PersistentStore<T>,
+    retries: u8,
+) -> Result<(), esp_nvs::error::Error> {
+    store.write_u32(
+        &PASSKEY_NAMESPACE,
+        &esp_nvs::Key::from_str("retries"),
+        retries as u32,
+    )
+}
+
+fn bump_revision<T: Platform>(store: &mut PersistentStore<T>) -> Result<(), esp_nvs::error::Error> {
+    let revision = store
+        .read_u32(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("rev"))?
+        .unwrap_or(0);
+    store.write_u32(
+        &PASSKEY_NAMESPACE,
+        &esp_nvs::Key::from_str("rev"),
+        revision.wrapping_add(1),
+    )
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |diff, (left, right)| diff | (*left ^ *right))
+        == 0
+}
