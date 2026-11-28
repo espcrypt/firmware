@@ -48,8 +48,9 @@ jobs:
             fi
           fi
       - name: Install Rust Xtensa toolchain
-        uses: esp-rs/xtensa-toolchain@v1
+        uses: esp-rs/xtensa-toolchain@v1.6
         with:
+          buildtargets: esp32s2,esp32s3
           version: latest
       - name: Install espflash
         shell: bash
