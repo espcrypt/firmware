@@ -25,7 +25,7 @@ impl DeviceRng {
     fn new(peripheral: esp_hal::peripherals::RNG<'_>) -> Self {
         Self(Rng::new(peripheral))
     }
-    fn fill_random(&mut self, out: &mut [u8]) {
+    pub(crate) fn fill_random(&mut self, out: &mut [u8]) {
         for chunk in out.chunks_mut(4) {
             let bytes = self.0.random().to_le_bytes();
             chunk.copy_from_slice(&bytes[..chunk.len()]);
@@ -64,6 +64,7 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
 
 impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     pub fn new(
+        rng_peripheral: esp_hal::peripherals::RNG<'static>,
         store: Option<PersistentStore<T>>,
         boot_button: Input<'static>,
         passkey_button: Option<Input<'static>>,
@@ -1380,7 +1381,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (false, Some("size must be 1 to 4096 bytes"), Value::Null);
         }
         let mut bytes = alloc::vec![0u8; size as usize];
-        self.rng.read(&mut bytes);
+        self.rng.fill_random(&mut bytes);
         let encoded = STANDARD.encode(&bytes);
         bytes.fill(0);
         (true, None, serde_json::json!({ "data": encoded }))
@@ -1539,7 +1540,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
         let mut private = [0u8; 32];
         let key = (0..8).find_map(|_| {
-            self.rng.read(&mut private);
+            self.rng.fill_random(&mut private);
             SigningKey::from_slice(&private).ok()
         });
         private.fill(0);
