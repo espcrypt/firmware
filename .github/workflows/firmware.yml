@@ -33,15 +33,16 @@ jobs:
           KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
         run: |
           . $IDF_PATH/export.sh >/dev/null
+          mkdir -p keys
           if [ -n "$KEY" ]; then
-            printf '%s\n' "$KEY" > espcrypt/secure_boot_signing_key.pem
+            printf '%s\n' "$KEY" > keys/firmware-signing-key.pem
           elif [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
             echo "::error::FIRMWARE_SIGNING_KEY is not set; refusing to release unsigned firmware"; exit 1
           else
-            espsecure.py generate_signing_key --version 2 --scheme rsa3072 espcrypt/secure_boot_signing_key.pem
+            espsecure.py generate_signing_key --version 2 --scheme rsa3072 keys/firmware-signing-key.pem
           fi
           if [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
-            fingerprint=$(openssl rsa -in espcrypt/secure_boot_signing_key.pem -modulus -noout 2>/dev/null | sed 's/^Modulus=//' | xxd -r -p | sha256sum | cut -d' ' -f1)
+            fingerprint=$(openssl rsa -in keys/firmware-signing-key.pem -modulus -noout 2>/dev/null | sed 's/^Modulus=//' | xxd -r -p | sha256sum | cut -d' ' -f1)
             if [ "$fingerprint" != f7e7305c8a6c183a6c964dcbf19de709212fa02e5b38bb04558983baa01f4e56 ]; then
               echo "::error::FIRMWARE_SIGNING_KEY does not match the key pinned by the manager app"; exit 1
             fi
@@ -77,7 +78,7 @@ jobs:
           for f in out/*-ota.bin; do
             espsecure.py verify_signature --version 2 --keyfile espcrypt/secure_boot_signing_key.pem "$f"
           done
-          rm -f espcrypt/secure_boot_signing_key.pem
+          rm -f keys/firmware-signing-key.pem
           cd out && sha256sum *.bin > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
