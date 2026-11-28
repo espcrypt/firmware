@@ -1,0 +1,86 @@
+use std::{collections::BTreeMap, env, fs, path::PathBuf};
+
+fn main() {
+    let path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("../config/firmware.toml");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let source = fs::read_to_string(path).expect("could not read config/firmware.toml");
+    let values = parse(&source);
+    println!("cargo:rustc-env=ESPCRYPT_FIRMWARE_NAME={}", get(&values, "firmware.name"));
+    let enabled = get(&values, "led.enabled");
+    let brightness: u8 = get(&values, "led.brightness").parse().expect("led.brightness must be between 0 and 255");
+    let mut output = format!(
+        "pub const ENABLED: bool = {enabled};\npub const BRIGHTNESS: u8 = {brightness};\n"
+    );
+    for (chip, key) in [
+        ("ESP32C3", "led.gpio_esp32c3"),
+        ("ESP32C6", "led.gpio_esp32c6"),
+        ("ESP32S2", "led.gpio_esp32s2"),
+        ("ESP32S3", "led.gpio_esp32s3"),
+    ] {
+        let pin: u8 = get(&values, key).parse().expect("LED GPIO must be between 0 and 255");
+        output.push_str(&format!("pub const GPIO_{chip}: u8 = {pin};\n"));
+    }
+    for action in [
+        "locked",
+        "unlocked",
+        "no_passphrase",
+        "unlocking",
+        "backup_sync",
+        "updating",
+        "boot_confirm",
+        "wrong_passphrase",
+    ] {
+        let color = parse_color(get(&values, &format!("led.actions.{action}.color")));
+        let pattern = get(&values, &format!("led.actions.{action}.pattern"));
+        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "solid"].contains(&pattern) {
+            panic!("unsupported LED pattern for actions.{action}.pattern");
+        }
+        let constant = action.to_ascii_uppercase();
+        output.push_str(&format!(
+            "pub const {constant}: ActionConfig = ActionConfig {{ color: [{}, {}, {}], pattern: Pattern::{} }};\n",
+            color[0], color[1], color[2], pattern_variant(pattern)
+        ));
+    }
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("led_config.rs");
+    fs::write(out, output).expect("could not write generated LED configuration");
+}
+
+fn parse(source: &str) -> BTreeMap<String, String> {
+    let mut section = String::new();
+    let mut values = BTreeMap::new();
+    for line in source.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_owned();
+            continue;
+        }
+        let (key, value) = line.split_once('=').expect("invalid LED config entry");
+        values.insert(format!("{}.{}", section, key.trim()), value.trim().trim_matches('"').to_owned());
+    }
+    values
+}
+
+fn get<'a>(values: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+    values.get(key).unwrap_or_else(|| panic!("missing {key} in config/firmware.toml"))
+}
+
+fn parse_color(value: &str) -> [u8; 3] {
+    let hex = value.strip_prefix('#').expect("LED color must use #RRGGBB format");
+    assert_eq!(hex.len(), 6, "LED color must use #RRGGBB format");
+    [
+        u8::from_str_radix(&hex[0..2], 16).expect("invalid LED color"),
+        u8::from_str_radix(&hex[2..4], 16).expect("invalid LED color"),
+        u8::from_str_radix(&hex[4..6], 16).expect("invalid LED color"),
+    ]
+}
+
+fn pattern_variant(value: &str) -> &'static str {
+    match value {
+        "slow_blink" => "SlowBlink",
+        "fast_blink" => "FastBlink",
+        "blink" => "Blink",
+        "triple_pulse" => "TriplePulse",
+        "solid" => "Solid",
+        _ => unreachable!(),
+    }
+}
