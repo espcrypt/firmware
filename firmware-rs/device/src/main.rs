@@ -59,7 +59,20 @@ compile_error!("select exactly one chip feature");
 
 use esp_backtrace as _;
 
-esp_bootloader_esp_idf::esp_app_desc!();
+esp_bootloader_esp_idf::esp_app_desc!(
+    match option_env!("FIRMWARE_VERSION") {
+        Some(version) => version,
+        None => env!("CARGO_PKG_VERSION"),
+    },
+    env!("CARGO_PKG_NAME"),
+    esp_bootloader_esp_idf::BUILD_TIME,
+    esp_bootloader_esp_idf::BUILD_DATE,
+    esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+    esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+    0,
+    u16::MAX,
+    esp_bootloader_esp_idf::SECURE_VERSION
+);
 
 #[esp_hal_embassy::main]
 async fn main(_spawner: Spawner) {
@@ -106,7 +119,7 @@ async fn main(_spawner: Spawner) {
         all(feature = "chip-s3", not(feature = "passkey-store"))
     ))]
     {
-        use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
+        use esp_hal::usb_serial_jtag::UsbSerialJtag;
         let (mut rx, mut tx) = UsbSerialJtag::new(peripherals.USB_DEVICE)
             .into_async()
             .split();
