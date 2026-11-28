@@ -7,3 +7,5 @@ esp32-passkey/sdkconfig
 hardware/**/*.stl
 hardware/**/*.3mf
 .DS_Store
+/target/release
+/target
