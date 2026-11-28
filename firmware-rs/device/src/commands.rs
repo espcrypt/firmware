@@ -3,6 +3,8 @@ use core::{convert::Infallible, fmt::Write as _};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use embassy_time::Timer;
+use embedded_storage::{ReadStorage, Storage as FlashWrite};
+use esp_bootloader_esp_idf::{ota_updater::OtaUpdater, partitions::PARTITION_TABLE_MAX_LEN};
 use esp_hal::gpio::Input;
 use esp_hal::rng::Rng;
 use espcrypt_protocol::{AsyncLineHandler, Command, Request, VaultReply};
@@ -47,6 +49,10 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     import_received: usize,
     import_revision: u32,
     restart_after_response: bool,
+    ota_expected: usize,
+    ota_received: usize,
+    ota_active: bool,
+    ota_first_byte: Option<u8>,
     boot_button: Input<'static>,
     passkey_button: Option<Input<'static>>,
     pin_failures_since_boot: u8,
@@ -92,6 +98,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             import_received: 0,
             import_revision: 0,
             restart_after_response: false,
+            ota_expected: 0,
+            ota_received: 0,
+            ota_active: false,
+            ota_first_byte: None,
             boot_button,
             passkey_button,
             pin_failures_since_boot: 0,
@@ -219,7 +229,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         {
             return (false, Some("unknown command"), Value::Null);
         }
-        if !matches!(command, Command::Status | Command::InitStorage) && self.store.is_none() {
+        if !matches!(
+            command,
+            Command::Status
+                | Command::InitStorage
+                | Command::OtaBegin
+                | Command::OtaWrite
+                | Command::OtaAbort
+                | Command::OtaEnd
+        ) && self.store.is_none()
+        {
             return (false, Some("Vault storage is not initialized"), Value::Null);
         }
         match command {
@@ -376,8 +395,148 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::RadioSet => self.set_radio(request.data.as_deref()).await,
             Command::RadioPair => self.pair_radio(request.label.as_deref()).await,
             Command::RadioUnpair => self.unpair_radio(request.label.as_deref()),
+            Command::OtaBegin => self.ota_begin(request.size),
+            Command::OtaWrite => self.ota_write(request.data.as_deref()),
+            Command::OtaAbort => self.ota_abort(),
+            Command::OtaEnd => self.ota_end(),
             _ => (false, Some("command not yet implemented"), Value::Null),
         }
+    }
+
+    fn ota_updater<'a>(
+        flash: &'a mut esp_storage::FlashStorage,
+        partition_table: &'a mut [u8; PARTITION_TABLE_MAX_LEN],
+    ) -> Result<OtaUpdater<'a, esp_storage::FlashStorage>, ()> {
+        OtaUpdater::new(flash, partition_table).map_err(|_| ())
+    }
+
+    fn ota_begin(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
+        if self.ota_active {
+            return (
+                false,
+                Some("firmware update is already running"),
+                Value::Null,
+            );
+        }
+        let Some(size) = size.filter(|n| n.is_finite() && *n >= 32.0 && *n <= 0x1e0000 as f64)
+        else {
+            return (
+                false,
+                Some("firmware image is empty or invalid"),
+                Value::Null,
+            );
+        };
+        let expected = size as usize;
+        let mut flash = esp_storage::FlashStorage::new();
+        let mut partition_table = [0u8; PARTITION_TABLE_MAX_LEN];
+        let Ok(mut updater) = Self::ota_updater(&mut flash, &mut partition_table) else {
+            return (
+                false,
+                Some("could not start signed firmware update"),
+                Value::Null,
+            );
+        };
+        let Ok((partition, _)) = updater.next_partition() else {
+            return (
+                false,
+                Some("could not start signed firmware update"),
+                Value::Null,
+            );
+        };
+        if expected > partition.capacity() {
+            return (
+                false,
+                Some("firmware image does not fit the OTA slot"),
+                Value::Null,
+            );
+        }
+        self.ota_expected = expected;
+        self.ota_received = 0;
+        self.ota_first_byte = None;
+        self.ota_active = true;
+        (true, None, Value::Null)
+    }
+
+    fn ota_write(&mut self, encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        if !self.ota_active {
+            return (false, Some("no firmware update is running"), Value::Null);
+        }
+        let Some(encoded) = encoded else {
+            self.ota_abort();
+            return (false, Some("invalid firmware chunk"), Value::Null);
+        };
+        let mut decoded = Vec::new();
+        if STANDARD.decode_vec(encoded, &mut decoded).is_err()
+            || decoded.is_empty()
+            || self.ota_received.saturating_add(decoded.len()) > self.ota_expected
+        {
+            decoded.zeroize();
+            self.ota_abort();
+            return (false, Some("invalid firmware chunk"), Value::Null);
+        }
+        if self.ota_first_byte.is_none() {
+            self.ota_first_byte = decoded.first().copied();
+        }
+        let decoded_len = decoded.len();
+        let mut flash = esp_storage::FlashStorage::new();
+        let mut partition_table = [0u8; PARTITION_TABLE_MAX_LEN];
+        let written =
+            Self::ota_updater(&mut flash, &mut partition_table).and_then(|mut updater| {
+                let (mut partition, _) = updater.next_partition().map_err(|_| ())?;
+                partition
+                    .write(self.ota_received as u32, &decoded)
+                    .map_err(|_| ())
+            });
+        decoded.zeroize();
+        if written.is_err() {
+            self.ota_abort();
+            return (false, Some("writing firmware chunk failed"), Value::Null);
+        }
+        self.ota_received += decoded_len;
+        (true, None, Value::Null)
+    }
+
+    fn ota_abort(&mut self) -> (bool, Option<&'static str>, Value) {
+        self.ota_active = false;
+        self.ota_expected = 0;
+        self.ota_received = 0;
+        self.ota_first_byte = None;
+        (true, None, Value::Null)
+    }
+
+    fn ota_end(&mut self) -> (bool, Option<&'static str>, Value) {
+        if !self.ota_active {
+            return (false, Some("no firmware update is running"), Value::Null);
+        }
+        if self.ota_received != self.ota_expected {
+            self.ota_abort();
+            return (false, Some("firmware image is incomplete"), Value::Null);
+        }
+        if self.ota_first_byte != Some(0xe9) {
+            self.ota_abort();
+            return (
+                false,
+                Some("firmware signature or image validation failed"),
+                Value::Null,
+            );
+        }
+        let mut flash = esp_storage::FlashStorage::new();
+        let mut partition_table = [0u8; PARTITION_TABLE_MAX_LEN];
+        let activated = Self::ota_updater(&mut flash, &mut partition_table)
+            .and_then(|mut updater| updater.activate_next_partition().map_err(|_| ()));
+        self.ota_active = false;
+        self.ota_expected = 0;
+        self.ota_received = 0;
+        self.ota_first_byte = None;
+        if activated.is_err() {
+            return (
+                false,
+                Some("could not select updated firmware"),
+                Value::Null,
+            );
+        }
+        self.restart_after_response = true;
+        (true, None, Value::Null)
     }
 
     fn passkey_status(&mut self) -> Value {
