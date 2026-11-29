@@ -4,8 +4,8 @@ author = "Jeff53978 / Jeffrey Reij <jreij@proton.me>"
 
 [layout]
 flash_size_mb = 4
-app_offset = 262144
-app_size = 1048576
+app_offset = 524288
+app_size = 1835008
 
 [manager]
 factory_asset_suffix = "factory"
