@@ -10,6 +10,47 @@ static mut CRASH_MAGIC: u32 = 0;
 static mut CRASH_LEN: u32 = 0;
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut CRASH_TEXT: [u8; CAPACITY] = [0; CAPACITY];
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut STAGE: u32 = 0;
+
+const STAGE_MAGIC: u32 = 0x5354_0000;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum Stage {
+    Boot = 1,
+    Usb,
+    RadioInit,
+    Wifi,
+    BleHost,
+    BleAdvertise,
+    BleConnected,
+    Stable,
+}
+
+const STAGE_NAMES: [&str; 9] = [
+    "",
+    "boot",
+    "usb",
+    "radio init",
+    "wifi start",
+    "bluetooth host",
+    "bluetooth advertising",
+    "bluetooth connection",
+    "stable",
+];
+
+pub fn stage(stage: Stage) {
+    unsafe { core::ptr::addr_of_mut!(STAGE).write_volatile(STAGE_MAGIC | stage as u32) }
+}
+
+fn previous_stage() -> &'static str {
+    let raw = unsafe { core::ptr::addr_of!(STAGE).read_volatile() };
+    if raw & 0xffff_ff00 != STAGE_MAGIC {
+        return "";
+    }
+    STAGE_NAMES.get((raw & 0xff) as usize).copied().unwrap_or("")
+}
 
 static LAST: spin::Once<String> = spin::Once::new();
 
@@ -43,14 +84,20 @@ fn record(args: core::fmt::Arguments<'_>) {
 
 pub fn collect() {
     LAST.call_once(|| unsafe {
-        if core::ptr::addr_of!(CRASH_MAGIC).read_volatile() != MAGIC {
-            return String::new();
+        let stage = previous_stage();
+        if core::ptr::addr_of!(CRASH_MAGIC).read_volatile() == MAGIC {
+            core::ptr::addr_of_mut!(CRASH_MAGIC).write_volatile(0);
+            let len = (core::ptr::addr_of!(CRASH_LEN).read_volatile() as usize).min(CAPACITY);
+            let text = core::ptr::addr_of!(CRASH_TEXT).read_volatile();
+            return alloc::format!("{} (during {stage})", String::from_utf8_lossy(&text[..len]));
         }
-        core::ptr::addr_of_mut!(CRASH_MAGIC).write_volatile(0);
-        let len = (core::ptr::addr_of!(CRASH_LEN).read_volatile() as usize).min(CAPACITY);
-        let text = core::ptr::addr_of!(CRASH_TEXT).read_volatile();
-        String::from_utf8_lossy(&text[..len]).into_owned()
+        let reason = alloc::format!("{:?}", esp_hal::system::reset_reason());
+        if reason.contains("Wdt") && !stage.is_empty() && stage != "stable" {
+            return alloc::format!("hung during {stage}, reset by watchdog");
+        }
+        String::new()
     });
+    stage(Stage::Boot);
 }
 
 pub fn last() -> &'static str {
