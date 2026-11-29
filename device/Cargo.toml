@@ -9,17 +9,17 @@ build = "build.rs"
 
 [features]
 default = []
-passkey-store = ["embassy-executor/nightly"]
+passkey-store = []
 passkey-only = ["passkey-store"]
-chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "esp-wifi/coex", "dep:trouble-host", "dep:heapless08", "dep:rand_chacha", "dep:rand_core", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:sha1", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
-chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "esp-wifi/ble", "esp-wifi/coex", "dep:sha1", "dep:trouble-host", "dep:heapless08", "dep:rand_chacha", "dep:rand_core", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
-chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "esp-wifi/coex", "dep:trouble-host", "dep:heapless08", "dep:rand_chacha", "dep:rand_core", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 
 [dependencies]
 esp-hal = { version = "=1.0.0-rc.0", default-features = false, features = ["rt", "unstable"] }
 esp-hal-embassy = { version = "=0.9.1", default-features = false, features = ["executors"] }
-embassy-executor = { version = "0.7", default-features = false }
+embassy-executor = { version = "0.7", default-features = false, features = ["nightly"] }
 embassy-time = { version = "=0.4.0", default-features = false }
 embassy-usb = { version = "=0.4.0", default-features = false, optional = true }
 embassy-futures = { version = "0.1", default-features = false, optional = true }
@@ -48,10 +48,6 @@ embassy-net = { version = "=0.7.1", default-features = false, features = ["dhcpv
 static_cell = { version = "2", default-features = false, optional = true }
 net-time = { package = "embassy-time", version = "0.5.1", default-features = false, optional = true }
 embassy-sync = { version = "0.7", default-features = false }
-heapless08 = { package = "heapless", version = "0.8", default-features = false, optional = true }
-rand_chacha = { version = "0.3", default-features = false, optional = true }
-rand_core = { version = "0.6", default-features = false, optional = true }
-trouble-host = { version = "=0.2.4", default-features = false, features = ["peripheral", "gatt", "derive", "security", "default-packet-pool"], optional = true }
 espcrypt-protocol = { path = "../protocol" }
 espcrypt-vault-core = { path = "../vault-core" }
 
