@@ -22,7 +22,6 @@ const CTAP_KEY_STORE_FULL: u8 = 0x28;
 const CTAP_INVALID_CBOR: u8 = 0x12;
 const CTAP_MISSING_PARAMETER: u8 = 0x14;
 const CTAP_UNSUPPORTED_OPTION: u8 = 0x2b;
-const CTAP_KEEPALIVE_CANCEL: u8 = 0x2d;
 const CTAP_USER_ACTION_TIMEOUT: u8 = 0x2f;
 const CTAP_NOT_ALLOWED: u8 = 0x30;
 const CTAP_PIN_INVALID: u8 = 0x31;
@@ -603,7 +602,7 @@ impl Ctap {
         let mut slots = [0u8; 50];
         let count;
         let mut credential_id = [0u8; 33];
-        let mut total;
+        let total;
         if let Some(encoded_allow) = allow_list {
             let mut allow = Reader::new(encoded_allow);
             let Some(credential_count) = allow.array() else {
