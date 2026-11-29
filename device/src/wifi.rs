@@ -325,3 +325,34 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
         tx.fill(0);
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn esp_wifi_allocate_from_internal_ram(size: usize) -> *mut u8 {
+    let total = size + 4;
+    unsafe {
+        let pointer = esp_alloc::HEAP.alloc_caps(
+            esp_alloc::MemoryCapability::Internal.into(),
+            core::alloc::Layout::from_size_align_unchecked(total, 4),
+        );
+        if pointer.is_null() {
+            return pointer;
+        }
+        *(pointer as *mut usize) = total;
+        pointer.add(4)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn esp_wifi_deallocate_internal_ram(pointer: *mut u8) {
+    use core::alloc::GlobalAlloc;
+    unsafe {
+        let base = pointer.sub(4);
+        let total = *(base as *const usize);
+        esp_alloc::HEAP.dealloc(base, core::alloc::Layout::from_size_align_unchecked(total, 4));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn esp_wifi_free_internal_heap() -> usize {
+    esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+}
