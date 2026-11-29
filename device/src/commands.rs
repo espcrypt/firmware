@@ -450,11 +450,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::PasskeyExport => self.passkey_export(),
             Command::PasskeyImport => self.passkey_import(request.data.as_deref()),
             Command::RadioGet => (true, None, self.radio_status()),
-            Command::RadioSet | Command::RadioPair => (
-                false,
-                Some("Wi-Fi networking is not available in this firmware build"),
-                Value::Null,
-            ),
+            Command::RadioSet => self.set_radio(request.data.as_deref()).await,
+            Command::RadioPair => self.pair_radio(request.label.as_deref()).await,
             Command::RadioUnpair => self.unpair_radio(request.label.as_deref()),
             Command::RadioDevConfirm => {
                 if self.confirm_boot(30).await {
