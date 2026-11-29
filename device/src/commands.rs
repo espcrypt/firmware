@@ -2511,11 +2511,24 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             }
         };
         let id = request.id.unwrap_or(0);
-        if request.command() == Some(Command::Unlock) {
-            crate::led::set_state(crate::led::UNLOCKING);
+        match request.command() {
+            Some(Command::Unlock) => crate::led::set_state(crate::led::UNLOCKING),
+            Some(Command::SetupPin | Command::ChangePin) => {
+                crate::led::set_state(crate::led::BUSY)
+            }
+            Some(Command::BackupExport | Command::BackupImportBegin | Command::BackupImportWrite) => {
+                crate::led::set_state(crate::led::BACKUP_SYNC)
+            }
+            _ => {}
         }
         let (ok, error, result) = self.dispatch(request).await;
-        self.set_led_from_storage();
+        if self.ota_active {
+            crate::led::set_state(crate::led::UPDATING);
+        } else if self.import_buffer.is_some() {
+            crate::led::set_state(crate::led::BACKUP_SYNC);
+        } else {
+            self.set_led_from_storage();
+        }
         Self::encode_reply(id, ok, error, result)
     }
 
