@@ -34,7 +34,7 @@ pattern = "breathe"
 
 [led.actions.unlocking]
 color = "#ff8000"
-pattern = "double_pulse"
+pattern = "fast_blink"
 
 [led.actions.backup_sync]
 color = "#00ff00"
