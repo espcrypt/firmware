@@ -12,6 +12,7 @@ use trouble_host::{BondInformation, IdentityResolvingKey, LongTermKey};
 use zeroize::Zeroize;
 
 use crate::commands::SharedDeviceCommands;
+use crate::crash;
 use crate::remote::{REQUEST_CAP, SessionHandler};
 use espcrypt_protocol::{AsyncLineHandler, LineDecoder, LineEvent};
 
@@ -479,6 +480,7 @@ pub async fn ble_task(
     bonds: Vec<[u8; BOND_LEN]>,
     mut seed: [u8; 32],
 ) {
+    crash::stage(crash::Stage::BleHost);
     let connector = BleConnector::new(radio, bt);
     let controller: ExternalController<_, 20> = ExternalController::new(connector);
     let mut generator = rand_chacha::ChaCha20Rng::from_seed(seed);
@@ -541,6 +543,7 @@ pub async fn ble_task(
         )
         .unwrap_or(0);
         loop {
+            crash::stage(crash::Stage::BleAdvertise);
             let advertiser = match peripheral
                 .advertise(
                     &AdvertisementParameters::default(),
@@ -563,6 +566,7 @@ pub async fn ble_task(
             let Ok(connection) = connection.with_attribute_server(&server) else {
                 continue;
             };
+            crash::stage(crash::Stage::BleConnected);
             serve_connection(&server, &connection, shared).await;
         }
     };
