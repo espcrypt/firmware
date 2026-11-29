@@ -11,10 +11,10 @@ build = "build.rs"
 default = []
 passkey-store = ["embassy-executor/nightly"]
 passkey-only = ["passkey-store"]
-chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3"]
+chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell"]
 chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:embassy-usb", "dep:embassy-futures"]
-chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures"]
-chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6"]
+chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell"]
+chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell"]
 
 [dependencies]
 esp-hal = { version = "=1.0.0-rc.0", default-features = false, features = ["rt", "unstable"] }
@@ -42,6 +42,10 @@ aes = { version = "0.8", default-features = false }
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"] }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 spin = { version = "0.9", default-features = false, features = ["once", "portable_atomic"] }
+esp-wifi = { version = "=0.15.1", default-features = false, features = ["builtin-scheduler"], optional = true }
+embassy-net = { version = "=0.7.1", default-features = false, features = ["dhcpv4", "tcp", "udp"], optional = true }
+static_cell = { version = "2", default-features = false, optional = true }
+embassy-sync = { version = "0.7", default-features = false }
 espcrypt-protocol = { path = "../protocol" }
 espcrypt-vault-core = { path = "../vault-core" }
 
