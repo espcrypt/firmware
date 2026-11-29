@@ -179,6 +179,23 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         crate::led::set_state(state);
     }
 
+    pub(crate) fn passkey_ready(&self) -> bool {
+        #[cfg(all(
+            feature = "passkey-store",
+            any(feature = "chip-s2", feature = "chip-s3")
+        ))]
+        {
+            self.passkey_ready
+        }
+        #[cfg(not(all(
+            feature = "passkey-store",
+            any(feature = "chip-s2", feature = "chip-s3")
+        )))]
+        {
+            false
+        }
+    }
+
     async fn confirm_boot(&mut self, seconds: u64) -> bool {
         let mut released = !self.boot_button.is_low();
         let mut elapsed_ms = 0;
@@ -2552,5 +2569,39 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             Timer::after_millis(500).await;
             esp_hal::system::software_reset();
         }
+    }
+}
+
+impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for SharedDeviceHandler<'_, T> {
+    type Error = Infallible;
+
+    async fn handle(&mut self, request: &[u8]) -> Result<FixedVec<u8, 12_288>, Self::Error> {
+        self.shared.lock().await.handle(request).await
+    }
+
+    fn too_large(&mut self) -> Result<FixedVec<u8, 12_288>, Self::Error> {
+        DeviceCommands::<T>::encode_reply(0, false, Some("invalid JSON request"), Value::Null)
+    }
+
+    async fn after_response(&mut self) {
+        self.shared.lock().await.after_response().await;
+    }
+}
+
+#[cfg(all(
+    feature = "passkey-store",
+    any(feature = "chip-s2", feature = "chip-s3")
+))]
+impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for SharedDeviceHandler<'_, T> {
+    fn ctap_ready(&self) -> bool {
+        self.passkey_ready
+    }
+
+    fn wink(&self) {
+        crate::led::wink();
+    }
+
+    async fn ctap(&mut self, request: &[u8]) -> Vec<u8> {
+        self.shared.lock().await.ctap(request).await
     }
 }
