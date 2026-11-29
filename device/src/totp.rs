@@ -15,6 +15,7 @@ static CLOCK_SET: AtomicBool = AtomicBool::new(false);
 static TYPE_QUEUE: Channel<CriticalSectionRawMutex, Code, 1> = Channel::new();
 
 const POLL_MS: u32 = 10;
+const IDLE_POLL_MS: u32 = 40;
 const SEQUENCE_GAP_MS: u32 = 450;
 const BUSY_RESET_MS: u32 = 250;
 
@@ -100,14 +101,20 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
     let mut wait_release = false;
     let mut busy_ms = 0u32;
     loop {
-        Timer::after_millis(u64::from(POLL_MS)).await;
+        let interval = if was_down || presses > 0 || wait_release || busy_ms > 0 {
+            POLL_MS
+        } else {
+            IDLE_POLL_MS
+        };
+        Timer::after_millis(u64::from(interval)).await;
+        let elapsed = interval;
         let down = match shared.try_lock() {
             Ok(commands) => {
                 busy_ms = 0;
                 commands.boot_low()
             }
             Err(_) => {
-                busy_ms = busy_ms.saturating_add(POLL_MS);
+                busy_ms = busy_ms.saturating_add(elapsed);
                 if busy_ms < BUSY_RESET_MS {
                     continue;
                 }
@@ -129,7 +136,7 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
             if !was_down {
                 held_ms = 0;
             }
-            held_ms = held_ms.saturating_add(POLL_MS);
+            held_ms = held_ms.saturating_add(elapsed);
             was_down = true;
             idle_ms = 0;
             continue;
@@ -144,7 +151,7 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
         if presses == 0 {
             continue;
         }
-        idle_ms = idle_ms.saturating_add(POLL_MS);
+        idle_ms = idle_ms.saturating_add(elapsed);
         if idle_ms < SEQUENCE_GAP_MS {
             continue;
         }
