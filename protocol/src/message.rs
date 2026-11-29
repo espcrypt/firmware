@@ -22,6 +22,7 @@ pub struct Request<'a> {
     pub data: Option<Cow<'a, str>>,
     pub offset: Option<i64>,
     pub rev: Option<u32>,
+    pub time: Option<u64>,
 }
 
 impl<'a> Request<'a> {
@@ -96,6 +97,7 @@ pub enum Command {
     OtaEnd,
     Download,
     Restart,
+    SetTime,
 }
 
 impl Command {
@@ -142,6 +144,7 @@ impl Command {
             "ota_end" => Self::OtaEnd,
             "download" => Self::Download,
             "restart" => Self::Restart,
+            "set_time" => Self::SetTime,
             _ => return None,
         })
     }
