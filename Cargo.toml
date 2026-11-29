@@ -6,3 +6,22 @@ members = ["device", "protocol", "vault-core"]
 esp-nvs = { path = "vendor/esp-nvs" }
 esp-storage = { path = "vendor/esp-storage" }
 
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.espcrypt-vault-core]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.p256]
+opt-level = 3
