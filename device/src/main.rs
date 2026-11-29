@@ -40,14 +40,18 @@ mod fido_crypto;
 mod resident;
 mod storage;
 mod led_config {
+    #[derive(Clone, Copy)]
     pub enum Pattern {
         SlowBlink,
         FastBlink,
         Blink,
         TriplePulse,
+        DoublePulse,
+        Breathe,
         Solid,
     }
 
+    #[derive(Clone, Copy)]
     pub struct ActionConfig {
         pub color: [u8; 3],
         pub pattern: Pattern,
@@ -55,6 +59,7 @@ mod led_config {
 
     include!(concat!(env!("OUT_DIR"), "/led_config.rs"));
 }
+mod led;
 #[cfg(any(
     feature = "chip-s2",
     all(feature = "chip-s3", feature = "passkey-store")
@@ -97,7 +102,7 @@ esp_bootloader_esp_idf::esp_app_desc!(
 );
 
 #[esp_hal_embassy::main]
-async fn main(_spawner: Spawner) {
+async fn main(spawner: Spawner) {
     esp_println::println!("ESPCRYPT_BOOT:main");
     let peripherals = esp_hal::init(esp_hal::Config::default());
     esp_println::println!("ESPCRYPT_BOOT:hal");
@@ -120,7 +125,9 @@ async fn main(_spawner: Spawner) {
     esp_hal_embassy::init(timers.timer0);
     esp_println::println!("ESPCRYPT_BOOT:embassy");
 
-    let store = storage::PersistentStore::open(esp_storage::FlashStorage::new()).ok();
+    let flash = esp_storage::FlashStorage::new();
+    let flash_capacity = embedded_storage::ReadStorage::capacity(&flash);
+    let store = storage::PersistentStore::open(flash).ok();
     esp_println::println!("ESPCRYPT_BOOT:storage");
     use esp_hal::gpio::{Input, InputConfig, Pull};
     #[cfg(feature = "chip-s3")]
@@ -142,8 +149,33 @@ async fn main(_spawner: Spawner) {
     let passkey_button = None;
     let mut commands =
         commands::DeviceCommands::new(peripherals.RNG, store, boot_button, passkey_button);
+    commands.set_led_from_storage();
     #[cfg(feature = "passkey-store")]
     if commands.initialize_passkeys().is_err() {
+    }
+
+    #[cfg(feature = "chip-c3")]
+    if led_config::ENABLED {
+        led::set_rgb_present(false);
+        spawner.spawn(led::c3(peripherals.GPIO8)).unwrap();
+    }
+
+    #[cfg(feature = "chip-c6")]
+    if led_config::ENABLED {
+        led::set_rgb_present(true);
+        spawner.spawn(led::c6_rgb(peripherals.GPIO8, peripherals.RMT)).unwrap();
+        spawner.spawn(led::c6_status(peripherals.GPIO15)).unwrap();
+    }
+
+    #[cfg(feature = "chip-s3")]
+    if led_config::ENABLED {
+        if flash_capacity > 4 * 1024 * 1024 {
+            led::set_rgb_present(false);
+            spawner.spawn(led::s3_single(peripherals.GPIO21)).unwrap();
+        } else {
+            led::set_rgb_present(true);
+            spawner.spawn(led::s3_rgb(peripherals.GPIO21, peripherals.RMT)).unwrap();
+        }
     }
 
     #[cfg(any(
@@ -156,7 +188,7 @@ async fn main(_spawner: Spawner) {
         let (mut rx, mut tx) = UsbSerialJtag::new(peripherals.USB_DEVICE)
             .into_async()
             .split();
-        let _ = espcrypt_protocol::serve_lines::<40_960, 12_288, _, _, _>(
+        let _ = espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
             &mut rx,
             &mut tx,
             &mut commands,
