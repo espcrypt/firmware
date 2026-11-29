@@ -9,7 +9,7 @@ build = "build.rs"
 
 [features]
 default = []
-passkey-store = ["embassy-executor/task-arena-size-65536"]
+passkey-store = ["embassy-executor/nightly"]
 passkey-only = ["passkey-store"]
 chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3"]
 chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:embassy-usb", "dep:embassy-futures"]
