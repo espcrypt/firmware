@@ -97,7 +97,9 @@ esp_bootloader_esp_idf::esp_app_desc!(
 
 #[esp_hal_embassy::main]
 async fn main(_spawner: Spawner) {
+    esp_println::println!("ESPCRYPT_BOOT:main");
     let peripherals = esp_hal::init(esp_hal::Config::default());
+    esp_println::println!("ESPCRYPT_BOOT:hal");
     let timers = TimerGroup::new(peripherals.TIMG0);
 
     #[cfg(feature = "chip-s2")]
@@ -115,8 +117,10 @@ async fn main(_spawner: Spawner) {
     esp_alloc::heap_allocator!(size: 224 * 1024);
 
     esp_hal_embassy::init(timers.timer0);
+    esp_println::println!("ESPCRYPT_BOOT:embassy");
 
     let store = storage::PersistentStore::open(esp_storage::FlashStorage::new()).ok();
+    esp_println::println!("ESPCRYPT_BOOT:storage");
     use esp_hal::gpio::{Input, InputConfig, Pull};
     #[cfg(feature = "chip-s3")]
     let boot_button = Input::new(
@@ -176,6 +180,9 @@ async fn main(_spawner: Spawner) {
         &mut commands,
     )
     .await;
+
+    #[cfg(all(feature = "chip-s3", feature = "passkey-store"))]
+    esp_println::println!("ESPCRYPT_BOOT:usb-composite");
 
     #[cfg(all(feature = "chip-s3", feature = "passkey-store"))]
     usb_cdc::serve_composite(
