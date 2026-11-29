@@ -18,8 +18,8 @@ gpio_esp32c6 = 8
 gpio_esp32c6_status = 15
 gpio_esp32s2 = 21
 gpio_esp32s3 = 21
-brightness = 48
-rgb_order_esp32s3 = "rgb"
+brightness = 72
+rgb_order_esp32s3 = "grb"
 rgb_order_esp32c6 = "grb"
 
 [led.actions.locked]
@@ -31,20 +31,20 @@ color = "#00ff00"
 pattern = "pulse"
 
 [led.actions.no_passphrase]
-color = "#8000ff"
-pattern = "breathe"
+color = "#ff6000"
+pattern = "pulse"
 
 [led.actions.unlocking]
-color = "#ff8000"
+color = "#ff0000"
 pattern = "fast_blink"
 
 [led.actions.backup_sync]
-color = "#00ff00"
-pattern = "double_pulse"
+color = "#ff0000"
+pattern = "fast_blink"
 
 [led.actions.updating]
-color = "#ffff00"
-pattern = "double_pulse"
+color = "#ff6000"
+pattern = "fast_blink"
 
 [led.actions.boot_confirm]
 color = "#ffffff"
