@@ -50,6 +50,7 @@ mod led_config {
         TriplePulse,
         DoublePulse,
         Breathe,
+        Pulse,
         Solid,
     }
 
