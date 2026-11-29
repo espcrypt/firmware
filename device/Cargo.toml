@@ -43,7 +43,7 @@ aes = { version = "0.8", default-features = false }
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"] }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 spin = { version = "0.9", default-features = false, features = ["once", "portable_atomic"] }
-esp-wifi = { version = "=0.15.1", default-features = false, features = ["builtin-scheduler"], optional = true }
+esp-wifi = { version = "=0.15.1", default-features = false, features = ["builtin-scheduler", "esp-alloc"], optional = true }
 embassy-net = { version = "=0.7.1", default-features = false, features = ["dhcpv4", "tcp", "udp"], optional = true }
 static_cell = { version = "2", default-features = false, optional = true }
 net-time = { package = "embassy-time", version = "0.5.1", default-features = false, optional = true }
