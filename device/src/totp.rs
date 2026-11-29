@@ -16,6 +16,7 @@ static TYPE_QUEUE: Channel<CriticalSectionRawMutex, Code, 1> = Channel::new();
 
 const POLL_MS: u32 = 10;
 const SEQUENCE_GAP_MS: u32 = 450;
+const BUSY_RESET_MS: u32 = 250;
 
 pub fn set_time(unix: u64) {
     CLOCK_BASE.store(unix.saturating_sub(Instant::now().as_secs()) as u32, Ordering::Relaxed);
@@ -97,11 +98,19 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
     let mut idle_ms = 0u32;
     let mut was_down = false;
     let mut wait_release = false;
+    let mut busy_ms = 0u32;
     loop {
         Timer::after_millis(u64::from(POLL_MS)).await;
         let down = match shared.try_lock() {
-            Ok(commands) => commands.boot_low(),
+            Ok(commands) => {
+                busy_ms = 0;
+                commands.boot_low()
+            }
             Err(_) => {
+                busy_ms = busy_ms.saturating_add(POLL_MS);
+                if busy_ms < BUSY_RESET_MS {
+                    continue;
+                }
                 presses = 0;
                 held_ms = 0;
                 idle_ms = 0;
