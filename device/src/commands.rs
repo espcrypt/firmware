@@ -222,7 +222,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .as_mut()
             .ok_or(())?
             .read_blob(&crate::storage::PASSKEY_NAMESPACE, &master_key)
-            .map_err(|_| ())?;
+            .ok()
+            .flatten();
         let valid = stored_master.as_ref().is_some_and(|key| key.len() == 32);
         if let Some(master) = stored_master.as_mut() {
             master.zeroize();
