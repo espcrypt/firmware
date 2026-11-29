@@ -27,6 +27,14 @@ fn main() {
         let pin: u8 = get(&values, key).parse().expect("LED GPIO must be between 0 and 255");
         output.push_str(&format!("pub const GPIO_{chip}: u8 = {pin};\n"));
     }
+    for (chip, key) in [("ESP32S3", "led.rgb_order_esp32s3"), ("ESP32C6", "led.rgb_order_esp32c6")] {
+        let rgb = match get(&values, key) {
+            "rgb" => true,
+            "grb" => false,
+            _ => panic!("{key} must be rgb or grb"),
+        };
+        output.push_str(&format!("pub const RGB_ORDER_{chip}: bool = {rgb};\n"));
+    }
     for action in [
         "locked",
         "unlocked",
@@ -39,7 +47,7 @@ fn main() {
     ] {
         let color = parse_color(get(&values, &format!("led.actions.{action}.color")));
         let pattern = get(&values, &format!("led.actions.{action}.pattern"));
-        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "double_pulse", "breathe", "solid"].contains(&pattern) {
+        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "double_pulse", "breathe", "pulse", "solid"].contains(&pattern) {
             panic!("unsupported LED pattern for actions.{action}.pattern");
         }
         let constant = action.to_ascii_uppercase();
@@ -88,6 +96,7 @@ fn pattern_variant(value: &str) -> &'static str {
         "triple_pulse" => "TriplePulse",
         "double_pulse" => "DoublePulse",
         "breathe" => "Breathe",
+        "pulse" => "Pulse",
         "solid" => "Solid",
         _ => unreachable!(),
     }
