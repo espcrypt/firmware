@@ -442,18 +442,39 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.passkey_change_pin(request.pin.as_deref(), request.new_pin.as_deref())
             }
             Command::PasskeyReset => self.passkey_reset().await,
-            Command::PasskeyWink => (true, None, Value::Null),
+            Command::PasskeyWink => {
+                crate::led::wink();
+                (true, None, Value::Null)
+            }
             Command::PasskeyExport => self.passkey_export(),
             Command::PasskeyImport => self.passkey_import(request.data.as_deref()),
             Command::RadioGet => (true, None, self.radio_status()),
-            Command::RadioSet => self.set_radio(request.data.as_deref()).await,
-            Command::RadioPair => self.pair_radio(request.label.as_deref()).await,
+            Command::RadioSet | Command::RadioPair => (
+                false,
+                Some("Wi-Fi networking is not available in this firmware build"),
+                Value::Null,
+            ),
             Command::RadioUnpair => self.unpair_radio(request.label.as_deref()),
+            Command::RadioDevConfirm => {
+                if self.confirm_boot(30).await {
+                    (true, None, Value::Null)
+                } else {
+                    (false, Some("not confirmed: press BOOT within 30 seconds"), Value::Null)
+                }
+            }
+            Command::RadioLoop => (
+                false,
+                Some("Wi-Fi networking is not available in this firmware build"),
+                Value::Null,
+            ),
             Command::OtaBegin => self.ota_begin(request.size),
             Command::OtaWrite => self.ota_write(request.data.as_deref()),
             Command::OtaAbort => self.ota_abort(),
             Command::OtaEnd => self.ota_end(),
-            _ => (false, Some("command not yet implemented"), Value::Null),
+            Command::Download | Command::Restart => {
+                self.restart_after_response = true;
+                (true, None, Value::Null)
+            }
         }
     }
 
@@ -723,6 +744,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "firmware": "espcrypt",
             "version": crate::ESP_APP_DESC.version(),
             "chip": chip_name(),
+            "ready": self.passkey_ready,
             "rgbLed": crate::led::rgb_present(),
             "combined": !cfg!(feature = "passkey-only"),
             "deviceId": device_id,
@@ -1294,6 +1316,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             name
         };
         serde_json::json!({
+            "supported": false,
             "name": name,
             "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0 },
             "ssid": ssid,
@@ -2198,6 +2221,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for DeviceCommands<T> {
     fn ctap_ready(&self) -> bool {
         self.passkey_ready
+    }
+
+    fn wink(&self) {
+        crate::led::wink();
     }
 
     async fn ctap(&mut self, request: &[u8]) -> Vec<u8> {
