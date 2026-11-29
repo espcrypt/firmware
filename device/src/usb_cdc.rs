@@ -66,8 +66,8 @@ where
         Default::default(),
     );
     let mut config = Config::new(0x303A, 0x4001);
-    config.manufacturer = Some("ESP Crypt");
-    config.product = Some("ESP Crypt Vault");
+    config.manufacturer = Some("espcrypt");
+    config.product = Some("espcrypt lite");
     config.serial_number = None;
     config.max_power = 100;
 
@@ -91,7 +91,7 @@ where
     let mut writer = CdcWriter(sender);
 
     let usb_run = usb.run();
-    let command_run = serve_lines::<40_960, 12_288, _, _, _>(&mut reader, &mut writer, handler);
+    let command_run = serve_lines::<12_288, 12_288, _, _, _>(&mut reader, &mut writer, handler);
     let _ = embassy_futures::join::join(usb_run, command_run).await;
 }
 
@@ -232,11 +232,11 @@ where
         mac[4],
         mac[5]
     );
-    config.manufacturer = Some("ESP Crypt");
+    config.manufacturer = Some("espcrypt");
     config.product = Some(if cfg!(feature = "passkey-only") {
-        "ESP Crypt Passkey"
+        "espcrypt"
     } else {
-        "ESP Crypt + Passkey"
+        "espcrypt"
     });
     config.serial_number = Some(&usb_serial);
     config.max_power = 100;
@@ -274,7 +274,7 @@ where
 
     let usb_run = usb.run();
     let service = async {
-        let mut line_decoder = LineDecoder::<40_960>::new();
+        let mut line_decoder = LineDecoder::<12_288>::new();
         let mut cdc_input = [0u8; 128];
         let mut hid_packet = [0u8; ctaphid::PACKET_SIZE];
         let mut assembler = ctaphid::Reassembler::new();
