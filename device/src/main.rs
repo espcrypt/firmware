@@ -152,6 +152,7 @@ async fn main(spawner: Spawner) {
     commands.set_led_from_storage();
     #[cfg(feature = "passkey-store")]
     if commands.initialize_passkeys().is_err() {
+        esp_println::println!("ESPCRYPT_BOOT:passkey-store-init-failed");
     }
 
     #[cfg(feature = "chip-c3")]
