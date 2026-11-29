@@ -16,6 +16,7 @@ APP_SIZE = CONFIG["layout"]["app_size"]
 FLASH_SIZE_MB = CONFIG["layout"]["flash_size_mb"]
 OTA_SUFFIX = CONFIG["manager"]["ota_asset_suffix"]
 FACTORY_SUFFIX = CONFIG["manager"]["factory_asset_suffix"]
+MIN_STACK = 48 * 1024
 
 
 def run(*args: str) -> None:
@@ -28,17 +29,21 @@ def main() -> None:
     OUT.mkdir(exist_ok=True)
     for entry in TARGETS:
         chip, target, features = entry["chip"], entry["target"], entry["features"]
-        toolchain = "stable" if target.startswith("riscv32") else "esp"
-        if toolchain == "stable":
-            run("rustup", "target", "add", target, "--toolchain", "stable")
-        build = ["cargo", f"+{toolchain}"]
-        if toolchain == "esp":
-            build.append("-Zbuild-std=core,alloc")
+        build = ["cargo", "+esp", "-Zbuild-std=core,alloc"]
         run(
             *build, "build", "-p", "espcrypt", "--manifest-path", str(ROOT / "Cargo.toml"),
             "--target", target, "--release", "--features", features,
         )
         elf = ROOT / "target" / target / "release" / "espcrypt"
+        symbols = {}
+        for line in subprocess.run(["nm", str(elf)], capture_output=True, text=True, check=True).stdout.splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[2] in ("_stack_start", "_stack_end"):
+                symbols[fields[2]] = int(fields[0], 16)
+        stack = symbols.get("_stack_start", 0) - symbols.get("_stack_end", 0)
+        if stack < MIN_STACK:
+            raise SystemExit(f"{chip} {entry['asset']} leaves only {stack // 1024} KiB stack, need {MIN_STACK // 1024} KiB")
+        print(f"{chip} {entry['asset']}: {stack // 1024} KiB stack")
         asset = entry["asset"]
         unsigned = OUT / f"{chip}-{asset}-unsigned.bin"
         signed = OUT / f"{chip}-{asset}-{OTA_SUFFIX}.bin"
