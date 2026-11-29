@@ -981,6 +981,7 @@ dependencies = [
  "esp-metadata-generated 0.5.3",
  "esp-sync 0.3.0",
  "log",
+ "portable-atomic",
 ]
 
 [[package]]
