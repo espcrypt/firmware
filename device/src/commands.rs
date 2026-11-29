@@ -24,7 +24,7 @@ use zeroize::Zeroize;
 use crate::storage::PersistentStore;
 
 const RADIO_WIFI_MIRROR: u32 = 1 << 1;
-const WIFI_SAFE_MODE_BOOTS: u8 = 4;
+const WIFI_SAFE_MODE_BOOTS: u8 = 3;
 
 fn device_identifier() -> String {
     let mac = esp_hal::efuse::Efuse::mac_address();
@@ -249,6 +249,95 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if ssid.is_empty() {
             return None;
         }
+        let password = store
+            .read_string(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("wpass"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Some((ssid, password, name, device_identifier()))
+    }
+
+    pub(crate) fn radio_name(&mut self) -> String {
+        self.radio_status()
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("espcrypt")
+            .into()
+    }
+
+    pub(crate) fn random_seed(&mut self) -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        self.rng.fill_random(&mut seed);
+        seed
+    }
+
+    pub(crate) fn ble_bonds(&mut self) -> Vec<[u8; 40]> {
+        let mut bonds = Vec::new();
+        let Some(store) = self.store.as_mut() else {
+            return bonds;
+        };
+        for index in 0..BLE_BOND_SLOTS {
+            if let Some(mut raw) = store
+                .read_blob(&crate::storage::RADIO_NAMESPACE, &ble_bond_key(index))
+                .ok()
+                .flatten()
+            {
+                if raw.len() == 40 {
+                    let mut bond = [0u8; 40];
+                    bond.copy_from_slice(&raw);
+                    bonds.push(bond);
+                }
+                raw.zeroize();
+            }
+        }
+        bonds
+    }
+
+    pub(crate) fn store_ble_bond(&mut self, bond: &[u8; 40]) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let mut target = None;
+        let mut empty = None;
+        for index in 0..BLE_BOND_SLOTS {
+            match store
+                .read_blob(&crate::storage::RADIO_NAMESPACE, &ble_bond_key(index))
+                .ok()
+                .flatten()
+            {
+                Some(mut raw) => {
+                    if raw.len() == 40 && raw[1..7] == bond[1..7] {
+                        target = Some(index);
+                    }
+                    raw.zeroize();
+                }
+                None => {
+                    empty = empty.or(Some(index));
+                }
+            }
+        }
+        let next_key = esp_nvs::Key::from_str("bnext");
+        let index = target.or(empty).unwrap_or_else(|| {
+            let next = store
+                .read_u8(&crate::storage::RADIO_NAMESPACE, &next_key)
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                % BLE_BOND_SLOTS as u8;
+            let _ = store.write_u8(
+                &crate::storage::RADIO_NAMESPACE,
+                &next_key,
+                (next + 1) % BLE_BOND_SLOTS as u8,
+            );
+            usize::from(next)
+        });
+        let _ = store.write_blob(&crate::storage::RADIO_NAMESPACE, &ble_bond_key(index), bond);
+    }
+
+    pub(crate) fn radio_permitted(&mut self) -> bool {
+        let Some(store) = self.store.as_mut() else {
+            return true;
+        };
         let boots_key = esp_nvs::Key::from_str("boots");
         let boots = store
             .read_u8(&crate::storage::RADIO_NAMESPACE, &boots_key)
@@ -256,15 +345,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .flatten()
             .unwrap_or(0);
         if boots >= WIFI_SAFE_MODE_BOOTS {
-            return None;
+            return false;
         }
         let _ = store.write_u8(&crate::storage::RADIO_NAMESPACE, &boots_key, boots + 1);
-        let password = store
-            .read_string(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("wpass"))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        Some((ssid, password, name, device_identifier()))
+        true
     }
 
     pub(crate) fn reset_wifi_boots(&mut self) {
@@ -986,7 +1070,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 "freeEntries": stats.1,
                 "totalEntries": stats.2,
                 "entryBytes": 32,
-                "partitionBytes": crate::storage::NVS_PARTITION_SIZE
+                "partitionBytes": crate::storage::nvs_size()
             },
         })
     }
@@ -1543,6 +1627,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             name
         };
         let safe_mode = self.wifi_safe_mode();
+        #[cfg(feature = "chip-s3")]
+        let (ble_active, ble_connected) = (crate::ble::active(), crate::ble::connected());
+        #[cfg(not(feature = "chip-s3"))]
+        let (ble_active, ble_connected) = (false, false);
         serde_json::json!({
             "supported": true,
             "name": name,
@@ -1550,6 +1638,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "ssid": ssid,
             "wifiConnected": crate::wifi::connected(),
             "wifiActive": crate::wifi::active(),
+            "ble": cfg!(feature = "chip-s3"),
+            "bleActive": ble_active,
+            "bleConnected": ble_connected,
             "ip": crate::wifi::address(),
             "port": crate::wifi::PORT,
             "safeMode": safe_mode,
@@ -1853,7 +1944,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "freeEntries": entry_counts.1,
             "totalEntries": entry_counts.2,
             "entryBytes": 32,
-            "partitionBytes": crate::storage::NVS_PARTITION_SIZE,
+            "partitionBytes": crate::storage::nvs_size(),
             "containerBytes": container_bytes,
             "maxContainerBytes": espcrypt_vault_core::MAX_CONTAINER_BYTES,
             "maxObjects": 16,
@@ -1903,7 +1994,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
             },
             "totp": passkey_enabled,
-            "resetReason": "unknown",
+            "resetReason": alloc::format!("{:?}", esp_hal::system::reset_reason()),
+            "lastCrash": crate::crash::last(),
             "passkey": passkey_enabled,
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
@@ -2534,6 +2626,13 @@ fn resident_key(slot: usize) -> esp_nvs::Key {
         b'0' + (slot / 10) as u8,
         b'0' + (slot % 10) as u8,
     ];
+    esp_nvs::Key::from_slice(&name)
+}
+
+const BLE_BOND_SLOTS: usize = 4;
+
+fn ble_bond_key(slot: usize) -> esp_nvs::Key {
+    let name = [b'b', b'0' + slot as u8];
     esp_nvs::Key::from_slice(&name)
 }
 
