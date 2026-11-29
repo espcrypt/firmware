@@ -705,6 +705,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     fn passkey_status(&mut self) -> Value {
+        #[cfg(all(
+            feature = "passkey-store",
+            any(feature = "chip-s2", feature = "chip-s3")
+        ))]
+        let ready = self.passkey_ready;
+        #[cfg(not(all(
+            feature = "passkey-store",
+            any(feature = "chip-s2", feature = "chip-s3")
+        )))]
+        let ready = false;
         let Some(store) = self.store.as_mut() else {
             return Value::Null;
         };
@@ -745,7 +755,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "firmware": "espcrypt",
             "version": crate::ESP_APP_DESC.version(),
             "chip": chip_name(),
-            "ready": self.passkey_ready,
+            "ready": ready,
             "rgbLed": crate::led::rgb_present(),
             "combined": !cfg!(feature = "passkey-only"),
             "deviceId": device_id,
