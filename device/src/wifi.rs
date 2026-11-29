@@ -13,16 +13,14 @@ use esp_wifi::{
     EspWifiController,
     wifi::{AuthMethod, ClientConfiguration, Configuration, WifiController, WifiDevice, WifiEvent, WifiState},
 };
-use espcrypt_protocol::{AsyncLineHandler, VaultSession, serve_lines};
-use heapless::Vec as FixedVec;
+use espcrypt_protocol::serve_lines;
 use static_cell::StaticCell;
 use zeroize::Zeroize;
 
-use crate::commands::{SharedDeviceCommands, SharedDeviceHandler};
+use crate::commands::SharedDeviceCommands;
+use crate::remote::{REQUEST_CAP, RESPONSE_CAP, SessionHandler};
 
 pub const PORT: u16 = 7531;
-const REQUEST_CAP: usize = 20_480;
-const RESPONSE_CAP: usize = 17_408;
 
 type Shared = SharedDeviceCommands<esp_storage::FlashStorage>;
 
@@ -204,91 +202,6 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
     }
 }
 
-enum Phase {
-    Hello,
-    Finish(VaultSession),
-    Ready(VaultSession),
-    Closed,
-}
-
-struct SessionHandler {
-    shared: &'static Shared,
-    inner: SharedDeviceHandler<'static, esp_storage::FlashStorage>,
-    phase: Phase,
-}
-
-fn line(mut bytes: alloc::vec::Vec<u8>) -> Result<FixedVec<u8, RESPONSE_CAP>, ()> {
-    let out = FixedVec::from_slice(&bytes).map_err(|_| ());
-    bytes.zeroize();
-    out
-}
-
-fn error_line(reason: &'static str) -> Result<FixedVec<u8, RESPONSE_CAP>, ()> {
-    line(VaultSession::error_line(reason).map_err(|_| ())?)
-}
-
-impl AsyncLineHandler<RESPONSE_CAP> for SessionHandler {
-    type Error = ();
-
-    async fn handle(&mut self, request: &[u8]) -> Result<FixedVec<u8, RESPONSE_CAP>, ()> {
-        match core::mem::replace(&mut self.phase, Phase::Closed) {
-            Phase::Hello => {
-                let kid = match VaultSession::client_id(request) {
-                    Ok(kid) => kid,
-                    Err(error) => {
-                        return error_line(VaultSession::wire_error(error).unwrap_or("bad hello"));
-                    }
-                };
-                let material = self.shared.lock().await.session_material(&kid);
-                let Some((mut key, device_id, secret, nonce)) = material else {
-                    return error_line("unknown client");
-                };
-                let accepted = VaultSession::accept_hello(request, &key, &device_id, secret, nonce);
-                key.zeroize();
-                match accepted {
-                    Ok((session, reply)) => {
-                        self.phase = Phase::Finish(session);
-                        line(reply)
-                    }
-                    Err(error) => error_line(VaultSession::wire_error(error).unwrap_or("bad hello")),
-                }
-            }
-            Phase::Finish(mut session) => match session.finish(request) {
-                Ok(reply) => {
-                    self.phase = Phase::Ready(session);
-                    line(reply)
-                }
-                Err(error) => error_line(VaultSession::wire_error(error).unwrap_or("authentication failed")),
-            },
-            Phase::Ready(mut session) => {
-                let Ok(mut plain) = session.decrypt(request) else {
-                    return error_line("authentication failed");
-                };
-                let response = self.inner.handle(&plain).await;
-                plain.zeroize();
-                let Ok(mut response) = response;
-                let sealed = session.encrypt(&response);
-                response.as_mut_slice().fill(0);
-                let sealed = sealed.map_err(|_| ())?;
-                self.phase = Phase::Ready(session);
-                line(sealed)
-            }
-            Phase::Closed => Err(()),
-        }
-    }
-
-    fn too_large(&mut self) -> Result<FixedVec<u8, RESPONSE_CAP>, ()> {
-        self.phase = Phase::Closed;
-        error_line("message too large")
-    }
-
-    async fn after_response(&mut self) {
-        if matches!(self.phase, Phase::Ready(_)) {
-            self.inner.after_response().await;
-        }
-    }
-}
-
 #[embassy_executor::task]
 async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
     let mut rx = [0u8; 4096];
@@ -301,12 +214,7 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
         if socket.accept(PORT).await.is_err() {
             continue;
         }
-        let passkey_ready = shared.lock().await.passkey_ready();
-        let mut handler = SessionHandler {
-            shared,
-            inner: SharedDeviceHandler::new(shared, passkey_ready),
-            phase: Phase::Hello,
-        };
+        let mut handler = SessionHandler::new(shared).await;
         {
             let (mut reader, mut writer) = socket.split();
             let _ = serve_lines::<REQUEST_CAP, RESPONSE_CAP, _, _, _>(
@@ -316,7 +224,7 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
             )
             .await;
         }
-        handler.phase = Phase::Closed;
+        handler.close();
         socket.close();
         let _ = embassy_time::with_timeout(Duration::from_secs(2), socket.flush()).await;
         socket.abort();
