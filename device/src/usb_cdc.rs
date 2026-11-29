@@ -98,6 +98,7 @@ where
 #[cfg(feature = "passkey-store")]
 pub trait CtapHandler {
     fn ctap_ready(&self) -> bool;
+    fn wink(&self);
     async fn ctap(&mut self, request: &[u8]) -> alloc::vec::Vec<u8>;
 }
 
@@ -370,7 +371,10 @@ where
                                         }
                                     }
                                     ctaphid::PING => message.payload.to_vec(),
-                                    ctaphid::WINK => alloc::vec![],
+                                    ctaphid::WINK => {
+                                        handler.wink();
+                                        alloc::vec![]
+                                    }
                                     ctaphid::CBOR => {
                                         ctap_with_keepalive(
                                             &mut hid_reader,
