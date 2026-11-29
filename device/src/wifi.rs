@@ -217,11 +217,11 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
         let mut handler = SessionHandler::new(shared).await;
         {
             let (mut reader, mut writer) = socket.split();
-            let _ = serve_lines::<REQUEST_CAP, RESPONSE_CAP, _, _, _>(
+            let _ = alloc::boxed::Box::pin(serve_lines::<REQUEST_CAP, RESPONSE_CAP, _, _, _>(
                 &mut reader,
                 &mut writer,
                 &mut handler,
-            )
+            ))
             .await;
         }
         handler.close();
