@@ -27,7 +27,7 @@ def main() -> None:
         raise SystemExit("firmware signing key is missing")
     OUT.mkdir(exist_ok=True)
     for entry in TARGETS:
-        chip, target, features, variant = entry["chip"], entry["target"], entry["features"], entry["firmware"]
+        chip, target, features = entry["chip"], entry["target"], entry["features"]
         toolchain = "stable" if target.startswith("riscv32") else "esp"
         if toolchain == "stable":
             run("rustup", "target", "add", target, "--toolchain", "stable")
@@ -35,12 +35,13 @@ def main() -> None:
         if toolchain == "esp":
             build.append("-Zbuild-std=core,alloc")
         run(
-            *build, "build", "-p", "espcrypt-firmware", "--manifest-path", str(ROOT / "Cargo.toml"),
+            *build, "build", "-p", "espcrypt", "--manifest-path", str(ROOT / "Cargo.toml"),
             "--target", target, "--release", "--features", features,
         )
-        elf = ROOT / "target" / target / "release" / "espcrypt-firmware"
-        unsigned = OUT / f"{chip}-{variant}-unsigned.bin"
-        signed = OUT / f"{chip}-{variant}-{OTA_SUFFIX}.bin"
+        elf = ROOT / "target" / target / "release" / "espcrypt"
+        asset = entry["asset"]
+        unsigned = OUT / f"{chip}-{asset}-unsigned.bin"
+        signed = OUT / f"{chip}-{asset}-{OTA_SUFFIX}.bin"
         run("espflash", "save-image", "--chip", chip, "--flash-size", f"{FLASH_SIZE_MB}mb", "--flash-mode", "dio", str(elf), str(unsigned))
         run("espsecure.py", "sign_data", "--version", "2", "--keyfile", str(KEY), "--output", str(signed), str(unsigned))
         run("espsecure.py", "verify_signature", "--version", "2", "--keyfile", str(KEY), str(signed))
@@ -57,7 +58,7 @@ def main() -> None:
         factory = prefix + signed.read_bytes()
         if len(factory) > FLASH_SIZE_MB * 1024 * 1024:
             raise SystemExit(f"{chip}-{variant} factory image exceeds {FLASH_SIZE_MB} MiB flash")
-        (OUT / f"{chip}-{variant}-{FACTORY_SUFFIX}.bin").write_bytes(factory)
+        (OUT / f"{chip}-{asset}-{FACTORY_SUFFIX}.bin").write_bytes(factory)
     for chip in {entry["chip"] for entry in TARGETS}:
         (OUT / f"{chip}-prefix.bin").unlink()
 
