@@ -1,6 +1,6 @@
 #![no_std]
 #![no_main]
-#![cfg_attr(feature = "passkey-store", feature(impl_trait_in_assoc_type))]
+#![feature(impl_trait_in_assoc_type)]
 
 extern crate alloc;
 
@@ -81,8 +81,14 @@ mod led;
 mod usb_cdc;
 mod wifi;
 mod remote;
-#[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
-mod ble;
+
+pub static HEAP_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub fn note_heap(free: usize) {
+    if free < HEAP_MIN.load(core::sync::atomic::Ordering::Relaxed) {
+        HEAP_MIN.store(free, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 static SHARED_COMMANDS: StaticCell<commands::SharedDeviceCommands<esp_storage::FlashStorage>> =
     StaticCell::new();
@@ -135,6 +141,7 @@ async fn watchdog_task(
     let mut locked_seconds = 0u32;
     loop {
         embassy_time::Timer::after_secs(1).await;
+        note_heap(esp_alloc::HEAP.free());
         if shared_commands.try_lock().is_ok() {
             locked_seconds = 0;
         } else {
@@ -151,9 +158,8 @@ async fn radio_task(
     spawner: Spawner,
     timer_group: esp_hal::peripherals::TIMG1<'static>,
     wifi_radio: esp_hal::peripherals::WIFI<'static>,
-    bt: esp_hal::peripherals::BT<'static>,
     rng: Rng,
-    wifi_settings: Option<(alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String)>,
+    wifi_settings: (alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String),
     shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
 ) {
     embassy_time::Timer::after_secs(3).await;
@@ -161,7 +167,8 @@ async fn radio_task(
     let Some(radio) = wifi::init_radio(TimerGroup::new(timer_group).timer0, rng) else {
         return;
     };
-    if let Some((ssid, password, name, device_id)) = wifi_settings {
+    {
+        let (ssid, password, name, device_id) = wifi_settings;
         crash::stage(crash::Stage::Wifi);
         let started = wifi::start(
             &spawner,
@@ -177,16 +184,6 @@ async fn radio_task(
             shared_commands,
         );
         esp_println::println!("ESPCRYPT_BOOT:wifi-{}", if started { "on" } else { "failed" });
-    }
-    {
-        let (name, bonds, seed) = {
-            let mut commands = shared_commands.lock().await;
-            (commands.radio_name(), commands.ble_bonds(), commands.random_seed())
-        };
-        let started = spawner
-            .spawn(ble::ble_task(radio, bt, shared_commands, name, bonds, seed))
-            .is_ok();
-        esp_println::println!("ESPCRYPT_BOOT:ble-{}", if started { "on" } else { "failed" });
     }
     embassy_time::Timer::after_secs(60).await;
     shared_commands.lock().await.reset_wifi_boots();
@@ -215,7 +212,7 @@ async fn main(spawner: Spawner) {
     }
     #[cfg(feature = "chip-s3")]
     {
-        esp_alloc::heap_allocator!(size: 120 * 1024);
+        esp_alloc::heap_allocator!(size: 160 * 1024);
         unsafe {
             esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
                 core::ptr::addr_of_mut!(S3_RECLAIMED_HEAP).cast::<u8>(),
@@ -224,7 +221,9 @@ async fn main(spawner: Spawner) {
             ));
         }
     }
-    #[cfg(not(any(feature = "chip-s2", feature = "chip-s3")))]
+    #[cfg(feature = "chip-c3")]
+    esp_alloc::heap_allocator!(size: 156 * 1024);
+    #[cfg(feature = "chip-c6")]
     esp_alloc::heap_allocator!(size: 224 * 1024);
 
     crash::collect();
@@ -232,6 +231,7 @@ async fn main(spawner: Spawner) {
     esp_println::println!("ESPCRYPT_BOOT:embassy");
 
     let mut flash = esp_storage::FlashStorage::new();
+    #[cfg(feature = "chip-s3")]
     let flash_capacity = embedded_storage::ReadStorage::capacity(&flash);
     let (nvs_offset, nvs_size) = storage::nvs_region(&mut flash);
     let store = storage::PersistentStore::open(flash, nvs_offset, nvs_size).ok();
@@ -263,7 +263,7 @@ async fn main(spawner: Spawner) {
     }
     let passkey_ready = commands.passkey_ready();
     let wifi_settings = commands.wifi_settings();
-    let radio_permitted = commands.radio_permitted();
+    let wifi_settings = wifi_settings.filter(|_| commands.radio_permitted());
     let shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage> =
         SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
     #[cfg(all(
@@ -273,13 +273,12 @@ async fn main(spawner: Spawner) {
     spawner.spawn(totp::trigger_task(shared_commands)).unwrap();
     spawner.spawn(watchdog_task(shared_commands)).unwrap();
     crash::stage(crash::Stage::Usb);
-    if radio_permitted {
+    if let Some(wifi_settings) = wifi_settings {
         spawner
             .spawn(radio_task(
                 spawner,
                 peripherals.TIMG1,
                 peripherals.WIFI,
-                peripherals.BT,
                 rng,
                 wifi_settings,
                 shared_commands,
@@ -322,21 +321,21 @@ async fn main(spawner: Spawner) {
         let (mut rx, mut tx) = UsbSerialJtag::new(peripherals.USB_DEVICE)
             .into_async()
             .split();
-        let _ = espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
+        let _ = alloc::boxed::Box::pin(espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
             &mut rx,
             &mut tx,
             &mut command_handler,
-        )
+        ))
         .await;
     }
 
     #[cfg(all(feature = "chip-s2", feature = "passkey-store"))]
-    usb_cdc::serve_composite(
+    alloc::boxed::Box::pin(usb_cdc::serve_composite(
         peripherals.USB0,
         peripherals.GPIO20,
         peripherals.GPIO19,
         &mut command_handler,
-    )
+    ))
     .await;
 
     #[cfg(all(feature = "chip-s2", not(feature = "passkey-store")))]
@@ -352,12 +351,12 @@ async fn main(spawner: Spawner) {
     esp_println::println!("ESPCRYPT_BOOT:usb-composite");
 
     #[cfg(all(feature = "chip-s3", feature = "passkey-store"))]
-    usb_cdc::serve_composite(
+    alloc::boxed::Box::pin(usb_cdc::serve_composite(
         peripherals.USB0,
         peripherals.GPIO20,
         peripherals.GPIO19,
         &mut command_handler,
-    )
+    ))
     .await;
 
     core::future::pending::<()>().await;
