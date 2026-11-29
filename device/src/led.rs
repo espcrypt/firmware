@@ -19,6 +19,11 @@ pub const UNLOCKING: u8 = 3;
 
 static STATE: AtomicU8 = AtomicU8::new(NO_PASSPHRASE);
 static RGB_PRESENT: AtomicBool = AtomicBool::new(false);
+static WINK_TICKS: AtomicU8 = AtomicU8::new(0);
+
+pub fn wink() {
+    WINK_TICKS.store(30, Ordering::Relaxed);
+}
 
 pub fn set_rgb_present(present: bool) {
     RGB_PRESENT.store(present, Ordering::Relaxed);
@@ -71,9 +76,19 @@ fn digital_on(pattern: Pattern, ms: u32) -> bool {
 async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut led = Output::new(pin, Level::High, OutputConfig::default());
     let mut ms = 0u32;
+    let mut wink_ticks = 0u8;
     loop {
         let config = action();
-        if digital_on(config.pattern, ms) {
+        let requested = WINK_TICKS.swap(0, Ordering::Relaxed);
+        if requested > 0 { wink_ticks = requested; }
+        let on = if wink_ticks > 0 {
+            let pulse = (wink_ticks / 5) % 2 == 0;
+            wink_ticks -= 1;
+            pulse
+        } else {
+            digital_on(config.pattern, ms)
+        };
+        if on {
             led.set_low();
         } else {
             led.set_high();
@@ -114,11 +129,19 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
         )
         .unwrap();
     let mut ms = 0u32;
+    let mut wink_ticks = 0u8;
     loop {
         let config = action();
         let pattern_level = brightness(config.pattern, ms);
         let scale = (u16::from(led_config::BRIGHTNESS) * u16::from(pattern_level)) / 255;
         let mut color = config.color.map(|c| ((u16::from(c) * scale) / 255) as u8);
+        let requested = WINK_TICKS.swap(0, Ordering::Relaxed);
+        if requested > 0 { wink_ticks = requested; }
+        if wink_ticks > 0 {
+            let pulse = (wink_ticks / 5) % 2 == 0;
+            color = if pulse { [led_config::BRIGHTNESS; 3] } else { [0; 3] };
+            wink_ticks -= 1;
+        }
         if !rgb_order {
             color = [color[1], color[0], color[2]];
         }
@@ -163,9 +186,19 @@ pub async fn c6_status(pin: esp_hal::peripherals::GPIO15<'static>) {
 async fn run_single_active_high<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut led = Output::new(pin, Level::Low, OutputConfig::default());
     let mut ms = 0u32;
+    let mut wink_ticks = 0u8;
     loop {
         let config = action();
-        if digital_on(config.pattern, ms) {
+        let requested = WINK_TICKS.swap(0, Ordering::Relaxed);
+        if requested > 0 { wink_ticks = requested; }
+        let on = if wink_ticks > 0 {
+            let pulse = (wink_ticks / 5) % 2 == 0;
+            wink_ticks -= 1;
+            pulse
+        } else {
+            digital_on(config.pattern, ms)
+        };
+        if on {
             led.set_high();
         } else {
             led.set_low();
