@@ -234,10 +234,10 @@ where
         mac[5]
     );
     config.manufacturer = Some("espcrypt");
-    config.product = Some(if cfg!(feature = "passkey-only") {
+    config.product = Some(if cfg!(feature = "passkey-store") {
         "espcrypt"
     } else {
-        "espcrypt"
+        "espcrypt lite"
     });
     config.serial_number = Some(&usb_serial);
     config.max_power = 100;
