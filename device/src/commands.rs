@@ -179,6 +179,73 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         crate::led::set_state(state);
     }
 
+    pub(crate) fn boot_low(&self) -> bool {
+        self.boot_button.is_low()
+    }
+
+#[cfg(all(
+    feature = "passkey-store",
+    any(feature = "chip-s2", feature = "chip-s3")
+))]
+    pub(crate) fn totp_for_trigger(
+        &self,
+        presses: u8,
+        hold_ms: u32,
+        unix: u64,
+    ) -> Option<crate::totp::Code> {
+        if !self.vault.is_unlocked() {
+            return None;
+        }
+        let mut objects = self.objects()?;
+        let mut best: Option<(u64, Value)> = None;
+        for item in objects.as_array().into_iter().flatten() {
+            if item.get("app").and_then(Value::as_str) != Some("TOTP") {
+                continue;
+            }
+            let Some(encoded) = item.get("data").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut raw = Vec::new();
+            if STANDARD.decode_vec(encoded, &mut raw).is_err() {
+                raw.zeroize();
+                continue;
+            }
+            let record: Option<Value> = serde_json::from_slice(&raw).ok();
+            raw.zeroize();
+            let Some(mut record) = record else {
+                continue;
+            };
+            let slot_presses = record.get("bootPresses").and_then(Value::as_u64).unwrap_or(0);
+            let slot_hold = record.get("bootHoldMs").and_then(Value::as_u64).unwrap_or(0);
+            let better = best.as_ref().map_or(true, |(hold, _)| slot_hold > *hold);
+            if slot_presses == u64::from(presses) && u64::from(hold_ms) >= slot_hold && better {
+                if let Some((_, mut previous)) = best.take() {
+                    wipe_value(&mut previous);
+                }
+                best = Some((slot_hold, record));
+            } else {
+                wipe_value(&mut record);
+            }
+        }
+        wipe_value(&mut objects);
+        let (_, mut record) = best?;
+        let secret = record
+            .get("secret")
+            .and_then(Value::as_str)
+            .and_then(crate::totp::base32_decode);
+        let algorithm = record.get("algorithm").and_then(Value::as_str).unwrap_or("SHA1");
+        let digits = record.get("digits").and_then(Value::as_u64).unwrap_or(6) as u32;
+        let period = record.get("period").and_then(Value::as_u64).unwrap_or(30);
+        let code = secret
+            .as_deref()
+            .and_then(|secret| crate::totp::code(secret, algorithm, digits, period, unix));
+        if let Some(mut secret) = secret {
+            secret.zeroize();
+        }
+        wipe_value(&mut record);
+        code
+    }
+
     pub(crate) fn passkey_ready(&self) -> bool {
         #[cfg(all(
             feature = "passkey-store",
@@ -312,6 +379,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             command,
             Command::Status
                 | Command::InitStorage
+                | Command::SetTime
                 | Command::OtaBegin
                 | Command::OtaWrite
                 | Command::OtaAbort
@@ -500,6 +568,17 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::OtaWrite => self.ota_write(request.data.as_deref()),
             Command::OtaAbort => self.ota_abort(),
             Command::OtaEnd => self.ota_end(),
+            Command::SetTime => match request.time {
+                Some(unix) if unix > 1_600_000_000 => {
+                    #[cfg(all(
+                        feature = "passkey-store",
+                        any(feature = "chip-s2", feature = "chip-s3")
+                    ))]
+                    crate::totp::set_time(unix);
+                    (true, None, Value::Null)
+                }
+                _ => (false, Some("invalid time"), Value::Null),
+            },
             Command::Download | Command::Restart => {
                 self.restart_after_response = true;
                 (true, None, Value::Null)
@@ -1693,6 +1772,26 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "heapMin": 0,
             "kdf": "cpu",
             "uptime": embassy_time::Instant::now().as_secs(),
+            "clockSet": cfg!(all(
+                feature = "passkey-store",
+                any(feature = "chip-s2", feature = "chip-s3")
+            )) && {
+                #[cfg(all(
+                    feature = "passkey-store",
+                    any(feature = "chip-s2", feature = "chip-s3")
+                ))]
+                {
+                    crate::totp::now().is_some()
+                }
+                #[cfg(not(all(
+                    feature = "passkey-store",
+                    any(feature = "chip-s2", feature = "chip-s3")
+                )))]
+                {
+                    false
+                }
+            },
+            "totp": passkey_enabled,
             "resetReason": "unknown",
             "passkey": passkey_enabled,
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
