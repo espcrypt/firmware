@@ -24,6 +24,20 @@ use zeroize::Zeroize;
 use crate::storage::PersistentStore;
 
 const RADIO_WIFI_MIRROR: u32 = 1 << 1;
+const WIFI_SAFE_MODE_BOOTS: u8 = 4;
+
+fn device_identifier() -> String {
+    let mac = esp_hal::efuse::Efuse::mac_address();
+    alloc::format!(
+        "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5]
+    )
+}
 const OTA_SIGNATURE_SECTOR: usize = 4096;
 const OTA_RSA_BLOCK_SIZE: usize = 1216;
 const OTA_SIGNING_KEY_HASH: [u8; 32] = [
@@ -177,6 +191,101 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
         };
         crate::led::set_state(state);
+    }
+
+    pub(crate) fn session_material(
+        &mut self,
+        kid: &[u8; 8],
+    ) -> Option<([u8; 32], String, [u8; 32], [u8; 16])> {
+        let store = self.store.as_mut()?;
+        let mut key = None;
+        for index in 0..8 {
+            let Some(mut raw) = store
+                .read_blob(&crate::storage::RADIO_NAMESPACE, &radio_client_key(index))
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            if raw.len() == 72 && raw[..8] == kid[..] {
+                let mut found = [0u8; 32];
+                found.copy_from_slice(&raw[8..40]);
+                key = Some(found);
+            }
+            raw.zeroize();
+            if key.is_some() {
+                break;
+            }
+        }
+        let key = key?;
+        let mut secret = [0u8; 32];
+        let mut nonce = [0u8; 16];
+        self.rng.fill_random(&mut secret);
+        self.rng.fill_random(&mut nonce);
+        Some((key, device_identifier(), secret, nonce))
+    }
+
+    pub(crate) fn wifi_settings(&mut self) -> Option<(String, String, String, String)> {
+        let name = self
+            .radio_status()
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("espcrypt")
+            .into();
+        let store = self.store.as_mut()?;
+        let flags = store
+            .read_u32(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("flags"))
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        if flags & RADIO_WIFI_MIRROR == 0 {
+            return None;
+        }
+        let ssid = store
+            .read_string(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("ssid"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if ssid.is_empty() {
+            return None;
+        }
+        let boots_key = esp_nvs::Key::from_str("boots");
+        let boots = store
+            .read_u8(&crate::storage::RADIO_NAMESPACE, &boots_key)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        if boots >= WIFI_SAFE_MODE_BOOTS {
+            return None;
+        }
+        let _ = store.write_u8(&crate::storage::RADIO_NAMESPACE, &boots_key, boots + 1);
+        let password = store
+            .read_string(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("wpass"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Some((ssid, password, name, device_identifier()))
+    }
+
+    pub(crate) fn reset_wifi_boots(&mut self) {
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.write_u8(
+                &crate::storage::RADIO_NAMESPACE,
+                &esp_nvs::Key::from_str("boots"),
+                0,
+            );
+        }
+    }
+
+    fn wifi_safe_mode(&mut self) -> bool {
+        self.store.as_mut().is_some_and(|store| {
+            store
+                .read_u8(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("boots"))
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                >= WIFI_SAFE_MODE_BOOTS
+        })
     }
 
     pub(crate) fn boot_low(&self) -> bool {
@@ -1433,15 +1542,17 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
             name
         };
+        let safe_mode = self.wifi_safe_mode();
         serde_json::json!({
-            "supported": false,
+            "supported": true,
             "name": name,
             "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0 },
             "ssid": ssid,
-            "wifiConnected": false,
-            "ip": "",
-            "port": 7531,
-            "safeMode": false,
+            "wifiConnected": crate::wifi::connected(),
+            "wifiActive": crate::wifi::active(),
+            "ip": crate::wifi::address(),
+            "port": crate::wifi::PORT,
+            "safeMode": safe_mode,
             "clients": clients
         })
     }
