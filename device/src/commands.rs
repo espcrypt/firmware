@@ -138,6 +138,33 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
+    pub(crate) fn set_led_from_storage(&mut self) {
+        let state = if self.vault.is_unlocked() {
+            crate::led::UNLOCKED
+        } else {
+            let initialized = self.store.as_mut().and_then(|store| {
+                store
+                    .read_blob(
+                        &crate::storage::VAULT_NAMESPACE,
+                        &esp_nvs::Key::from_str("sealed"),
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|mut blob| {
+                        let initialized = blob.len() >= 48;
+                        blob.zeroize();
+                        initialized
+                    })
+            });
+            if initialized == Some(true) {
+                crate::led::LOCKED
+            } else {
+                crate::led::NO_PASSPHRASE
+            }
+        };
+        crate::led::set_state(state);
+    }
+
     async fn confirm_boot(&mut self, seconds: u64) -> bool {
         let mut released = !self.boot_button.is_low();
         let mut elapsed_ms = 0;
@@ -396,9 +423,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.backup_import_write(request.offset, request.data.as_deref())
             }
             Command::BackupImportEnd => self.backup_import_end(),
-            Command::SshList => self.list_ssh_keys(),
-            Command::SshGenerate => self.generate_ssh_key(request.label.as_deref()).await,
-            Command::SshSign => self.sign_ssh(request.object_id, request.data.as_deref()),
+            Command::SshList if cfg!(feature = "passkey-store") => self.list_ssh_keys(),
+            Command::SshGenerate if cfg!(feature = "passkey-store") => {
+                self.generate_ssh_key(request.label.as_deref()).await
+            }
+            Command::SshSign if cfg!(feature = "passkey-store") => {
+                self.sign_ssh(request.object_id, request.data.as_deref())
+            }
+            Command::SshList | Command::SshGenerate | Command::SshSign => {
+                (false, Some("SSH requires espcrypt"), Value::Null)
+            }
             Command::PasskeyStatus => (true, None, self.passkey_status()),
             Command::PasskeyList => self.passkey_list(),
             Command::PasskeyDelete => self.passkey_delete(request.data.as_deref()),
@@ -686,10 +720,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             mac[5]
         );
         serde_json::json!({
-            "firmware": if cfg!(feature = "passkey-only") { "passkey" } else { "vaultkey" },
+            "firmware": "espcrypt",
             "version": crate::ESP_APP_DESC.version(),
             "chip": chip_name(),
-            "rgbLed": false,
+            "rgbLed": crate::led::rgb_present(),
             "combined": !cfg!(feature = "passkey-only"),
             "deviceId": device_id,
             "pinSet": pin_set,
@@ -1599,7 +1633,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "uptime": embassy_time::Instant::now().as_secs(),
             "resetReason": "unknown",
             "passkey": passkey_enabled,
-            "firmware": if cfg!(feature = "passkey-only") { "passkey" } else if passkey_enabled { "vaultkey" } else { "vault" },
+            "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
             "storage": storage
         })
@@ -2439,7 +2473,11 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             }
         };
         let id = request.id.unwrap_or(0);
+        if request.command() == Some(Command::Unlock) {
+            crate::led::set_state(crate::led::UNLOCKING);
+        }
         let (ok, error, result) = self.dispatch(request).await;
+        self.set_led_from_storage();
         Self::encode_reply(id, ok, error, result)
     }
 
