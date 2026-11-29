@@ -123,6 +123,30 @@ esp_bootloader_esp_idf::esp_app_desc!(
 );
 
 #[embassy_executor::task]
+async fn watchdog_task(
+    shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
+) {
+    let mut watchdog = esp_hal::rtc_cntl::Rwdt::new();
+    watchdog.set_timeout(
+        esp_hal::rtc_cntl::RwdtStage::Stage0,
+        esp_hal::time::Duration::from_secs(30),
+    );
+    watchdog.enable();
+    let mut locked_seconds = 0u32;
+    loop {
+        embassy_time::Timer::after_secs(1).await;
+        if shared_commands.try_lock().is_ok() {
+            locked_seconds = 0;
+        } else {
+            locked_seconds += 1;
+        }
+        if locked_seconds < 90 {
+            watchdog.feed();
+        }
+    }
+}
+
+#[embassy_executor::task]
 async fn radio_task(
     spawner: Spawner,
     timer_group: esp_hal::peripherals::TIMG1<'static>,
@@ -133,10 +157,12 @@ async fn radio_task(
     shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
 ) {
     embassy_time::Timer::after_secs(3).await;
+    crash::stage(crash::Stage::RadioInit);
     let Some(radio) = wifi::init_radio(TimerGroup::new(timer_group).timer0, rng) else {
         return;
     };
     if let Some((ssid, password, name, device_id)) = wifi_settings {
+        crash::stage(crash::Stage::Wifi);
         let started = wifi::start(
             &spawner,
             radio,
@@ -164,6 +190,7 @@ async fn radio_task(
     }
     embassy_time::Timer::after_secs(60).await;
     shared_commands.lock().await.reset_wifi_boots();
+    crash::stage(crash::Stage::Stable);
 }
 
 #[esp_hal_embassy::main]
@@ -244,6 +271,8 @@ async fn main(spawner: Spawner) {
         any(feature = "chip-s2", feature = "chip-s3")
     ))]
     spawner.spawn(totp::trigger_task(shared_commands)).unwrap();
+    spawner.spawn(watchdog_task(shared_commands)).unwrap();
+    crash::stage(crash::Stage::Usb);
     if radio_permitted {
         spawner
             .spawn(radio_task(
