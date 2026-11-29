@@ -11,7 +11,7 @@ use static_cell::StaticCell;
 
 #[cfg(feature = "chip-s3")]
 #[unsafe(link_section = ".dram2_uninit")]
-static mut S3_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 64 * 1024]> =
+static mut S3_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 72 * 1024]> =
     core::mem::MaybeUninit::uninit();
 
 #[cfg(feature = "chip-s2")]
@@ -80,7 +80,8 @@ mod led;
 ))]
 mod usb_cdc;
 mod wifi;
-#[cfg(feature = "chip-s3")]
+mod remote;
+#[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
 mod ble;
 
 static SHARED_COMMANDS: StaticCell<commands::SharedDeviceCommands<esp_storage::FlashStorage>> =
@@ -126,7 +127,7 @@ async fn radio_task(
     spawner: Spawner,
     timer_group: esp_hal::peripherals::TIMG1<'static>,
     wifi_radio: esp_hal::peripherals::WIFI<'static>,
-    #[cfg(feature = "chip-s3")] bt: esp_hal::peripherals::BT<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
     rng: Rng,
     wifi_settings: Option<(alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String)>,
     shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
@@ -151,7 +152,6 @@ async fn radio_task(
         );
         esp_println::println!("ESPCRYPT_BOOT:wifi-{}", if started { "on" } else { "failed" });
     }
-    #[cfg(feature = "chip-s3")]
     {
         let (name, bonds, seed) = {
             let mut commands = shared_commands.lock().await;
@@ -162,8 +162,6 @@ async fn radio_task(
             .is_ok();
         esp_println::println!("ESPCRYPT_BOOT:ble-{}", if started { "on" } else { "failed" });
     }
-    #[cfg(not(feature = "chip-s3"))]
-    let _ = wifi_radio;
     embassy_time::Timer::after_secs(60).await;
     shared_commands.lock().await.reset_wifi_boots();
 }
@@ -171,7 +169,6 @@ async fn radio_task(
 #[esp_hal_embassy::main]
 async fn main(spawner: Spawner) {
     esp_println::println!("ESPCRYPT_BOOT:main");
-    crash::collect();
     let peripherals =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     esp_println::println!("ESPCRYPT_BOOT:hal");
@@ -191,11 +188,11 @@ async fn main(spawner: Spawner) {
     }
     #[cfg(feature = "chip-s3")]
     {
-        esp_alloc::heap_allocator!(size: 160 * 1024);
+        esp_alloc::heap_allocator!(size: 120 * 1024);
         unsafe {
             esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
                 core::ptr::addr_of_mut!(S3_RECLAIMED_HEAP).cast::<u8>(),
-                64 * 1024,
+                72 * 1024,
                 esp_alloc::MemoryCapability::Internal.into(),
             ));
         }
@@ -203,6 +200,7 @@ async fn main(spawner: Spawner) {
     #[cfg(not(any(feature = "chip-s2", feature = "chip-s3")))]
     esp_alloc::heap_allocator!(size: 224 * 1024);
 
+    crash::collect();
     esp_hal_embassy::init(timers.timer0);
     esp_println::println!("ESPCRYPT_BOOT:embassy");
 
@@ -238,7 +236,7 @@ async fn main(spawner: Spawner) {
     }
     let passkey_ready = commands.passkey_ready();
     let wifi_settings = commands.wifi_settings();
-    let radio_permitted = (cfg!(feature = "chip-s3") || wifi_settings.is_some()) && commands.radio_permitted();
+    let radio_permitted = commands.radio_permitted();
     let shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage> =
         SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
     #[cfg(all(
@@ -252,7 +250,6 @@ async fn main(spawner: Spawner) {
                 spawner,
                 peripherals.TIMG1,
                 peripherals.WIFI,
-                #[cfg(feature = "chip-s3")]
                 peripherals.BT,
                 rng,
                 wifi_settings,
