@@ -140,9 +140,15 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
     let mut ms = 0u32;
     let mut wink_ticks = 0u8;
     loop {
+        let state = STATE.load(Ordering::Relaxed);
         let config = action();
         let pattern_level = brightness(config.pattern, ms);
-        let scale = (u16::from(led_config::BRIGHTNESS) * u16::from(pattern_level)) / 255;
+        let base_brightness = if matches!(state, UNLOCKING | BUSY) {
+            255
+        } else {
+            led_config::BRIGHTNESS
+        };
+        let scale = (u16::from(base_brightness) * u16::from(pattern_level)) / 255;
         let mut color = config.color.map(|c| ((u16::from(c) * scale) / 255) as u8);
         let requested = WINK_TICKS.load(Ordering::Relaxed);
         if requested > 0 {
@@ -179,7 +185,7 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
 #[cfg(feature = "chip-s3")]
 #[embassy_executor::task]
 pub async fn s3_rgb(pin: esp_hal::peripherals::GPIO21<'static>, rmt: esp_hal::peripherals::RMT<'static>) {
-    run_rgb(pin, rmt, true).await;
+    run_rgb(pin, rmt, false).await;
 }
 
 #[cfg(feature = "chip-c6")]
