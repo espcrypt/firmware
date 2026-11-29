@@ -176,9 +176,6 @@ impl<'a> Reader<'a> {
         self.input.get(start..self.position)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.position == self.input.len()
-    }
 }
 
 pub struct Writer {
@@ -268,7 +265,4 @@ impl Writer {
         &self.output
     }
 
-    pub fn into_vec(self) -> Vec<u8> {
-        self.output
-    }
 }
