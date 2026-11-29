@@ -4,13 +4,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 OUT = ROOT.parent / "out"
 TARGETS = ("esp32c3", "esp32c6", "esp32s3")
-APP_OFFSET = 0x40000
+APP_OFFSET = tomllib.loads((ROOT.parent / "config" / "firmware.toml").read_text())["layout"]["app_offset"]
 PARTITION_OFFSET = 0x8000
 
 
