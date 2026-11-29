@@ -41,6 +41,11 @@ mod fido_crypto;
 ))]
 mod resident;
 mod storage;
+#[cfg(all(
+    feature = "passkey-store",
+    any(feature = "chip-s2", feature = "chip-s3")
+))]
+mod totp;
 mod led_config {
     #[derive(Clone, Copy)]
     pub enum Pattern {
@@ -162,7 +167,13 @@ async fn main(spawner: Spawner) {
         esp_println::println!("ESPCRYPT_BOOT:passkey-store-init-failed");
     }
     let passkey_ready = commands.passkey_ready();
-    let shared_commands = SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
+    let shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage> =
+        SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
+    #[cfg(all(
+        feature = "passkey-store",
+        any(feature = "chip-s2", feature = "chip-s3")
+    ))]
+    spawner.spawn(totp::trigger_task(shared_commands)).unwrap();
     let mut command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
 
     #[cfg(feature = "chip-c3")]
