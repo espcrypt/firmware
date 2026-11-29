@@ -5,6 +5,7 @@
 extern crate alloc;
 
 use embassy_executor::Spawner;
+use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 
 #[cfg(feature = "chip-s2")]
@@ -106,6 +107,7 @@ async fn main(spawner: Spawner) {
     esp_println::println!("ESPCRYPT_BOOT:main");
     let peripherals = esp_hal::init(esp_hal::Config::default());
     esp_println::println!("ESPCRYPT_BOOT:hal");
+    let rng = Rng::new(peripherals.RNG);
     let timers = TimerGroup::new(peripherals.TIMG0);
 
     #[cfg(feature = "chip-s2")]
@@ -148,7 +150,7 @@ async fn main(spawner: Spawner) {
     #[cfg(any(not(feature = "passkey-store"), feature = "chip-s3"))]
     let passkey_button = None;
     let mut commands =
-        commands::DeviceCommands::new(peripherals.RNG, store, boot_button, passkey_button);
+        commands::DeviceCommands::new(rng, store, boot_button, passkey_button);
     commands.set_led_from_storage();
     #[cfg(feature = "passkey-store")]
     if commands.initialize_passkeys().is_err() {
