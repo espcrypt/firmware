@@ -71,15 +71,18 @@ fn brightness(pattern: Pattern, ms: u32) -> u8 {
             ((triangle * triangle * 255) / (600 * 600)) as u8
         }
         Pattern::Pulse => {
-            let phase = ms % 900;
-            if phase < 120 {
-                ((phase * 255) / 120) as u8
-            } else if phase < 620 {
-                let rest = 620 - phase;
-                ((rest * rest * 255) / (500 * 500)) as u8
+            const FLOOR: u32 = 40;
+            const RISE: u32 = 300;
+            const CYCLE: u32 = 1_400;
+            let phase = ms % CYCLE;
+            let curve = if phase < RISE {
+                let t = phase * 1_000 / RISE;
+                t * t * (3_000 - 2 * t) / 1_000_000
             } else {
-                0
-            }
+                let rest = (CYCLE - phase) * 1_000 / (CYCLE - RISE);
+                rest * rest / 1_000
+            };
+            (FLOOR + (255 - FLOOR) * curve / 1_000) as u8
         }
         Pattern::Solid => 255,
     }
@@ -87,7 +90,7 @@ fn brightness(pattern: Pattern, ms: u32) -> u8 {
 
 fn digital_on(pattern: Pattern, ms: u32) -> bool {
     let level = brightness(pattern, ms);
-    level >= if matches!(pattern, Pattern::Breathe | Pattern::Pulse) { 96 } else { 1 }
+    level >= if matches!(pattern, Pattern::Breathe) { 96 } else if matches!(pattern, Pattern::Pulse) { 160 } else { 1 }
 }
 
 async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
@@ -150,16 +153,11 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
         .unwrap();
     let mut ms = 0u32;
     let mut wink_ticks = 0u8;
+    let mut shown: Option<[u8; 3]> = None;
     loop {
-        let state = STATE.load(Ordering::Relaxed);
         let config = action();
         let pattern_level = brightness(config.pattern, ms);
-        let base_brightness = if matches!(state, UNLOCKING | BUSY) {
-            255
-        } else {
-            led_config::BRIGHTNESS
-        };
-        let scale = (u16::from(base_brightness) * u16::from(pattern_level)) / 255;
+        let scale = (u16::from(led_config::BRIGHTNESS) * u16::from(pattern_level)) / 255;
         let mut color = config.color.map(|c| ((u16::from(c) * scale) / 255) as u8);
         let requested = WINK_TICKS.load(Ordering::Relaxed);
         if requested > 0 {
@@ -174,6 +172,12 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
         if !rgb_order {
             color = [color[1], color[0], color[2]];
         }
+        if shown == Some(color) {
+            Timer::after_millis(20).await;
+            ms = ms.wrapping_add(20);
+            continue;
+        }
+        shown = Some(color);
         let mut pulses = [0u32; 25];
         for (index, bit) in color
             .iter()
@@ -187,7 +191,7 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
             };
         }
         pulses[24] = <u32 as PulseCode>::empty();
-        channel.transmit(&pulses).await.unwrap();
+        let _ = channel.transmit(&pulses).await;
         Timer::after_millis(20).await;
         ms = ms.wrapping_add(20);
     }
