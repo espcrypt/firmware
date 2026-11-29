@@ -1627,10 +1627,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             name
         };
         let safe_mode = self.wifi_safe_mode();
-        #[cfg(feature = "chip-s3")]
         let (ble_active, ble_connected) = (crate::ble::active(), crate::ble::connected());
-        #[cfg(not(feature = "chip-s3"))]
-        let (ble_active, ble_connected) = (false, false);
         serde_json::json!({
             "supported": true,
             "name": name,
@@ -1638,7 +1635,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "ssid": ssid,
             "wifiConnected": crate::wifi::connected(),
             "wifiActive": crate::wifi::active(),
-            "ble": cfg!(feature = "chip-s3"),
+            "ble": true,
+            "bleVault": true,
+            "bleFido": cfg!(feature = "passkey-store"),
             "bleActive": ble_active,
             "bleConnected": ble_connected,
             "ip": crate::wifi::address(),
