@@ -12,8 +12,8 @@ default = []
 passkey-store = ["embassy-executor/nightly"]
 passkey-only = ["passkey-store"]
 chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
-chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
-chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "esp-wifi/ble", "esp-wifi/coex", "dep:trouble-host", "dep:heapless08", "dep:rand_chacha", "dep:rand_core", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:sha1", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
+chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "esp-wifi/ble", "esp-wifi/coex", "dep:sha1", "dep:trouble-host", "dep:heapless08", "dep:rand_chacha", "dep:rand_core", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 
 [dependencies]
@@ -38,7 +38,7 @@ base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
-sha1 = { version = "0.10", default-features = false }
+sha1 = { version = "0.10", default-features = false, optional = true }
 aes = { version = "0.8", default-features = false }
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"] }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
