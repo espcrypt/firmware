@@ -1,0 +1,176 @@
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use embassy_time::Timer;
+use esp_hal::gpio::{Level, Output, OutputConfig};
+
+use crate::led_config::{self, ActionConfig, Pattern};
+
+#[cfg(feature = "chip-c3")]
+const _: () = assert!(led_config::GPIO_ESP32C3 == 8);
+#[cfg(feature = "chip-c6")]
+const _: () = assert!(led_config::GPIO_ESP32C6 == 8 && led_config::GPIO_ESP32C6_STATUS == 15);
+#[cfg(feature = "chip-s3")]
+const _: () = assert!(led_config::GPIO_ESP32S3 == 21);
+
+pub const LOCKED: u8 = 0;
+pub const UNLOCKED: u8 = 1;
+pub const NO_PASSPHRASE: u8 = 2;
+pub const UNLOCKING: u8 = 3;
+
+static STATE: AtomicU8 = AtomicU8::new(NO_PASSPHRASE);
+static RGB_PRESENT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_rgb_present(present: bool) {
+    RGB_PRESENT.store(present, Ordering::Relaxed);
+}
+
+pub fn rgb_present() -> bool {
+    RGB_PRESENT.load(Ordering::Relaxed)
+}
+
+pub fn set_state(state: u8) {
+    STATE.store(state, Ordering::Relaxed);
+}
+
+fn action() -> ActionConfig {
+    match STATE.load(Ordering::Relaxed) {
+        LOCKED => led_config::LOCKED,
+        UNLOCKED => led_config::UNLOCKED,
+        UNLOCKING => led_config::UNLOCKING,
+        _ => led_config::NO_PASSPHRASE,
+    }
+}
+
+fn brightness(pattern: Pattern, ms: u32) -> u8 {
+    match pattern {
+        Pattern::SlowBlink => if ms % 1_200 < 180 { 255 } else { 0 },
+        Pattern::FastBlink => if ms % 300 < 150 { 255 } else { 0 },
+        Pattern::Blink => if ms % 700 < 300 { 255 } else { 0 },
+        Pattern::DoublePulse => {
+            let phase = ms % 1_000;
+            if phase < 110 || (phase >= 220 && phase < 330) { 255 } else { 0 }
+        }
+        Pattern::TriplePulse => {
+            let phase = ms % 1_200;
+            if (0..3).any(|n| (phase >= n * 180) && (phase < n * 180 + 100)) { 255 } else { 0 }
+        }
+        Pattern::Breathe => {
+            let phase = ms % 1_600;
+            let triangle = if phase <= 800 { phase } else { 1_600 - phase };
+            ((triangle * triangle * 255) / (800 * 800)) as u8
+        }
+        Pattern::Solid => 255,
+    }
+}
+
+fn digital_on(pattern: Pattern, ms: u32) -> bool {
+    let level = brightness(pattern, ms);
+    level >= if matches!(pattern, Pattern::Breathe) { 96 } else { 1 }
+}
+
+async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
+    let mut led = Output::new(pin, Level::High, OutputConfig::default());
+    let mut ms = 0u32;
+    loop {
+        let config = action();
+        if digital_on(config.pattern, ms) {
+            led.set_low();
+        } else {
+            led.set_high();
+        }
+        Timer::after_millis(20).await;
+        ms = ms.wrapping_add(20);
+    }
+}
+
+#[cfg(feature = "chip-c3")]
+#[embassy_executor::task]
+pub async fn c3(pin: esp_hal::peripherals::GPIO8<'static>) {
+    run_single(pin).await;
+}
+
+#[cfg(feature = "chip-s3")]
+#[embassy_executor::task]
+pub async fn s3_single(pin: esp_hal::peripherals::GPIO21<'static>) {
+    run_single(pin).await;
+}
+
+#[cfg(any(feature = "chip-s3", feature = "chip-c6"))]
+async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static>, rmt: esp_hal::peripherals::RMT<'static>, rgb_order: bool) {
+    use esp_hal::{
+        rmt::{PulseCode, Rmt, TxChannelAsync, TxChannelConfig, TxChannelCreator},
+        time::Rate,
+    };
+
+    let rmt = Rmt::new(rmt, Rate::from_mhz(80)).unwrap().into_async();
+    let mut channel = rmt
+        .channel0
+        .configure_tx(
+            pin,
+            TxChannelConfig::default()
+                .with_clk_divider(1)
+                .with_idle_output(true)
+                .with_idle_output_level(Level::Low),
+        )
+        .unwrap();
+    let mut ms = 0u32;
+    loop {
+        let config = action();
+        let pattern_level = brightness(config.pattern, ms);
+        let scale = (u16::from(led_config::BRIGHTNESS) * u16::from(pattern_level)) / 255;
+        let mut color = config.color.map(|c| ((u16::from(c) * scale) / 255) as u8);
+        if !rgb_order {
+            color = [color[1], color[0], color[2]];
+        }
+        let mut pulses = [0u32; 25];
+        for (index, bit) in color
+            .iter()
+            .flat_map(|byte| (0..8).rev().map(move |bit| (byte >> bit) & 1))
+            .enumerate()
+        {
+            pulses[index] = if bit == 0 {
+                <u32 as PulseCode>::new(Level::High, 32, Level::Low, 64)
+            } else {
+                <u32 as PulseCode>::new(Level::High, 64, Level::Low, 32)
+            };
+        }
+        pulses[24] = <u32 as PulseCode>::empty();
+        channel.transmit(&pulses).await.unwrap();
+        Timer::after_millis(20).await;
+        ms = ms.wrapping_add(20);
+    }
+}
+
+#[cfg(feature = "chip-s3")]
+#[embassy_executor::task]
+pub async fn s3_rgb(pin: esp_hal::peripherals::GPIO21<'static>, rmt: esp_hal::peripherals::RMT<'static>) {
+    run_rgb(pin, rmt, true).await;
+}
+
+#[cfg(feature = "chip-c6")]
+#[embassy_executor::task]
+pub async fn c6_rgb(pin: esp_hal::peripherals::GPIO8<'static>, rmt: esp_hal::peripherals::RMT<'static>) {
+    run_rgb(pin, rmt, false).await;
+}
+
+#[cfg(feature = "chip-c6")]
+#[embassy_executor::task]
+pub async fn c6_status(pin: esp_hal::peripherals::GPIO15<'static>) {
+    run_single_active_high(pin).await;
+}
+
+#[cfg(feature = "chip-c6")]
+async fn run_single_active_high<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
+    let mut led = Output::new(pin, Level::Low, OutputConfig::default());
+    let mut ms = 0u32;
+    loop {
+        let config = action();
+        if digital_on(config.pattern, ms) {
+            led.set_high();
+        } else {
+            led.set_low();
+        }
+        Timer::after_millis(20).await;
+        ms = ms.wrapping_add(20);
+    }
+}
