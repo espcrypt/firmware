@@ -10,7 +10,7 @@ use esp_hal::{
     otg_fs::{Usb, UsbDm, UsbDp, asynch::Driver},
     peripherals::USB0,
 };
-use espcrypt_protocol::{AsyncLineHandler, serve_lines};
+use espcrypt_protocol::AsyncLineHandler;
 
 struct CdcReader<'d, D: embassy_usb::driver::Driver<'d>>(Receiver<'d, D>);
 struct CdcWriter<'d, D: embassy_usb::driver::Driver<'d>>(Sender<'d, D>);
@@ -53,6 +53,7 @@ impl<'d, D: embassy_usb::driver::Driver<'d>> Write for CdcWriter<'d, D> {
     }
 }
 
+#[cfg(not(feature = "passkey-store"))]
 pub async fn serve<'d, Dp, Dm, H>(peripheral: USB0<'d>, dp: Dp, dm: Dm, handler: &mut H)
 where
     Dp: UsbDp + 'd,
@@ -91,7 +92,7 @@ where
     let mut writer = CdcWriter(sender);
 
     let usb_run = usb.run();
-    let command_run = serve_lines::<12_288, 12_288, _, _, _>(&mut reader, &mut writer, handler);
+    let command_run = espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(&mut reader, &mut writer, handler);
     let _ = embassy_futures::join::join(usb_run, command_run).await;
 }
 
