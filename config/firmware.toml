@@ -15,33 +15,34 @@ ota_asset_suffix = "ota"
 enabled = true
 gpio_esp32c3 = 8
 gpio_esp32c6 = 8
+gpio_esp32c6_status = 15
 gpio_esp32s2 = 21
 gpio_esp32s3 = 21
-brightness = 24
+brightness = 48
 
 [led.actions.locked]
 color = "#ff0000"
-pattern = "slow_blink"
+pattern = "double_pulse"
 
 [led.actions.unlocked]
 color = "#00ff00"
-pattern = "slow_blink"
+pattern = "solid"
 
 [led.actions.no_passphrase]
 color = "#8000ff"
-pattern = "slow_blink"
+pattern = "breathe"
 
 [led.actions.unlocking]
 color = "#ff8000"
-pattern = "fast_blink"
+pattern = "double_pulse"
 
 [led.actions.backup_sync]
 color = "#00ff00"
-pattern = "fast_blink"
+pattern = "double_pulse"
 
 [led.actions.updating]
 color = "#ffff00"
-pattern = "fast_blink"
+pattern = "double_pulse"
 
 [led.actions.boot_confirm]
 color = "#ffffff"
@@ -55,28 +56,19 @@ pattern = "triple_pulse"
 chip = "esp32c3"
 target = "riscv32imc-unknown-none-elf"
 features = "chip-c3"
-firmware = "vault"
+firmware = "espcrypt lite"
+asset = "espcrypt-lite"
 
 [[variants]]
 chip = "esp32c6"
 target = "riscv32imac-unknown-none-elf"
 features = "chip-c6"
-firmware = "vault"
-
-[[variants]]
-chip = "esp32s3"
-target = "xtensa-esp32s3-none-elf"
-features = "chip-s3"
-firmware = "vault"
-
-[[variants]]
-chip = "esp32s3"
-target = "xtensa-esp32s3-none-elf"
-features = "chip-s3,passkey-only"
-firmware = "passkey"
+firmware = "espcrypt lite"
+asset = "espcrypt-lite"
 
 [[variants]]
 chip = "esp32s3"
 target = "xtensa-esp32s3-none-elf"
 features = "chip-s3,passkey-store"
-firmware = "vaultkey"
+firmware = "espcrypt"
+asset = "espcrypt"
