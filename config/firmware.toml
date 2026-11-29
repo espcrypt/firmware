@@ -22,11 +22,11 @@ brightness = 48
 
 [led.actions.locked]
 color = "#ff0000"
-pattern = "double_pulse"
+pattern = "breathe"
 
 [led.actions.unlocked]
 color = "#00ff00"
-pattern = "solid"
+pattern = "breathe"
 
 [led.actions.no_passphrase]
 color = "#8000ff"
