@@ -25,6 +25,9 @@ impl<'d, D: embassy_usb::driver::Driver<'d>> Read for CdcReader<'d, D> {
             match self.0.read_packet(buffer).await {
                 Ok(0) => continue,
                 Ok(count) => return Ok(count),
+                Err(embassy_usb::driver::EndpointError::Disabled) => {
+                    self.0.wait_connection().await;
+                }
                 Err(_) => return Err(ErrorKind::Other),
             }
         }
@@ -317,7 +320,11 @@ where
                     }
                     cdc_input[..count].fill(0);
                 }
-                Either::First(Err(_)) | Either::Second(Err(_)) => return,
+                Either::First(Err(_)) => return,
+                Either::Second(Err(embassy_usb::class::hid::ReadError::Disabled)) => {
+                    hid_reader.ready().await;
+                }
+                Either::Second(Err(_)) => return,
                 Either::Second(Ok(count)) => {
                     let result = assembler.push(&hid_packet[..count]);
                     let preserve_assembly = matches!(result, Err(ctaphid::HidError::ChannelBusy));
