@@ -1317,7 +1317,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             name
         } else {
             let suffix = random_u16(&mut self.rng);
-            let name = alloc::format!("ESP Crypt {suffix:04X}");
+            let name = alloc::format!("espcrypt {suffix:04X}");
             if let Some(store) = self.store.as_mut() {
                 let _ = store.write_string(&crate::storage::RADIO_NAMESPACE, &name_key, &name);
             }
@@ -1438,7 +1438,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         if new_name {
             let suffix = random_suffix.unwrap_or(0);
-            let name = alloc::format!("ESP Crypt {suffix:04X}");
+            let name = alloc::format!("espcrypt {suffix:04X}");
             if store
                 .write_string(&crate::storage::RADIO_NAMESPACE, &name_key, &name)
                 .is_err()
@@ -1494,7 +1494,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let name = status
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("ESP Crypt");
+            .unwrap_or("espcrypt");
         let mut client = [0u8; 72];
         self.rng.fill_random(&mut client[..8]);
         self.rng.fill_random(&mut client[8..40]);
