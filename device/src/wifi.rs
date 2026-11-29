@@ -55,18 +55,22 @@ pub fn address() -> String {
     alloc::format!("{a}.{b}.{c}.{d}")
 }
 
+pub fn init_radio(
+    timer: esp_hal::timer::timg::Timer<'static>,
+    rng: Rng,
+) -> Option<&'static EspWifiController<'static>> {
+    let controller = esp_wifi::init(timer, rng).ok()?;
+    Some(CONTROLLER.init(controller))
+}
+
 pub fn start(
     spawner: &Spawner,
-    timer: esp_hal::timer::timg::Timer<'static>,
+    controller: &'static EspWifiController<'static>,
     mut rng: Rng,
     radio: esp_hal::peripherals::WIFI<'static>,
     settings: Settings,
     shared: &'static Shared,
 ) -> bool {
-    let Ok(controller) = esp_wifi::init(timer, rng) else {
-        return false;
-    };
-    let controller = CONTROLLER.init(controller);
     let Ok((wifi, interfaces)) = esp_wifi::wifi::new(controller, radio) else {
         return false;
     };
@@ -85,7 +89,8 @@ pub fn start(
     } = settings;
     let spawned = spawner.spawn(link_task(wifi, ssid, password)).is_ok()
         && spawner.spawn(net_task(runner)).is_ok()
-        && spawner.spawn(address_task(stack, shared)).is_ok()
+        && spawner.spawn(address_task(stack)).is_ok()
+
         && spawner.spawn(discovery_task(stack, name, device_id)).is_ok()
         && spawner.spawn(server_task(stack, shared)).is_ok();
     ACTIVE.store(spawned, Ordering::Relaxed);
@@ -137,17 +142,12 @@ async fn net_task(mut runner: Runner<'static, WifiDevice<'static>>) {
 }
 
 #[embassy_executor::task]
-async fn address_task(stack: Stack<'static>, shared: &'static Shared) {
-    let mut confirmed = false;
+async fn address_task(stack: Stack<'static>) {
     loop {
         stack.wait_config_up().await;
         if let Some(config) = stack.config_v4() {
             ADDRESS.store(u32::from_be_bytes(config.address.address().octets()), Ordering::Relaxed);
             CONNECTED.store(true, Ordering::Relaxed);
-            if !confirmed {
-                confirmed = true;
-                shared.lock().await.reset_wifi_boots();
-            }
         }
         stack.wait_config_down().await;
         CONNECTED.store(false, Ordering::Relaxed);
