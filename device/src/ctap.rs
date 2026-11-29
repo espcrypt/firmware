@@ -1120,9 +1120,13 @@ async fn wait_presence<T: Platform>(
     if automatic {
         return true;
     }
+    crate::led::wink();
     let mut released = !button.is_low();
     let mut elapsed = 0;
     while elapsed < 30_000 {
+        if elapsed > 0 && elapsed % 500 == 0 {
+            crate::led::wink();
+        }
         let down = button.is_low();
         if !down {
             released = true;
