@@ -5,6 +5,33 @@ use espcrypt_vault_core::{StoreError, VaultStorage};
 pub const NVS_PARTITION_OFFSET: usize = 0x9000;
 pub const NVS_PARTITION_SIZE: usize = 0x30000;
 
+static NVS_SIZE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(NVS_PARTITION_SIZE);
+
+pub fn nvs_size() -> usize {
+    NVS_SIZE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn nvs_region(flash: &mut esp_storage::FlashStorage) -> (usize, usize) {
+    use esp_bootloader_esp_idf::partitions::{
+        DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table,
+    };
+    let mut buffer = [0u8; PARTITION_TABLE_MAX_LEN];
+    let region = read_partition_table(flash, &mut buffer)
+        .ok()
+        .and_then(|table| {
+            table
+                .find_partition(PartitionType::Data(DataPartitionSubType::Nvs))
+                .ok()
+                .flatten()
+        })
+        .map(|entry| (entry.offset() as usize, entry.len() as usize))
+        .filter(|(offset, size)| *offset == NVS_PARTITION_OFFSET && *size >= NVS_PARTITION_SIZE && size % 0x1000 == 0)
+        .unwrap_or((NVS_PARTITION_OFFSET, NVS_PARTITION_SIZE));
+    NVS_SIZE.store(region.1, core::sync::atomic::Ordering::Relaxed);
+    region
+}
+
 pub const VAULT_NAMESPACE: Key = Key::from_str("vault");
 pub const RADIO_NAMESPACE: Key = Key::from_str("radio");
 pub const PASSKEY_NAMESPACE: Key = Key::from_str("passkey");
@@ -55,8 +82,8 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
 }
 
 impl<T: Platform> PersistentStore<T> {
-    pub fn open(flash: T) -> Result<Self, Error> {
-        let mut nvs = Nvs::new(NVS_PARTITION_OFFSET, NVS_PARTITION_SIZE, flash)?;
+    pub fn open(flash: T, offset: usize, size: usize) -> Result<Self, Error> {
+        let mut nvs = Nvs::new(offset, size, flash)?;
         let mut resident_sequence = 0;
         for slot in 0..50 {
             let key = resident_key(slot);
