@@ -6,7 +6,12 @@ fn main() {
     println!("cargo:rerun-if-changed={}", path.display());
     let source = fs::read_to_string(path).expect("could not read config/firmware.toml");
     let values = parse(&source);
-    println!("cargo:rustc-env=ESPCRYPT_FIRMWARE_NAME={}", get(&values, "firmware.name"));
+    let firmware_name = if env::var_os("CARGO_FEATURE_PASSKEY_STORE").is_some() {
+        get(&values, "firmware.name").to_owned()
+    } else {
+        format!("{} lite", get(&values, "firmware.name"))
+    };
+    println!("cargo:rustc-env=ESPCRYPT_FIRMWARE_NAME={firmware_name}");
     let enabled = get(&values, "led.enabled");
     let brightness: u8 = get(&values, "led.brightness").parse().expect("led.brightness must be between 0 and 255");
     let mut output = format!(
@@ -15,6 +20,7 @@ fn main() {
     for (chip, key) in [
         ("ESP32C3", "led.gpio_esp32c3"),
         ("ESP32C6", "led.gpio_esp32c6"),
+        ("ESP32C6_STATUS", "led.gpio_esp32c6_status"),
         ("ESP32S2", "led.gpio_esp32s2"),
         ("ESP32S3", "led.gpio_esp32s3"),
     ] {
@@ -33,7 +39,7 @@ fn main() {
     ] {
         let color = parse_color(get(&values, &format!("led.actions.{action}.color")));
         let pattern = get(&values, &format!("led.actions.{action}.pattern"));
-        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "solid"].contains(&pattern) {
+        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "double_pulse", "breathe", "solid"].contains(&pattern) {
             panic!("unsupported LED pattern for actions.{action}.pattern");
         }
         let constant = action.to_ascii_uppercase();
@@ -80,6 +86,8 @@ fn pattern_variant(value: &str) -> &'static str {
         "fast_blink" => "FastBlink",
         "blink" => "Blink",
         "triple_pulse" => "TriplePulse",
+        "double_pulse" => "DoublePulse",
+        "breathe" => "Breathe",
         "solid" => "Solid",
         _ => unreachable!(),
     }
