@@ -4,13 +4,13 @@ use core::fmt::Write;
 const MAGIC: u32 = 0x4352_4153;
 const CAPACITY: usize = 192;
 
-#[esp_hal::ram(unstable(rtc_fast, persistent))]
+#[unsafe(link_section = ".rtc_fast.persistent")]
 static mut CRASH_MAGIC: u32 = 0;
-#[esp_hal::ram(unstable(rtc_fast, persistent))]
+#[unsafe(link_section = ".rtc_fast.persistent")]
 static mut CRASH_LEN: u32 = 0;
-#[esp_hal::ram(unstable(rtc_fast, persistent))]
+#[unsafe(link_section = ".rtc_fast.persistent")]
 static mut CRASH_TEXT: [u8; CAPACITY] = [0; CAPACITY];
-#[esp_hal::ram(unstable(rtc_fast, persistent))]
+#[unsafe(link_section = ".rtc_fast.persistent")]
 static mut STAGE: u32 = 0;
 
 const STAGE_MAGIC: u32 = 0x5354_0000;
@@ -22,23 +22,10 @@ pub enum Stage {
     Usb,
     RadioInit,
     Wifi,
-    BleHost,
-    BleAdvertise,
-    BleConnected,
     Stable,
 }
 
-const STAGE_NAMES: [&str; 9] = [
-    "",
-    "boot",
-    "usb",
-    "radio init",
-    "wifi start",
-    "bluetooth host",
-    "bluetooth advertising",
-    "bluetooth connection",
-    "stable",
-];
+const STAGE_NAMES: [&str; 6] = ["", "boot", "usb", "radio init", "wifi start", "stable"];
 
 pub fn stage(stage: Stage) {
     unsafe { core::ptr::addr_of_mut!(STAGE).write_volatile(STAGE_MAGIC | stage as u32) }
