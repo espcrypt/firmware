@@ -25,6 +25,7 @@ static mut S2_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 128 * 1024]> =
 ))]
 mod cbor;
 mod commands;
+mod crash;
 #[cfg(all(
     feature = "passkey-store",
     any(feature = "chip-s2", feature = "chip-s3")
@@ -79,6 +80,8 @@ mod led;
 ))]
 mod usb_cdc;
 mod wifi;
+#[cfg(feature = "chip-s3")]
+mod ble;
 
 static SHARED_COMMANDS: StaticCell<commands::SharedDeviceCommands<esp_storage::FlashStorage>> =
     StaticCell::new();
@@ -118,10 +121,59 @@ esp_bootloader_esp_idf::esp_app_desc!(
     esp_bootloader_esp_idf::SECURE_VERSION
 );
 
+#[embassy_executor::task]
+async fn radio_task(
+    spawner: Spawner,
+    timer_group: esp_hal::peripherals::TIMG1<'static>,
+    wifi_radio: esp_hal::peripherals::WIFI<'static>,
+    #[cfg(feature = "chip-s3")] bt: esp_hal::peripherals::BT<'static>,
+    rng: Rng,
+    wifi_settings: Option<(alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String)>,
+    shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
+) {
+    embassy_time::Timer::after_secs(3).await;
+    let Some(radio) = wifi::init_radio(TimerGroup::new(timer_group).timer0, rng) else {
+        return;
+    };
+    if let Some((ssid, password, name, device_id)) = wifi_settings {
+        let started = wifi::start(
+            &spawner,
+            radio,
+            rng,
+            wifi_radio,
+            wifi::Settings {
+                ssid,
+                password,
+                name,
+                device_id,
+            },
+            shared_commands,
+        );
+        esp_println::println!("ESPCRYPT_BOOT:wifi-{}", if started { "on" } else { "failed" });
+    }
+    #[cfg(feature = "chip-s3")]
+    {
+        let (name, bonds, seed) = {
+            let mut commands = shared_commands.lock().await;
+            (commands.radio_name(), commands.ble_bonds(), commands.random_seed())
+        };
+        let started = spawner
+            .spawn(ble::ble_task(radio, bt, shared_commands, name, bonds, seed))
+            .is_ok();
+        esp_println::println!("ESPCRYPT_BOOT:ble-{}", if started { "on" } else { "failed" });
+    }
+    #[cfg(not(feature = "chip-s3"))]
+    let _ = wifi_radio;
+    embassy_time::Timer::after_secs(60).await;
+    shared_commands.lock().await.reset_wifi_boots();
+}
+
 #[esp_hal_embassy::main]
 async fn main(spawner: Spawner) {
     esp_println::println!("ESPCRYPT_BOOT:main");
-    let peripherals = esp_hal::init(esp_hal::Config::default());
+    crash::collect();
+    let peripherals =
+        esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     esp_println::println!("ESPCRYPT_BOOT:hal");
     let rng = Rng::new(peripherals.RNG);
     let timers = TimerGroup::new(peripherals.TIMG0);
@@ -154,9 +206,10 @@ async fn main(spawner: Spawner) {
     esp_hal_embassy::init(timers.timer0);
     esp_println::println!("ESPCRYPT_BOOT:embassy");
 
-    let flash = esp_storage::FlashStorage::new();
+    let mut flash = esp_storage::FlashStorage::new();
     let flash_capacity = embedded_storage::ReadStorage::capacity(&flash);
-    let store = storage::PersistentStore::open(flash).ok();
+    let (nvs_offset, nvs_size) = storage::nvs_region(&mut flash);
+    let store = storage::PersistentStore::open(flash, nvs_offset, nvs_size).ok();
     esp_println::println!("ESPCRYPT_BOOT:storage");
     use esp_hal::gpio::{Input, InputConfig, Pull};
     #[cfg(feature = "chip-s3")]
@@ -185,6 +238,7 @@ async fn main(spawner: Spawner) {
     }
     let passkey_ready = commands.passkey_ready();
     let wifi_settings = commands.wifi_settings();
+    let radio_permitted = (cfg!(feature = "chip-s3") || wifi_settings.is_some()) && commands.radio_permitted();
     let shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage> =
         SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
     #[cfg(all(
@@ -192,21 +246,19 @@ async fn main(spawner: Spawner) {
         any(feature = "chip-s2", feature = "chip-s3")
     ))]
     spawner.spawn(totp::trigger_task(shared_commands)).unwrap();
-    if let Some((ssid, password, name, device_id)) = wifi_settings {
-        let started = wifi::start(
-            &spawner,
-            TimerGroup::new(peripherals.TIMG1).timer0,
-            rng,
-            peripherals.WIFI,
-            wifi::Settings {
-                ssid,
-                password,
-                name,
-                device_id,
-            },
-            shared_commands,
-        );
-        esp_println::println!("ESPCRYPT_BOOT:wifi-{}", if started { "on" } else { "failed" });
+    if radio_permitted {
+        spawner
+            .spawn(radio_task(
+                spawner,
+                peripherals.TIMG1,
+                peripherals.WIFI,
+                #[cfg(feature = "chip-s3")]
+                peripherals.BT,
+                rng,
+                wifi_settings,
+                shared_commands,
+            ))
+            .unwrap();
     }
     let mut command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
 
