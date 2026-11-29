@@ -79,8 +79,11 @@ async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut wink_ticks = 0u8;
     loop {
         let config = action();
-        let requested = WINK_TICKS.swap(0, Ordering::Relaxed);
-        if requested > 0 { wink_ticks = requested; }
+        let requested = WINK_TICKS.load(Ordering::Relaxed);
+        if requested > 0 {
+            WINK_TICKS.store(0, Ordering::Relaxed);
+            wink_ticks = requested;
+        }
         let on = if wink_ticks > 0 {
             let pulse = (wink_ticks / 5) % 2 == 0;
             wink_ticks -= 1;
@@ -135,8 +138,11 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
         let pattern_level = brightness(config.pattern, ms);
         let scale = (u16::from(led_config::BRIGHTNESS) * u16::from(pattern_level)) / 255;
         let mut color = config.color.map(|c| ((u16::from(c) * scale) / 255) as u8);
-        let requested = WINK_TICKS.swap(0, Ordering::Relaxed);
-        if requested > 0 { wink_ticks = requested; }
+        let requested = WINK_TICKS.load(Ordering::Relaxed);
+        if requested > 0 {
+            WINK_TICKS.store(0, Ordering::Relaxed);
+            wink_ticks = requested;
+        }
         if wink_ticks > 0 {
             let pulse = (wink_ticks / 5) % 2 == 0;
             color = if pulse { [led_config::BRIGHTNESS; 3] } else { [0; 3] };
@@ -189,8 +195,11 @@ async fn run_single_active_high<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut wink_ticks = 0u8;
     loop {
         let config = action();
-        let requested = WINK_TICKS.swap(0, Ordering::Relaxed);
-        if requested > 0 { wink_ticks = requested; }
+        let requested = WINK_TICKS.load(Ordering::Relaxed);
+        if requested > 0 {
+            WINK_TICKS.store(0, Ordering::Relaxed);
+            wink_ticks = requested;
+        }
         let on = if wink_ticks > 0 {
             let pulse = (wink_ticks / 5) % 2 == 0;
             wink_ticks -= 1;
