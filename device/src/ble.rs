@@ -1,6 +1,7 @@
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "passkey-store")]
 use embassy_futures::select::{Either3, select3};
 use embassy_time::Timer;
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
@@ -11,24 +12,37 @@ use trouble_host::{BondInformation, IdentityResolvingKey, LongTermKey};
 use zeroize::Zeroize;
 
 use crate::commands::SharedDeviceCommands;
+use crate::remote::{REQUEST_CAP, SessionHandler};
+use espcrypt_protocol::{AsyncLineHandler, LineDecoder, LineEvent};
 
 type Shared = SharedDeviceCommands<esp_storage::FlashStorage>;
 
 pub const BOND_LEN: usize = 40;
 const FRAME_CAP: usize = 128;
+#[cfg(feature = "passkey-store")]
 const MESSAGE_CAP: usize = 7_609;
 
+#[cfg(feature = "passkey-store")]
 const CMD_PING: u8 = 0x81;
+#[cfg(feature = "passkey-store")]
 const CMD_KEEPALIVE: u8 = 0x82;
+#[cfg(feature = "passkey-store")]
 const CMD_MSG: u8 = 0x83;
+#[cfg(feature = "passkey-store")]
 const CMD_CANCEL: u8 = 0xbe;
+#[cfg(feature = "passkey-store")]
 const CMD_ERROR: u8 = 0xbf;
 
+#[cfg(feature = "passkey-store")]
 const ERR_INVALID_CMD: u8 = 0x01;
+#[cfg(feature = "passkey-store")]
 const ERR_INVALID_LEN: u8 = 0x03;
+#[cfg(feature = "passkey-store")]
 const ERR_INVALID_SEQ: u8 = 0x04;
+#[cfg(feature = "passkey-store")]
 const ERR_OTHER: u8 = 0x7f;
 
+#[cfg(feature = "passkey-store")]
 const KEEPALIVE_UP_NEEDED: u8 = 0x02;
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -42,11 +56,30 @@ pub fn connected() -> bool {
     CONNECTED.load(Ordering::Relaxed)
 }
 
+const VAULT_FRAME_CAP: usize = 244;
+
+#[cfg(feature = "passkey-store")]
 #[gatt_server]
-struct FidoServer {
+struct DeviceServer {
     fido: FidoService,
+    vault: VaultService,
 }
 
+#[cfg(not(feature = "passkey-store"))]
+#[gatt_server]
+struct DeviceServer {
+    vault: VaultService,
+}
+
+#[gatt_service(uuid = "e5c70001-7a1b-4c2e-9d3f-5b6a8c0e1f20")]
+struct VaultService {
+    #[characteristic(uuid = "e5c70002-7a1b-4c2e-9d3f-5b6a8c0e1f20", write, write_without_response)]
+    rx: GattVec<u8, VAULT_FRAME_CAP>,
+    #[characteristic(uuid = "e5c70003-7a1b-4c2e-9d3f-5b6a8c0e1f20", notify)]
+    tx: GattVec<u8, VAULT_FRAME_CAP>,
+}
+
+#[cfg(feature = "passkey-store")]
 #[gatt_service(uuid = "fffd")]
 struct FidoService {
     #[characteristic(uuid = "f1d0fff1-deb4-58e8-8b4a-a1f69d9b0f2f", write)]
@@ -59,6 +92,7 @@ struct FidoService {
     revision: [u8; 1],
 }
 
+#[cfg(feature = "passkey-store")]
 struct Assembler {
     command: u8,
     expected: usize,
@@ -66,12 +100,14 @@ struct Assembler {
     data: Vec<u8>,
 }
 
+#[cfg(feature = "passkey-store")]
 enum Assembly {
     Pending,
     Done(u8, Vec<u8>),
     Fail(u8),
 }
 
+#[cfg(feature = "passkey-store")]
 impl Assembler {
     const fn new() -> Self {
         Self {
@@ -128,12 +164,14 @@ impl Assembler {
     }
 }
 
+#[cfg(feature = "passkey-store")]
 fn frame_len(conn: &GattConnection<'_, '_, DefaultPacketPool>) -> usize {
     usize::from(conn.raw().att_mtu().saturating_sub(3)).clamp(20, FRAME_CAP)
 }
 
+#[cfg(feature = "passkey-store")]
 async fn send(
-    server: &FidoServer<'_>,
+    server: &DeviceServer<'_>,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
     command: u8,
     payload: &[u8],
@@ -176,8 +214,9 @@ async fn reject(event: GattEvent<'_, '_, DefaultPacketPool>, code: AttErrorCode)
     }
 }
 
+#[cfg(feature = "passkey-store")]
 async fn run_ctap(
-    server: &FidoServer<'_>,
+    server: &DeviceServer<'_>,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
     shared: &'static Shared,
     mut request: Vec<u8>,
@@ -266,13 +305,105 @@ async fn persist_bond(shared: &'static Shared, bond: &BondInformation) {
     raw.zeroize();
 }
 
+#[cfg(feature = "passkey-store")]
+async fn fido_write(
+    server: &DeviceServer<'_>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    shared: &'static Shared,
+    assembler: &mut Assembler,
+    frame: &[u8],
+) -> bool {
+    match assembler.push(frame) {
+        Assembly::Pending => true,
+        Assembly::Fail(code) => send(server, conn, CMD_ERROR, &[code]).await,
+        Assembly::Done(CMD_PING, payload) => send(server, conn, CMD_PING, &payload).await,
+        Assembly::Done(CMD_CANCEL, _) => true,
+        Assembly::Done(CMD_MSG, payload) => {
+            if payload.is_empty() {
+                send(server, conn, CMD_ERROR, &[ERR_INVALID_LEN]).await
+            } else if !shared.lock().await.passkey_ready() {
+                send(server, conn, CMD_ERROR, &[ERR_OTHER]).await
+            } else {
+                run_ctap(server, conn, shared, payload).await
+            }
+        }
+        Assembly::Done(_, mut payload) => {
+            payload.zeroize();
+            send(server, conn, CMD_ERROR, &[ERR_INVALID_CMD]).await
+        }
+    }
+}
+
+async fn vault_send(
+    server: &DeviceServer<'_>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    bytes: &[u8],
+) -> bool {
+    let size = usize::from(conn.raw().att_mtu().saturating_sub(3)).clamp(20, VAULT_FRAME_CAP);
+    for chunk in bytes.chunks(size) {
+        let Ok(frame) = GattVec::<u8, VAULT_FRAME_CAP>::from_slice(chunk) else {
+            return false;
+        };
+        if server.vault.tx.notify(conn, &frame).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+struct VaultLink {
+    decoder: alloc::boxed::Box<LineDecoder<REQUEST_CAP>>,
+    handler: SessionHandler,
+}
+
+async fn vault_write(
+    server: &DeviceServer<'_>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    shared: &'static Shared,
+    link: &mut Option<VaultLink>,
+    bytes: &[u8],
+) -> bool {
+    if link.is_none() {
+        *link = Some(VaultLink {
+            decoder: alloc::boxed::Box::new(LineDecoder::new()),
+            handler: SessionHandler::new(shared).await,
+        });
+    }
+    let Some(link) = link.as_mut() else {
+        return false;
+    };
+    for byte in bytes {
+        let response = match link.decoder.push(*byte) {
+            LineEvent::None => continue,
+            LineEvent::Line(line) => {
+                let response = link.handler.handle(line).await;
+                link.decoder.consume_line();
+                response
+            }
+            LineEvent::Error(_) => link.handler.too_large(),
+        };
+        let Ok(mut response) = response else {
+            return false;
+        };
+        let sent = vault_send(server, conn, &response).await && vault_send(server, conn, b"\n").await;
+        response.as_mut_slice().fill(0);
+        if !sent {
+            return false;
+        }
+        link.handler.after_response().await;
+    }
+    true
+}
+
 async fn serve_connection(
-    server: &FidoServer<'_>,
+    server: &DeviceServer<'_>,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,
     shared: &'static Shared,
 ) {
     CONNECTED.store(true, Ordering::Relaxed);
+    #[cfg(feature = "passkey-store")]
     let mut assembler = Assembler::new();
+    let mut vault: Option<VaultLink> = None;
     loop {
         match conn.next().await {
             GattConnectionEvent::Disconnected { .. } => break,
@@ -283,17 +414,23 @@ async fn serve_connection(
                     GattEvent::Write(write) => write.handle(),
                     GattEvent::Other(_) => 0,
                 };
+                #[cfg(feature = "passkey-store")]
                 if handle == server.fido.control_point_length.handle {
                     let length = (frame_len(conn) as u16).to_be_bytes();
                     let _ = server.set(&server.fido.control_point_length, &length);
                     accept(event).await;
                     continue;
                 }
-                if handle != server.fido.control_point.handle {
+                let vault_rx = handle == server.vault.rx.handle;
+                #[cfg(feature = "passkey-store")]
+                let fido_rx = handle == server.fido.control_point.handle;
+                #[cfg(not(feature = "passkey-store"))]
+                let fido_rx = false;
+                if !vault_rx && !fido_rx {
                     accept(event).await;
                     continue;
                 }
-                if !conn.raw().encrypted() {
+                if fido_rx && !conn.raw().encrypted() {
                     reject(event, AttErrorCode::INSUFFICIENT_AUTHENTICATION).await;
                     continue;
                 }
@@ -301,31 +438,23 @@ async fn serve_connection(
                     accept(event).await;
                     continue;
                 };
-                let mut frame = [0u8; FRAME_CAP];
-                let count = write.data().len().min(FRAME_CAP);
+                let mut frame = [0u8; VAULT_FRAME_CAP];
+                let count = write.data().len().min(VAULT_FRAME_CAP);
                 frame[..count].copy_from_slice(&write.data()[..count]);
                 accept(event).await;
-                let result = assembler.push(&frame[..count]);
-                frame.fill(0);
-                let alive = match result {
-                    Assembly::Pending => true,
-                    Assembly::Fail(code) => send(server, conn, CMD_ERROR, &[code]).await,
-                    Assembly::Done(CMD_PING, payload) => send(server, conn, CMD_PING, &payload).await,
-                    Assembly::Done(CMD_CANCEL, _) => true,
-                    Assembly::Done(CMD_MSG, payload) => {
-                        if payload.is_empty() {
-                            send(server, conn, CMD_ERROR, &[ERR_INVALID_LEN]).await
-                        } else if !shared.lock().await.passkey_ready() {
-                            send(server, conn, CMD_ERROR, &[ERR_OTHER]).await
-                        } else {
-                            run_ctap(server, conn, shared, payload).await
-                        }
+                let alive = if vault_rx {
+                    vault_write(server, conn, shared, &mut vault, &frame[..count]).await
+                } else {
+                    #[cfg(feature = "passkey-store")]
+                    {
+                        fido_write(server, conn, shared, &mut assembler, &frame[..count]).await
                     }
-                    Assembly::Done(_, mut payload) => {
-                        payload.zeroize();
-                        send(server, conn, CMD_ERROR, &[ERR_INVALID_CMD]).await
+                    #[cfg(not(feature = "passkey-store"))]
+                    {
+                        true
                     }
                 };
+                frame.fill(0);
                 if !alive {
                     break;
                 }
@@ -333,7 +462,11 @@ async fn serve_connection(
             _ => {}
         }
     }
+    #[cfg(feature = "passkey-store")]
     assembler.reset();
+    if let Some(mut link) = vault.take() {
+        link.handler.close();
+    }
     CONNECTED.store(false, Ordering::Relaxed);
 }
 
@@ -367,7 +500,7 @@ pub async fn ble_task(
         mut runner,
         ..
     } = stack.build();
-    let Ok(server) = FidoServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+    let Ok(server) = DeviceServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: &name,
         appearance: &appearance::UNKNOWN,
     })) else {
@@ -383,18 +516,25 @@ pub async fn ble_task(
     let gatt = async {
         let mut adv_data = [0u8; 31];
         let mut scan_data = [0u8; 31];
-        let adv_len = AdStructure::encode_slice(
-            &[
-                AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-                AdStructure::ServiceUuids16(&[[0xfd, 0xff]]),
-                AdStructure::ServiceData16 {
-                    uuid: [0xfd, 0xff],
-                    data: &[0xc0],
-                },
-            ],
-            &mut adv_data[..],
-        )
-        .unwrap_or(0);
+        let vault_uuid = [
+            0x20, 0x1f, 0x0e, 0x8c, 0x6a, 0x5b, 0x3f, 0x9d, 0x2e, 0x4c, 0x1b, 0x7a, 0x01, 0x00, 0xc7, 0xe5,
+        ];
+        #[cfg(feature = "passkey-store")]
+        let structures = [
+            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+            AdStructure::ServiceUuids16(&[[0xfd, 0xff]]),
+            AdStructure::ServiceData16 {
+                uuid: [0xfd, 0xff],
+                data: &[0xc0],
+            },
+            AdStructure::ServiceUuids128(&[vault_uuid]),
+        ];
+        #[cfg(not(feature = "passkey-store"))]
+        let structures = [
+            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+            AdStructure::ServiceUuids128(&[vault_uuid]),
+        ];
+        let adv_len = AdStructure::encode_slice(&structures, &mut adv_data[..]).unwrap_or(0);
         let scan_len = AdStructure::encode_slice(
             &[AdStructure::CompleteLocalName(name.as_bytes())],
             &mut scan_data[..],
