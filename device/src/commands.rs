@@ -3,6 +3,7 @@ use core::{convert::Infallible, fmt::Write as _};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use embassy_time::Timer;
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 use embedded_storage::{ReadStorage, Storage as FlashWrite};
 use esp_bootloader_esp_idf::{ota_updater::OtaUpdater, partitions::PARTITION_TABLE_MAX_LEN};
 use esp_hal::gpio::Input;
@@ -44,8 +45,8 @@ fn ota_crc32(bytes: &[u8]) -> u32 {
 pub struct DeviceRng(Rng);
 
 impl DeviceRng {
-    fn new(peripheral: esp_hal::peripherals::RNG<'_>) -> Self {
-        Self(Rng::new(peripheral))
+    fn new(rng: Rng) -> Self {
+        Self(rng)
     }
     pub(crate) fn fill_random(&mut self, out: &mut [u8]) {
         for chunk in out.chunks_mut(4) {
@@ -88,9 +89,22 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     ctap: crate::ctap::Ctap,
 }
 
+pub type SharedDeviceCommands<T> = Mutex<CriticalSectionRawMutex, DeviceCommands<T>>;
+
+pub struct SharedDeviceHandler<'a, T: esp_nvs::platform::Platform> {
+    shared: &'a SharedDeviceCommands<T>,
+    passkey_ready: bool,
+}
+
+impl<'a, T: esp_nvs::platform::Platform> SharedDeviceHandler<'a, T> {
+    pub fn new(shared: &'a SharedDeviceCommands<T>, passkey_ready: bool) -> Self {
+        Self { shared, passkey_ready }
+    }
+}
+
 impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     pub fn new(
-        rng_peripheral: esp_hal::peripherals::RNG<'static>,
+        rng: Rng,
         store: Option<PersistentStore<T>>,
         boot_button: Input<'static>,
         passkey_button: Option<Input<'static>>,
@@ -99,12 +113,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
         ))]
-        let mut rng = DeviceRng::new(rng_peripheral);
+        let mut rng = DeviceRng::new(rng);
         #[cfg(not(all(
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
         )))]
-        let rng = DeviceRng::new(rng_peripheral);
+        let rng = DeviceRng::new(rng);
         #[cfg(all(
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
