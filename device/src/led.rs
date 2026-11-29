@@ -66,9 +66,9 @@ fn brightness(pattern: Pattern, ms: u32) -> u8 {
             if (0..3).any(|n| (phase >= n * 180) && (phase < n * 180 + 100)) { 255 } else { 0 }
         }
         Pattern::Breathe => {
-            let phase = ms % 1_600;
-            let triangle = if phase <= 800 { phase } else { 1_600 - phase };
-            ((triangle * triangle * 255) / (800 * 800)) as u8
+            let phase = ms % 1_200;
+            let triangle = if phase <= 600 { phase } else { 1_200 - phase };
+            ((triangle * triangle * 255) / (600 * 600)) as u8
         }
         Pattern::Solid => 255,
     }
