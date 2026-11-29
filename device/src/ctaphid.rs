@@ -36,7 +36,6 @@ pub enum HidError {
     InvalidCommand = 0x01,
     InvalidLength = 0x03,
     InvalidSequence = 0x04,
-    MessageTimeout = 0x05,
     ChannelBusy = 0x06,
     InvalidChannel = 0x0b,
     Other = 0x7f,
