@@ -46,7 +46,7 @@ def main() -> None:
         run("espsecure.py", "sign_data", "--version", "2", "--keyfile", str(KEY), "--output", str(signed), str(unsigned))
         run("espsecure.py", "verify_signature", "--version", "2", "--keyfile", str(KEY), str(signed))
         if signed.stat().st_size > APP_SIZE:
-            raise SystemExit(f"{signed.name} exceeds the 1 MiB OTA slot")
+            raise SystemExit(f"{signed.name} exceeds the {APP_SIZE // 1024} KiB OTA slot")
         unsigned.unlink()
 
         prefix_path = OUT / f"{chip}-prefix.bin"
