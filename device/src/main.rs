@@ -7,6 +7,7 @@ extern crate alloc;
 use embassy_executor::Spawner;
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
+use static_cell::StaticCell;
 
 #[cfg(feature = "chip-s2")]
 #[unsafe(link_section = ".dram2_uninit")]
@@ -66,6 +67,9 @@ mod led;
     all(feature = "chip-s3", feature = "passkey-store")
 ))]
 mod usb_cdc;
+
+static SHARED_COMMANDS: StaticCell<commands::SharedDeviceCommands<esp_storage::FlashStorage>> =
+    StaticCell::new();
 
 #[cfg(not(any(
     feature = "chip-c3",
@@ -156,6 +160,9 @@ async fn main(spawner: Spawner) {
     if commands.initialize_passkeys().is_err() {
         esp_println::println!("ESPCRYPT_BOOT:passkey-store-init-failed");
     }
+    let passkey_ready = commands.passkey_ready();
+    let shared_commands = SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
+    let mut command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
 
     #[cfg(feature = "chip-c3")]
     if led_config::ENABLED {
@@ -194,7 +201,7 @@ async fn main(spawner: Spawner) {
         let _ = espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
             &mut rx,
             &mut tx,
-            &mut commands,
+            &mut command_handler,
         )
         .await;
     }
@@ -204,7 +211,7 @@ async fn main(spawner: Spawner) {
         peripherals.USB0,
         peripherals.GPIO20,
         peripherals.GPIO19,
-        &mut commands,
+        &mut command_handler,
     )
     .await;
 
@@ -213,7 +220,7 @@ async fn main(spawner: Spawner) {
         peripherals.USB0,
         peripherals.GPIO20,
         peripherals.GPIO19,
-        &mut commands,
+        &mut command_handler,
     )
     .await;
 
