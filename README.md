@@ -15,12 +15,11 @@ installs and updates it for you.
 
 | LED | Meaning |
 | --- | --- |
-| Red, double pulse | Locked |
-| Green, solid | Unlocked |
-| Purple, breathing | No passphrase set yet |
-| Orange, double pulse | Unlocking |
-| Green, double pulse | Syncing with the backup board |
-| Yellow, double pulse | Updating |
+| Red, pulsing | Locked |
+| Green, pulsing | Unlocked |
+| Orange, pulsing | No passphrase set yet |
+| Red, fast blinking | Busy (unlocking, PIN change, backup sync) |
+| Orange, fast blinking | Firmware update |
 | White blinking | Press BOOT to confirm |
 | Red, three times | Wrong passphrase |
 
