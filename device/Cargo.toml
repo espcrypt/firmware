@@ -1,5 +1,5 @@
 [package]
-name = "espcrypt-firmware"
+name = "espcrypt"
 version = "0.1.0"
 edition = "2024"
 authors = ["Jeff53978 / Jeffrey Reij <jreij@proton.me>"]
