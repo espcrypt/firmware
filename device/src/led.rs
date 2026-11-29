@@ -55,7 +55,7 @@ fn action() -> ActionConfig {
 fn brightness(pattern: Pattern, ms: u32) -> u8 {
     match pattern {
         Pattern::SlowBlink => if ms % 1_200 < 180 { 255 } else { 0 },
-        Pattern::FastBlink => if ms % 300 < 150 { 255 } else { 0 },
+        Pattern::FastBlink => if ms % 160 < 80 { 255 } else { 0 },
         Pattern::Blink => if ms % 700 < 300 { 255 } else { 0 },
         Pattern::DoublePulse => {
             let phase = ms % 1_000;
@@ -70,13 +70,24 @@ fn brightness(pattern: Pattern, ms: u32) -> u8 {
             let triangle = if phase <= 600 { phase } else { 1_200 - phase };
             ((triangle * triangle * 255) / (600 * 600)) as u8
         }
+        Pattern::Pulse => {
+            let phase = ms % 900;
+            if phase < 120 {
+                ((phase * 255) / 120) as u8
+            } else if phase < 620 {
+                let rest = 620 - phase;
+                ((rest * rest * 255) / (500 * 500)) as u8
+            } else {
+                0
+            }
+        }
         Pattern::Solid => 255,
     }
 }
 
 fn digital_on(pattern: Pattern, ms: u32) -> bool {
     let level = brightness(pattern, ms);
-    level >= if matches!(pattern, Pattern::Breathe) { 96 } else { 1 }
+    level >= if matches!(pattern, Pattern::Breathe | Pattern::Pulse) { 96 } else { 1 }
 }
 
 async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
@@ -185,13 +196,13 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
 #[cfg(feature = "chip-s3")]
 #[embassy_executor::task]
 pub async fn s3_rgb(pin: esp_hal::peripherals::GPIO21<'static>, rmt: esp_hal::peripherals::RMT<'static>) {
-    run_rgb(pin, rmt, false).await;
+    run_rgb(pin, rmt, led_config::RGB_ORDER_ESP32S3).await;
 }
 
 #[cfg(feature = "chip-c6")]
 #[embassy_executor::task]
 pub async fn c6_rgb(pin: esp_hal::peripherals::GPIO8<'static>, rmt: esp_hal::peripherals::RMT<'static>) {
-    run_rgb(pin, rmt, false).await;
+    run_rgb(pin, rmt, led_config::RGB_ORDER_ESP32C6).await;
 }
 
 #[cfg(feature = "chip-c6")]
