@@ -31,9 +31,6 @@ impl Resident {
         &self.0[33..65]
     }
 
-    pub fn rp_id(&self) -> String {
-        c_string(&self.0[65..194])
-    }
 
     pub fn user_id(&self) -> &[u8] {
         &self.0[194..194 + self.0[258] as usize]
@@ -51,9 +48,6 @@ impl Resident {
         u32::from_le_bytes(self.0[392..396].try_into().unwrap_or([0; 4]))
     }
 
-    pub fn set_rp_id(&mut self, value: &str) -> bool {
-        self.set_rp_id_bytes(value.as_bytes())
-    }
 
     pub fn set_rp_id_bytes(&mut self, value: &[u8]) -> bool {
         if value.len() >= 129 {
@@ -74,13 +68,7 @@ impl Resident {
         true
     }
 
-    pub fn set_user_name(&mut self, value: &str) -> bool {
-        set_c_string(&mut self.0[259..324], value)
-    }
 
-    pub fn set_display_name(&mut self, value: &str) -> bool {
-        set_c_string(&mut self.0[324..389], value)
-    }
 }
 
 pub fn get<T: Platform>(store: &mut PersistentStore<T>, slot: usize) -> Option<Resident> {
@@ -149,17 +137,6 @@ pub fn put<T: Platform>(store: &mut PersistentStore<T>, record: &mut Resident) -
     true
 }
 
-pub fn delete<T: Platform>(store: &mut PersistentStore<T>, slot: usize) -> bool {
-    if slot >= RECORDS_MAX
-        || store
-            .delete(&PASSKEY_NAMESPACE, &resident_key(slot))
-            .is_err()
-    {
-        return false;
-    }
-    bump_revision(store);
-    true
-}
 
 pub fn master_key<T: Platform>(store: &mut PersistentStore<T>) -> Option<[u8; 32]> {
     let mut raw = store.read_blob(&PASSKEY_NAMESPACE, &MASTER).ok()??;
@@ -206,11 +183,3 @@ fn c_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn set_c_string(bytes: &mut [u8], value: &str) -> bool {
-    if value.len() >= bytes.len() {
-        return false;
-    }
-    bytes.fill(0);
-    bytes[..value.len()].copy_from_slice(value.as_bytes());
-    true
-}
