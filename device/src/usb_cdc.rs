@@ -201,6 +201,42 @@ const FIDO_REPORT_DESCRIPTOR: &[u8] = &[
 ];
 
 #[cfg(feature = "passkey-store")]
+const KEYBOARD_REPORT_DESCRIPTOR: &[u8] = &[
+    0x05, 0x01,
+    0x09, 0x06,
+    0xa1, 0x01,
+    0x05, 0x07,
+    0x19, 0xe0,
+    0x29, 0xe7,
+    0x15, 0x00,
+    0x25, 0x01,
+    0x75, 0x01,
+    0x95, 0x08,
+    0x81, 0x02,
+    0x95, 0x01,
+    0x75, 0x08,
+    0x81, 0x01,
+    0x95, 0x06,
+    0x75, 0x08,
+    0x15, 0x00,
+    0x25, 0x65,
+    0x05, 0x07,
+    0x19, 0x00,
+    0x29, 0x65,
+    0x81, 0x00,
+    0xc0,
+];
+
+#[cfg(feature = "passkey-store")]
+fn digit_usage(byte: u8) -> Option<u8> {
+    match byte {
+        b'0' => Some(0x27),
+        b'1'..=b'9' => Some(0x1e + byte - b'1'),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "passkey-store")]
 pub async fn serve_composite<'d, Dp, Dm, H>(peripheral: USB0<'d>, dp: Dp, dm: Dm, handler: &mut H)
 where
     Dp: UsbDp + 'd,
@@ -248,6 +284,7 @@ where
     let mut control_buffer = [0u8; 64];
     let mut cdc_state = State::new();
     let mut hid_state = HidState::new();
+    let mut keyboard_state = HidState::new();
     let mut builder = Builder::new(
         driver,
         config,
@@ -265,6 +302,16 @@ where
             request_handler: None,
             poll_ms: 5,
             max_packet_size: 64,
+        },
+    );
+    let mut keyboard = embassy_usb::class::hid::HidWriter::<_, 8>::new(
+        &mut builder,
+        &mut keyboard_state,
+        HidConfig {
+            report_descriptor: KEYBOARD_REPORT_DESCRIPTOR,
+            request_handler: None,
+            poll_ms: 5,
+            max_packet_size: 8,
         },
     );
     let mut usb = builder.build();
@@ -436,5 +483,22 @@ where
             }
         }
     };
-    let _ = embassy_futures::join::join(usb_run, service).await;
+    let typing = async {
+        loop {
+            let code = crate::totp::next_code().await;
+            if keyboard.write(&[0; 8]).await.is_err() {
+                continue;
+            }
+            for byte in code.bytes() {
+                let Some(usage) = digit_usage(byte) else {
+                    continue;
+                };
+                let _ = keyboard.write(&[0, 0, usage, 0, 0, 0, 0, 0]).await;
+                embassy_time::Timer::after_millis(8).await;
+                let _ = keyboard.write(&[0; 8]).await;
+                embassy_time::Timer::after_millis(8).await;
+            }
+        }
+    };
+    let _ = embassy_futures::join::join3(usb_run, service, typing).await;
 }
