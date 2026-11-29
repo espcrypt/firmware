@@ -9,6 +9,11 @@ use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use static_cell::StaticCell;
 
+#[cfg(feature = "chip-s3")]
+#[unsafe(link_section = ".dram2_uninit")]
+static mut S3_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 64 * 1024]> =
+    core::mem::MaybeUninit::uninit();
+
 #[cfg(feature = "chip-s2")]
 #[unsafe(link_section = ".dram2_uninit")]
 static mut S2_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 128 * 1024]> =
@@ -132,7 +137,18 @@ async fn main(spawner: Spawner) {
             ));
         }
     }
-    #[cfg(not(feature = "chip-s2"))]
+    #[cfg(feature = "chip-s3")]
+    {
+        esp_alloc::heap_allocator!(size: 160 * 1024);
+        unsafe {
+            esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+                core::ptr::addr_of_mut!(S3_RECLAIMED_HEAP).cast::<u8>(),
+                64 * 1024,
+                esp_alloc::MemoryCapability::Internal.into(),
+            ));
+        }
+    }
+    #[cfg(not(any(feature = "chip-s2", feature = "chip-s3")))]
     esp_alloc::heap_allocator!(size: 224 * 1024);
 
     esp_hal_embassy::init(timers.timer0);
