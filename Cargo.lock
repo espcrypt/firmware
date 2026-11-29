@@ -1272,6 +1272,7 @@ dependencies = [
  "embassy-net",
  "embassy-sync 0.7.2",
  "embassy-time 0.4.0",
+ "embassy-time 0.5.1",
  "embassy-usb",
  "embedded-io 0.6.1",
  "embedded-io-async 0.6.1",
