@@ -1,7 +1,7 @@
 # espcrypt firmware
 
-The firmware that runs on your ESP Crypt board. You do not need to download
-anything from here: the [ESP Crypt app](https://github.com/espcrypt/manager)
+The firmware that runs on your espcrypt board. You do not need to download
+anything from here: the [espcrypt app](https://github.com/espcrypt/manager)
 installs and updates it for you.
 
 ## Supported boards
@@ -20,7 +20,7 @@ installs and updates it for you.
 | Orange, pulsing | No passphrase set yet |
 | Red, fast blinking | Busy (unlocking, PIN change, backup sync) |
 | Orange, fast blinking | Firmware update |
-| White blinking | Press BOOT to confirm |
+| White blinking | Press BOOT to confirm (`espcrypt` only; `espcrypt lite` never asks for a button) |
 | Red, three times | Wrong passphrase |
 
 RGB LEDs fade smoothly. Single-color LEDs use the same timing as on/off pulses.
