@@ -383,6 +383,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     async fn confirm_boot(&mut self, seconds: u64) -> bool {
+        // espcrypt lite boards have no reachable BOOT button (the case covers it),
+        // so lite builds never ask for a physical BOOT confirmation.
+        if !cfg!(feature = "passkey-store") {
+            return true;
+        }
         let mut released = !self.boot_button.is_low();
         let mut elapsed_ms = 0;
         while elapsed_ms < seconds * 1000 {
@@ -643,15 +648,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.backup_import_write(request.offset, request.data.as_deref())
             }
             Command::BackupImportEnd => self.backup_import_end(),
-            Command::SshList if cfg!(feature = "passkey-store") => self.list_ssh_keys(),
-            Command::SshGenerate if cfg!(feature = "passkey-store") => {
+            Command::SshList if cfg!(feature = "ssh") => self.list_ssh_keys(),
+            Command::SshGenerate if cfg!(feature = "ssh") => {
                 self.generate_ssh_key(request.label.as_deref()).await
             }
-            Command::SshSign if cfg!(feature = "passkey-store") => {
+            Command::SshSign if cfg!(feature = "ssh") => {
                 self.sign_ssh(request.object_id, request.data.as_deref())
             }
             Command::SshList | Command::SshGenerate | Command::SshSign => {
-                (false, Some("SSH requires espcrypt"), Value::Null)
+                (false, Some("SSH is not enabled in this firmware"), Value::Null)
             }
             Command::PasskeyStatus => (true, None, self.passkey_status()),
             Command::PasskeyList => self.passkey_list(),
@@ -1919,6 +1924,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "resetReason": alloc::format!("{:?}", esp_hal::system::reset_reason()),
             "lastCrash": crate::crash::last(),
             "passkey": passkey_enabled,
+            "ssh": cfg!(feature = "ssh"),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
             "storage": storage
