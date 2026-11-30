@@ -57,14 +57,14 @@ pattern = "triple_pulse"
 [[variants]]
 chip = "esp32c3"
 target = "riscv32imc-unknown-none-elf"
-features = "chip-c3"
+features = "chip-c3,ssh"
 firmware = "espcrypt lite"
 asset = "espcrypt-lite"
 
 [[variants]]
 chip = "esp32c6"
 target = "riscv32imac-unknown-none-elf"
-features = "chip-c6"
+features = "chip-c6,ssh"
 firmware = "espcrypt lite"
 asset = "espcrypt-lite"
 
