@@ -62,7 +62,7 @@ def main() -> None:
             raise SystemExit(f"custom bootloader image {prefix_path.name} has an invalid size")
         factory = prefix + signed.read_bytes()
         if len(factory) > FLASH_SIZE_MB * 1024 * 1024:
-            raise SystemExit(f"{chip}-{variant} factory image exceeds {FLASH_SIZE_MB} MiB flash")
+            raise SystemExit(f"{chip}-{asset} factory image exceeds {FLASH_SIZE_MB} MiB flash")
         (OUT / f"{chip}-{asset}-{FACTORY_SUFFIX}.bin").write_bytes(factory)
     for chip in {entry["chip"] for entry in TARGETS}:
         (OUT / f"{chip}-prefix.bin").unlink()
