@@ -4,6 +4,7 @@ fn main() {
     let path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
         .join("../config/firmware.toml");
     println!("cargo:rerun-if-changed={}", path.display());
+    println!("cargo:rerun-if-changed=ld");
     let source = fs::read_to_string(path).expect("could not read config/firmware.toml");
     let values = parse(&source);
     let firmware_name = if env::var_os("CARGO_FEATURE_PASSKEY_STORE").is_some() {
