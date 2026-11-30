@@ -9,7 +9,8 @@ build = "build.rs"
 
 [features]
 default = []
-passkey-store = []
+ssh = []
+passkey-store = ["ssh"]
 passkey-only = ["passkey-store"]
 chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:sha1", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
