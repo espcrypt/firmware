@@ -9,7 +9,7 @@ installs and updates it for you.
 | Firmware | Features | Boards |
 | --- | --- | --- |
 | `espcrypt` | Vault, passkeys, SSH keys and security features | ESP32-S3 |
-| `espcrypt lite` | Vault only | ESP32-C3 and ESP32-C6 |
+| `espcrypt lite` | Vault and SSH keys | ESP32-C3 and ESP32-C6 |
 
 ## LED
 
