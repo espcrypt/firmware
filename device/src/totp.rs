@@ -159,10 +159,9 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
         }
         let count = core::mem::replace(&mut presses, 0);
         idle_ms = 0;
-        let Some(unix) = now() else {
-            continue;
-        };
-        let generated = shared.lock().await.totp_for_trigger(count, last_hold_ms, unix);
+        // Passwords type without a clock; one-time codes need the time the app
+        // sets over USB.
+        let generated = shared.lock().await.totp_for_trigger(count, last_hold_ms, now());
         if let Some(code) = generated {
             crate::led::wink();
             let _ = TYPE_QUEUE.try_send(code);
