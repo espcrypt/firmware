@@ -98,6 +98,9 @@ pub enum Command {
     Download,
     Restart,
     SetTime,
+    SlotList,
+    SlotWrite,
+    SlotDelete,
 }
 
 impl Command {
@@ -145,6 +148,9 @@ impl Command {
             "download" => Self::Download,
             "restart" => Self::Restart,
             "set_time" => Self::SetTime,
+            "slot_list" => Self::SlotList,
+            "slot_write" => Self::SlotWrite,
+            "slot_delete" => Self::SlotDelete,
             _ => return None,
         })
     }
