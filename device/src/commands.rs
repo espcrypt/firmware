@@ -310,7 +310,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         &self,
         presses: u8,
         hold_ms: u32,
-        unix: u64,
+        unix: Option<u64>,
     ) -> Option<crate::totp::Code> {
         if !self.vault.is_unlocked() {
             return None;
@@ -367,6 +367,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
             return Some(out);
         }
+        let Some(unix) = unix else {
+            wipe_value(&mut record);
+            return None;
+        };
         let secret = record
             .get("secret")
             .and_then(Value::as_str)
