@@ -35,6 +35,10 @@ pub fn nvs_region(flash: &mut esp_storage::FlashStorage) -> (usize, usize) {
 pub const VAULT_NAMESPACE: Key = Key::from_str("vault");
 pub const RADIO_NAMESPACE: Key = Key::from_str("radio");
 pub const PASSKEY_NAMESPACE: Key = Key::from_str("passkey");
+/// Slots (TOTP secrets and passwords typed with BOOT). They are kept outside the
+/// passphrase vault so espvault types them right after plugging in, without the app.
+pub const SLOT_NAMESPACE: Key = Key::from_str("slots");
+pub const SLOT_KEY: Key = Key::from_str("list");
 const SEALED_KEY: Key = Key::from_str("sealed");
 const REVISION_KEY: Key = Key::from_str("rev");
 const PIN_FAILURES_KEY: Key = Key::from_str("pin_fail");
