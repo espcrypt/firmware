@@ -348,6 +348,25 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         wipe_value(&mut objects);
         let (_, mut record) = best?;
+        if record.get("kind").and_then(Value::as_str) == Some("password") {
+            let mut out = crate::totp::Code::new();
+            let typed = record
+                .get("password")
+                .and_then(Value::as_str)
+                .is_some_and(|password| {
+                    !password.is_empty()
+                        && password.len() <= 64
+                        && password.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+                        && out.extend_from_slice(password.as_bytes()).is_ok()
+                });
+            let enter = record.get("enter").and_then(Value::as_bool) == Some(true);
+            wipe_value(&mut record);
+            if !typed || (enter && out.push(b'\n').is_err()) {
+                out.as_mut_slice().zeroize();
+                return None;
+            }
+            return Some(out);
+        }
         let secret = record
             .get("secret")
             .and_then(Value::as_str)
