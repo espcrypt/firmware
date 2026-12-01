@@ -297,11 +297,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         })
     }
 
-    #[cfg(all(feature = "passkey-store", any(feature = "chip-s2", feature = "chip-s3")))]
-    pub(crate) fn boot_low(&self) -> bool {
-        self.boot_button.is_low()
-    }
-
 #[cfg(all(
     feature = "passkey-store",
     any(feature = "chip-s2", feature = "chip-s3")
@@ -311,11 +306,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         presses: u8,
         hold_ms: u32,
         unix: Option<u64>,
-    ) -> Option<crate::totp::Code> {
+    ) -> Result<crate::totp::Code, u8> {
+        use crate::totp::{TRIGGER_INVALID, TRIGGER_LOCKED, TRIGGER_NO_CLOCK, TRIGGER_NO_SLOT};
         if !self.vault.is_unlocked() {
-            return None;
+            return Err(TRIGGER_LOCKED);
         }
-        let mut objects = self.objects()?;
+        let mut objects = self.objects().ok_or(TRIGGER_LOCKED)?;
         let mut best: Option<(u64, Value)> = None;
         for item in objects.as_array().into_iter().flatten() {
             if item.get("app").and_then(Value::as_str) != Some("TOTP") {
@@ -347,7 +343,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
         }
         wipe_value(&mut objects);
-        let (_, mut record) = best?;
+        let (_, mut record) = best.ok_or(TRIGGER_NO_SLOT)?;
         if record.get("kind").and_then(Value::as_str) == Some("password") {
             let mut out = crate::totp::Code::new();
             let typed = record
@@ -363,13 +359,13 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             wipe_value(&mut record);
             if !typed || (enter && out.push(b'\n').is_err()) {
                 out.as_mut_slice().zeroize();
-                return None;
+                return Err(TRIGGER_INVALID);
             }
-            return Some(out);
+            return Ok(out);
         }
         let Some(unix) = unix else {
             wipe_value(&mut record);
-            return None;
+            return Err(TRIGGER_NO_CLOCK);
         };
         let secret = record
             .get("secret")
@@ -385,7 +381,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             secret.zeroize();
         }
         wipe_value(&mut record);
-        code
+        code.ok_or(TRIGGER_INVALID)
     }
 
     pub(crate) fn passkey_ready(&self) -> bool {
@@ -1904,6 +1900,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3")
         ));
+        #[cfg(all(
+            feature = "passkey-store",
+            any(feature = "chip-s2", feature = "chip-s3")
+        ))]
+        let trigger = crate::totp::last_trigger();
+        #[cfg(not(all(
+            feature = "passkey-store",
+            any(feature = "chip-s2", feature = "chip-s3")
+        )))]
+        let trigger = Value::Null;
         let heap_free = esp_alloc::HEAP.free();
         crate::note_heap(heap_free);
         serde_json::json!({
@@ -1944,6 +1950,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
             },
             "totp": passkey_enabled,
+            "trigger": trigger,
             "resetReason": alloc::format!("{:?}", esp_hal::system::reset_reason()),
             "lastCrash": crate::crash::last(),
             "passkey": passkey_enabled,
