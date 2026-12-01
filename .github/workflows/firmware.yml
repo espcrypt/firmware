@@ -47,11 +47,33 @@ jobs:
               echo "::error::FIRMWARE_SIGNING_KEY does not match the key pinned by the manager app"; exit 1
             fi
           fi
+      # Same as esp-rs/xtensa-toolchain, but with a pinned espup and a download
+      # that fails loudly and retries: the action's bare `curl -LO .../latest/...`
+      # sometimes saved a 431-byte GitHub error page, which `unzip` then rejected.
       - name: Install Rust Xtensa toolchain
-        uses: esp-rs/xtensa-toolchain@v1.6
-        with:
-          buildtargets: esp32s2,esp32s3
-          version: latest
+        shell: bash
+        env:
+          ESPUP_VERSION: v0.19.0
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export ESPUP_EXPORT_FILE="$HOME/exports"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://sh.rustup.rs | sh -s -- --profile minimal -y
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          url="https://github.com/esp-rs/espup/releases/download/${ESPUP_VERSION}/espup-${host}.zip"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o espup.zip "$url"
+          unzip -tq espup.zip
+          unzip -o espup.zip -d "$HOME/.cargo/bin"
+          rm -f espup.zip
+          chmod +x "$HOME/.cargo/bin/espup"
+          espup install -l debug --targets esp32s2,esp32s3
+          . "$ESPUP_EXPORT_FILE"
+          echo "$PATH" >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=${LIBCLANG_PATH:-}" >> "$GITHUB_ENV"
+          echo "CLANG_PATH=${CLANG_PATH:-}" >> "$GITHUB_ENV"
       - name: Install espflash
         shell: bash
         run: cargo install espflash --locked
