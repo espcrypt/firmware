@@ -302,30 +302,36 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     any(feature = "chip-s2", feature = "chip-s3")
 ))]
     pub(crate) fn totp_for_trigger(
-        &self,
+        &mut self,
         presses: u8,
         hold_ms: u32,
         unix: Option<u64>,
     ) -> Result<crate::totp::Code, u8> {
         use crate::totp::{TRIGGER_INVALID, TRIGGER_LOCKED, TRIGGER_NO_CLOCK, TRIGGER_NO_SLOT};
-        if !self.vault.is_unlocked() {
-            return Err(TRIGGER_LOCKED);
+        // Slots live outside the passphrase vault, so they type while locked
+        // and without the app. Slots that an older app put in the vault still
+        // work while the vault is unlocked.
+        let mut items = self.read_slots();
+        let stored = !items.is_empty();
+        let unlocked = self.vault.is_unlocked();
+        if unlocked && let Some(Value::Array(rows)) = self.objects() {
+            for mut row in rows {
+                if row.get("app").and_then(Value::as_str) == Some("TOTP") {
+                    items.push(row);
+                } else {
+                    wipe_value(&mut row);
+                }
+            }
         }
-        let mut objects = self.objects().ok_or(TRIGGER_LOCKED)?;
         let mut best: Option<(u64, Value)> = None;
-        for item in objects.as_array().into_iter().flatten() {
-            if item.get("app").and_then(Value::as_str) != Some("TOTP") {
-                continue;
-            }
-            let Some(encoded) = item.get("data").and_then(Value::as_str) else {
-                continue;
-            };
+        for mut item in items {
             let mut raw = Vec::new();
-            if STANDARD.decode_vec(encoded, &mut raw).is_err() {
-                raw.zeroize();
-                continue;
-            }
-            let record: Option<Value> = serde_json::from_slice(&raw).ok();
+            let decoded = item
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(|encoded| STANDARD.decode_vec(encoded, &mut raw).is_ok());
+            wipe_value(&mut item);
+            let record: Option<Value> = if decoded { serde_json::from_slice(&raw).ok() } else { None };
             raw.zeroize();
             let Some(mut record) = record else {
                 continue;
@@ -342,8 +348,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 wipe_value(&mut record);
             }
         }
-        wipe_value(&mut objects);
-        let (_, mut record) = best.ok_or(TRIGGER_NO_SLOT)?;
+        let (_, mut record) = best.ok_or(if stored || unlocked { TRIGGER_NO_SLOT } else { TRIGGER_LOCKED })?;
         if record.get("kind").and_then(Value::as_str) == Some("password") {
             let mut out = crate::totp::Code::new();
             let typed = record
@@ -723,6 +728,21 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
                 _ => (false, Some("invalid time"), Value::Null),
             },
+            Command::SlotList | Command::SlotWrite | Command::SlotDelete
+                if !cfg!(all(
+                    feature = "passkey-store",
+                    any(feature = "chip-s2", feature = "chip-s3")
+                )) =>
+            {
+                (false, Some("unknown command"), Value::Null)
+            }
+            Command::SlotList => self.slot_list(),
+            Command::SlotWrite => self.slot_write(
+                request.object_id,
+                request.label.as_deref(),
+                request.data.as_deref(),
+            ),
+            Command::SlotDelete => self.slot_delete(request.object_id),
             Command::Download | Command::Restart => {
                 self.restart_after_response = true;
                 (true, None, Value::Null)
@@ -2250,6 +2270,138 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             None,
             serde_json::json!({ "r": STANDARD.encode(r), "s": STANDARD.encode(s) }),
         )
+    }
+
+    /// The slot list from its own NVS entry: an array of {id, label, data}.
+    fn read_slots(&mut self) -> Vec<Value> {
+        let Some(store) = self.store.as_mut() else {
+            return Vec::new();
+        };
+        let Ok(Some(mut raw)) =
+            store.read_blob(&crate::storage::SLOT_NAMESPACE, &crate::storage::SLOT_KEY)
+        else {
+            return Vec::new();
+        };
+        let parsed: Option<Vec<Value>> = serde_json::from_slice(&raw).ok();
+        raw.zeroize();
+        parsed.unwrap_or_default()
+    }
+
+    fn write_slots(&mut self, slots: &mut Vec<Value>) -> Result<(), ()> {
+        let Some(store) = self.store.as_mut() else {
+            return Err(());
+        };
+        let result = if slots.is_empty() {
+            match store.delete(&crate::storage::SLOT_NAMESPACE, &crate::storage::SLOT_KEY) {
+                Ok(()) | Err(esp_nvs::error::Error::KeyNotFound | esp_nvs::error::Error::NamespaceNotFound) => Ok(()),
+                Err(_) => Err(()),
+            }
+        } else {
+            match serde_json::to_vec(slots) {
+                Ok(mut raw) => {
+                    let written = store
+                        .write_blob(&crate::storage::SLOT_NAMESPACE, &crate::storage::SLOT_KEY, &raw)
+                        .map_err(|_| ());
+                    raw.zeroize();
+                    written
+                }
+                Err(_) => Err(()),
+            }
+        };
+        slots.iter_mut().for_each(wipe_value);
+        result
+    }
+
+    // Managing slots needs the passphrase, so the secrets cannot be read out
+    // over USB by someone who only holds the espvault. Typing them does not.
+    fn slot_list(&mut self) -> (bool, Option<&'static str>, Value) {
+        if !self.vault.is_unlocked() {
+            return (false, Some("locked"), Value::Null);
+        }
+        let slots = self.read_slots();
+        (true, None, serde_json::json!({ "slots": slots }))
+    }
+
+    fn slot_write(
+        &mut self,
+        object_id: Option<i64>,
+        label: Option<&str>,
+        data: Option<&str>,
+    ) -> (bool, Option<&'static str>, Value) {
+        const MAX_SLOTS: usize = 8;
+        if !self.vault.is_unlocked() {
+            return (false, Some("locked"), Value::Null);
+        }
+        let label = label.unwrap_or("").trim();
+        let encoded = data.unwrap_or("");
+        if label.is_empty() || label.len() > 64 {
+            return (false, Some("the slot name must contain 1 to 64 characters"), Value::Null);
+        }
+        let mut decoded = Vec::new();
+        if STANDARD.decode_vec(encoded, &mut decoded).is_err() || decoded.is_empty() || decoded.len() > 1024 {
+            decoded.zeroize();
+            return (false, Some("invalid slot data"), Value::Null);
+        }
+        decoded.zeroize();
+        let mut slots = self.read_slots();
+        let existing = object_id.and_then(|id| {
+            slots.iter().position(|slot| slot.get("id").and_then(Value::as_i64) == Some(id))
+        });
+        let id = match existing {
+            Some(index) => {
+                wipe_value(&mut slots[index]);
+                slots.remove(index);
+                object_id.unwrap_or(0)
+            }
+            None => {
+                if slots.len() >= MAX_SLOTS {
+                    slots.iter_mut().for_each(wipe_value);
+                    return (false, Some("all 8 slots are in use; delete one first"), Value::Null);
+                }
+                let mut used = [false; 256];
+                for slot in &slots {
+                    if let Some(id) = slot.get("id").and_then(Value::as_u64).filter(|id| (1..=255).contains(id)) {
+                        used[id as usize] = true;
+                    }
+                }
+                match (1..=255).find(|id| !used[*id]) {
+                    Some(id) => id as i64,
+                    None => {
+                        slots.iter_mut().for_each(wipe_value);
+                        return (false, Some("all 8 slots are in use; delete one first"), Value::Null);
+                    }
+                }
+            }
+        };
+        let position = existing.unwrap_or(slots.len());
+        slots.insert(
+            position,
+            serde_json::json!({ "id": id, "label": label, "data": encoded }),
+        );
+        match self.write_slots(&mut slots) {
+            Ok(()) => (true, None, serde_json::json!({ "id": id })),
+            Err(()) => (false, Some("could not save the slot"), Value::Null),
+        }
+    }
+
+    fn slot_delete(&mut self, object_id: Option<i64>) -> (bool, Option<&'static str>, Value) {
+        if !self.vault.is_unlocked() {
+            return (false, Some("locked"), Value::Null);
+        }
+        let mut slots = self.read_slots();
+        let Some(index) = slots
+            .iter()
+            .position(|slot| slot.get("id").and_then(Value::as_i64) == object_id)
+        else {
+            slots.iter_mut().for_each(wipe_value);
+            return (false, Some("slot not found"), Value::Null);
+        };
+        wipe_value(&mut slots[index]);
+        slots.remove(index);
+        match self.write_slots(&mut slots) {
+            Ok(()) => (true, None, Value::Null),
+            Err(()) => (false, Some("could not save the slots"), Value::Null),
+        }
     }
 
     async fn delete_object(
