@@ -228,11 +228,52 @@ const KEYBOARD_REPORT_DESCRIPTOR: &[u8] = &[
     0xc0,
 ];
 
+/// HID modifier byte and usage for one character typed with the US layout.
 #[cfg(feature = "passkey-store")]
-fn digit_usage(byte: u8) -> Option<u8> {
+fn key_usage(byte: u8) -> Option<(u8, u8)> {
+    const SHIFT: u8 = 0x02;
+    let plain = |usage: u8| Some((0, usage));
+    let shifted = |usage: u8| Some((SHIFT, usage));
     match byte {
-        b'0' => Some(0x27),
-        b'1'..=b'9' => Some(0x1e + byte - b'1'),
+        b'a'..=b'z' => plain(0x04 + byte - b'a'),
+        b'A'..=b'Z' => shifted(0x04 + byte - b'A'),
+        b'1'..=b'9' => plain(0x1e + byte - b'1'),
+        b'0' => plain(0x27),
+        b'\n' => plain(0x28),
+        b'\t' => plain(0x2b),
+        b' ' => plain(0x2c),
+        b'-' => plain(0x2d),
+        b'_' => shifted(0x2d),
+        b'=' => plain(0x2e),
+        b'+' => shifted(0x2e),
+        b'[' => plain(0x2f),
+        b'{' => shifted(0x2f),
+        b']' => plain(0x30),
+        b'}' => shifted(0x30),
+        b'\\' => plain(0x31),
+        b'|' => shifted(0x31),
+        b';' => plain(0x33),
+        b':' => shifted(0x33),
+        b'\'' => plain(0x34),
+        b'"' => shifted(0x34),
+        b'`' => plain(0x35),
+        b'~' => shifted(0x35),
+        b',' => plain(0x36),
+        b'<' => shifted(0x36),
+        b'.' => plain(0x37),
+        b'>' => shifted(0x37),
+        b'/' => plain(0x38),
+        b'?' => shifted(0x38),
+        b'!' => shifted(0x1e),
+        b'@' => shifted(0x1f),
+        b'#' => shifted(0x20),
+        b'$' => shifted(0x21),
+        b'%' => shifted(0x22),
+        b'^' => shifted(0x23),
+        b'&' => shifted(0x24),
+        b'*' => shifted(0x25),
+        b'(' => shifted(0x26),
+        b')' => shifted(0x27),
         _ => None,
     }
 }
@@ -486,19 +527,19 @@ where
     };
     let typing = async {
         loop {
-            let code = crate::totp::next_code().await;
-            if keyboard.write(&[0; 8]).await.is_err() {
-                continue;
+            let mut text = crate::totp::next_code().await;
+            if keyboard.write(&[0; 8]).await.is_ok() {
+                for &byte in text.iter() {
+                    let Some((modifier, usage)) = key_usage(byte) else {
+                        continue;
+                    };
+                    let _ = keyboard.write(&[modifier, 0, usage, 0, 0, 0, 0, 0]).await;
+                    embassy_time::Timer::after_millis(8).await;
+                    let _ = keyboard.write(&[0; 8]).await;
+                    embassy_time::Timer::after_millis(8).await;
+                }
             }
-            for byte in code.bytes() {
-                let Some(usage) = digit_usage(byte) else {
-                    continue;
-                };
-                let _ = keyboard.write(&[0, 0, usage, 0, 0, 0, 0, 0]).await;
-                embassy_time::Timer::after_millis(8).await;
-                let _ = keyboard.write(&[0; 8]).await;
-                embassy_time::Timer::after_millis(8).await;
-            }
+            zeroize::Zeroize::zeroize(text.as_mut_slice());
         }
     };
     let _ = embassy_futures::join::join3(usb_run, service, typing).await;
