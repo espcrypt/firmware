@@ -8,7 +8,9 @@ use zeroize::Zeroize;
 
 use crate::commands::SharedDeviceCommands;
 
-pub type Code = heapless::String<8>;
+/// Text the keyboard types for a slot: a TOTP code, or a static password
+/// (at most 64 characters) plus an optional newline for Enter.
+pub type Code = heapless::Vec<u8, 72>;
 
 static CLOCK_BASE: AtomicU32 = AtomicU32::new(0);
 static CLOCK_SET: AtomicBool = AtomicBool::new(false);
@@ -85,7 +87,7 @@ pub fn code(secret: &[u8], algorithm: &str, digits: u32, period: u64, unix: u64)
     let mut out = Code::new();
     let mut divisor = 10u32.pow(digits - 1);
     while divisor > 0 {
-        out.push(char::from(b'0' + ((value / divisor) % 10) as u8)).ok()?;
+        out.push(b'0' + ((value / divisor) % 10) as u8).ok()?;
         divisor /= 10;
     }
     Some(out)
