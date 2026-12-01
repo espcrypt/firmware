@@ -15,6 +15,54 @@ pub type Code = heapless::Vec<u8, 72>;
 static CLOCK_BASE: AtomicU32 = AtomicU32::new(0);
 static CLOCK_SET: AtomicBool = AtomicBool::new(false);
 static TYPE_QUEUE: Channel<CriticalSectionRawMutex, Code, 1> = Channel::new();
+// What happened to the last BOOT pattern, for the app: sequence number (bits
+// 16..32), result (bits 8..16) and press count (bits 0..8), plus the hold time.
+static LAST_TRIGGER: AtomicU32 = AtomicU32::new(0);
+static LAST_HOLD_MS: AtomicU32 = AtomicU32::new(0);
+
+pub const TRIGGER_TYPED: u8 = 1;
+pub const TRIGGER_LOCKED: u8 = 2;
+pub const TRIGGER_NO_SLOT: u8 = 3;
+pub const TRIGGER_NO_CLOCK: u8 = 4;
+pub const TRIGGER_INVALID: u8 = 5;
+pub const TRIGGER_BUSY: u8 = 6;
+
+fn note_trigger(presses: u8, hold_ms: u32, result: u8) {
+    let seq = (LAST_TRIGGER.load(Ordering::Relaxed) >> 16).wrapping_add(1) & 0xffff;
+    LAST_HOLD_MS.store(hold_ms, Ordering::Relaxed);
+    LAST_TRIGGER.store((seq << 16) | (u32::from(result) << 8) | u32::from(presses), Ordering::Relaxed);
+}
+
+pub fn last_trigger() -> serde_json::Value {
+    let last = LAST_TRIGGER.load(Ordering::Relaxed);
+    let result = match (last >> 8) as u8 {
+        TRIGGER_TYPED => "typed",
+        TRIGGER_LOCKED => "locked",
+        TRIGGER_NO_SLOT => "no slot",
+        TRIGGER_NO_CLOCK => "no clock",
+        TRIGGER_INVALID => "invalid slot",
+        TRIGGER_BUSY => "busy",
+        _ => "",
+    };
+    serde_json::json!({
+        "seq": last >> 16,
+        "presses": last & 0xff,
+        "holdMs": LAST_HOLD_MS.load(Ordering::Relaxed),
+        "result": result
+    })
+}
+
+/// Reads GPIO0 (BOOT) straight from the GPIO input register, so a press is seen
+/// even while a USB command holds the device lock. The pin is configured as an
+/// input with pull-up in main.
+fn boot_down() -> bool {
+    #[cfg(feature = "chip-s3")]
+    const GPIO_IN_REG: usize = 0x6000_403c;
+    #[cfg(not(feature = "chip-s3"))]
+    const GPIO_IN_REG: usize = 0x3f40_403c;
+    // SAFETY: a read-only volatile access to a memory-mapped status register.
+    unsafe { core::ptr::read_volatile(GPIO_IN_REG as *const u32) & 1 == 0 }
+}
 
 const POLL_MS: u32 = 10;
 const IDLE_POLL_MS: u32 = 40;
@@ -100,39 +148,23 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
     let mut last_hold_ms = 0u32;
     let mut idle_ms = 0u32;
     let mut was_down = false;
-    let mut wait_release = false;
+    // Set when the device lock was held for a long time while BOOT was down:
+    // then the press most likely answered a passkey or confirmation prompt and
+    // must not also type a slot.
+    let mut tainted = false;
     let mut busy_ms = 0u32;
     loop {
-        let interval = if was_down || presses > 0 || wait_release || busy_ms > 0 {
-            POLL_MS
-        } else {
-            IDLE_POLL_MS
-        };
+        let interval = if was_down || presses > 0 { POLL_MS } else { IDLE_POLL_MS };
         Timer::after_millis(u64::from(interval)).await;
         let elapsed = interval;
-        let down = match shared.try_lock() {
-            Ok(commands) => {
-                busy_ms = 0;
-                commands.boot_low()
+        let down = boot_down();
+        if shared.try_lock().is_ok() {
+            busy_ms = 0;
+        } else {
+            busy_ms = busy_ms.saturating_add(elapsed);
+            if down && busy_ms >= BUSY_RESET_MS {
+                tainted = true;
             }
-            Err(_) => {
-                busy_ms = busy_ms.saturating_add(elapsed);
-                if busy_ms < BUSY_RESET_MS {
-                    continue;
-                }
-                presses = 0;
-                held_ms = 0;
-                idle_ms = 0;
-                was_down = false;
-                wait_release = true;
-                continue;
-            }
-        };
-        if wait_release {
-            if !down {
-                wait_release = false;
-            }
-            continue;
         }
         if down {
             if !was_down {
@@ -159,12 +191,20 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
         }
         let count = core::mem::replace(&mut presses, 0);
         idle_ms = 0;
+        if core::mem::replace(&mut tainted, false) {
+            note_trigger(count, last_hold_ms, TRIGGER_BUSY);
+            continue;
+        }
         // Passwords type without a clock; one-time codes need the time the app
         // sets over USB.
         let generated = shared.lock().await.totp_for_trigger(count, last_hold_ms, now());
-        if let Some(code) = generated {
-            crate::led::wink();
-            let _ = TYPE_QUEUE.try_send(code);
+        match generated {
+            Ok(code) => {
+                note_trigger(count, last_hold_ms, TRIGGER_TYPED);
+                crate::led::wink();
+                let _ = TYPE_QUEUE.try_send(code);
+            }
+            Err(reason) => note_trigger(count, last_hold_ms, reason),
         }
     }
 }
