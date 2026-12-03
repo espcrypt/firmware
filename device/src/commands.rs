@@ -407,11 +407,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     async fn confirm_boot(&mut self, seconds: u64) -> bool {
-        // espcrypt lite boards have no reachable BOOT button (the case covers it),
-        // so lite builds never ask for a physical BOOT confirmation.
-        if !cfg!(feature = "passkey-store") {
-            return true;
-        }
+        // Every build (espcrypt and espcrypt lite) asks for a physical BOOT press;
+        // the LED blinks white while it waits.
+        crate::led::set_state(crate::led::BOOT_CONFIRM);
         let mut released = !self.boot_button.is_low();
         let mut elapsed_ms = 0;
         while elapsed_ms < seconds * 1000 {
@@ -445,6 +443,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if auto {
             return true;
         }
+        crate::led::set_state(crate::led::BOOT_CONFIRM);
         let button = self.passkey_button.as_ref().unwrap_or(&self.boot_button);
         let mut released = !button.is_low();
         let mut elapsed_ms = 0;
