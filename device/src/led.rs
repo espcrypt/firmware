@@ -19,6 +19,7 @@ pub const UNLOCKING: u8 = 3;
 pub const BUSY: u8 = 4;
 pub const BACKUP_SYNC: u8 = 5;
 pub const UPDATING: u8 = 6;
+pub const BOOT_CONFIRM: u8 = 7;
 
 static STATE: AtomicU8 = AtomicU8::new(NO_PASSPHRASE);
 static RGB_PRESENT: AtomicBool = AtomicBool::new(false);
@@ -48,6 +49,7 @@ fn action() -> ActionConfig {
         BUSY => led_config::UNLOCKING,
         BACKUP_SYNC => led_config::BACKUP_SYNC,
         UPDATING => led_config::UPDATING,
+        BOOT_CONFIRM => led_config::BOOT_CONFIRM,
         _ => led_config::NO_PASSPHRASE,
     }
 }
