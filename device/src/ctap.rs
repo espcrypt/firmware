@@ -464,7 +464,6 @@ impl Ctap {
         auth_data.push(flags);
         auth_data.extend_from_slice(&counter.to_be_bytes());
         auth_data.extend_from_slice(&AAGUID);
-        auth_data.push(0);
         auth_data.extend_from_slice(&(credential_id.len() as u16).to_be_bytes());
         auth_data.extend_from_slice(&credential_id);
         let mut cose = Writer::new(128);
