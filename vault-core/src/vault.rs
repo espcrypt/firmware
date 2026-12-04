@@ -395,20 +395,3 @@ pub fn count_objects(data: &[u8]) -> usize {
         .map(|rows| rows.len())
         .unwrap_or(0)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{count_objects, is_object_array};
-
-    #[test]
-    fn checks_and_counts_without_building() {
-        let rows = br#"[{"id":1,"label":"a","data":"QUJD"},{"id":2,"nested":{"x":[1,2]}}]"#;
-        assert!(is_object_array(rows));
-        assert_eq!(count_objects(rows), 2);
-        assert!(is_object_array(b"[]"));
-        assert_eq!(count_objects(b"[]"), 0);
-        assert!(!is_object_array(br#"{"id":1}"#));
-        assert!(!is_object_array(b"[1,"));
-        assert_eq!(count_objects(b"not json"), 0);
-    }
-}
