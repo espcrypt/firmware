@@ -272,6 +272,19 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
         let mut writer = &OUTBOX;
         alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer)).await;
         count(SESSIONS_ENDED);
+        // The session ended (say, a refused computer): send its last reply,
+        // then hang up. Only the disconnect ends this connection: returning
+        // with the link still up left the espvault connected to nothing and
+        // invisible until it restarted.
+        for _ in 0..150 {
+            if OUTBOX.is_empty() {
+                break;
+            }
+            embassy_time::Timer::after_millis(20).await;
+        }
+        embassy_time::Timer::after_millis(300).await;
+        conn.raw().disconnect();
+        embassy_time::Timer::after_secs(5).await;
     };
     let sender = async {
         let mut buf = [0u8; CHUNK];

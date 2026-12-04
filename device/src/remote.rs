@@ -139,9 +139,6 @@ pub async fn serve<R: Read, W: Write>(shared: &'static Shared, reader: &mut R, w
             if sent.is_err() || writer.flush().await.is_err() {
                 break 'session;
             }
-            if matches!(handler.phase, Phase::Closed) {
-                break 'session;
-            }
             handler.after_response().await;
         }
         input.fill(0);
