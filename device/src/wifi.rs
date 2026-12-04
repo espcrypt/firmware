@@ -125,7 +125,13 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
             continue;
         }
         match wifi.connect_async().await {
-            Ok(()) => backoff = 2,
+            // The connected state can lag behind: without a pause this loop
+            // would spin and starve every other task until the watchdog
+            // resets the espvault.
+            Ok(()) => {
+                backoff = 2;
+                Timer::after_secs(1).await;
+            }
             Err(_) => {
                 Timer::after_secs(backoff).await;
                 backoff = (backoff * 2).min(30);
@@ -193,6 +199,7 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
     let mut packet = [0u8; 64];
     loop {
         let Ok((count, from)) = socket.recv_from(&mut packet).await else {
+            Timer::after_millis(50).await;
             continue;
         };
         let query = &packet[..count];
@@ -212,6 +219,7 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
         socket.set_timeout(Some(net_time::Duration::from_secs(180)));
         socket.set_keep_alive(Some(net_time::Duration::from_secs(30)));
         if socket.accept(PORT).await.is_err() {
+            Timer::after_millis(500).await;
             continue;
         }
         let mut handler = SessionHandler::new(shared).await;
