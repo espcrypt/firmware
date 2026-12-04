@@ -59,7 +59,9 @@ const NOTIFY_FAILED: usize = 10;
 const SESSIONS_ENDED: usize = 11;
 
 fn count(index: usize) {
-    STATS[index].fetch_add(1, Ordering::Relaxed);
+    // The C3 has no atomic add; only the Bluetooth task counts.
+    let value = STATS[index].load(Ordering::Relaxed);
+    STATS[index].store(value.wrapping_add(1), Ordering::Relaxed);
 }
 
 pub fn stats() -> [u32; 12] {
