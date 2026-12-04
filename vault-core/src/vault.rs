@@ -383,9 +383,32 @@ fn validate_pin(pin: &[u8]) -> Result<(), VaultError> {
     }
 }
 
+// Checks the shape without building it: a JSON tree of a large container
+// takes more memory than an ESP32-C3 has next to Wi-Fi.
 fn is_object_array(data: &[u8]) -> bool {
-    matches!(
-        serde_json::from_slice::<serde_json::Value>(data),
-        Ok(serde_json::Value::Array(_))
-    )
+    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(data).is_ok()
+}
+
+/// Number of entries in a container, counted without building them.
+pub fn count_objects(data: &[u8]) -> usize {
+    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(data)
+        .map(|rows| rows.len())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{count_objects, is_object_array};
+
+    #[test]
+    fn checks_and_counts_without_building() {
+        let rows = br#"[{"id":1,"label":"a","data":"QUJD"},{"id":2,"nested":{"x":[1,2]}}]"#;
+        assert!(is_object_array(rows));
+        assert_eq!(count_objects(rows), 2);
+        assert!(is_object_array(b"[]"));
+        assert_eq!(count_objects(b"[]"), 0);
+        assert!(!is_object_array(br#"{"id":1}"#));
+        assert!(!is_object_array(b"[1,"));
+        assert_eq!(count_objects(b"not json"), 0);
+    }
 }
