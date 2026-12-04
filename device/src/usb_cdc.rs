@@ -422,7 +422,12 @@ where
                 Either::Second(Err(_)) => return,
                 Either::Second(Ok(count)) => {
                     let result = assembler.push(&hid_packet[..count]);
-                    let preserve_assembly = matches!(result, Err(ctaphid::HidError::ChannelBusy));
+                    // Keep a request that is still arriving (more packets follow) and one that
+                    // another channel interrupted; start over after anything else. Resetting
+                    // after the first packet dropped every request longer than one packet:
+                    // MakeCredential and GetAssertion never got an answer.
+                    let preserve_assembly =
+                        matches!(result, Ok(None) | Err(ctaphid::HidError::ChannelBusy));
                     match result {
                         Ok(Some(message)) => {
                             let cid = message.channel;
