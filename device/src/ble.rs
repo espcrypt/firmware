@@ -1,0 +1,257 @@
+//! Bluetooth LE: the espvault as a GATT peripheral.
+//!
+//! Bluetooth only carries bytes. What goes over it is the same session as over
+//! Wi-Fi (`remote::SessionHandler`): only a computer that was paired with this
+//! espvault over USB (`radio_pair`) can open it, both sides prove they hold the
+//! pairing key, and every message is encrypted and authenticated with keys
+//! from a fresh key exchange. Someone listening to, or pretending to be, either
+//! side over the air learns and can do nothing.
+//!
+//! The service has two characteristics: the computer writes request bytes to
+//! RX; the espvault sends response bytes as notifications on TX. Lines end in
+//! a newline, as on USB and Wi-Fi.
+
+use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use bt_hci::controller::ExternalController;
+use embassy_futures::select::{Either3, select3};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, pipe::Pipe};
+use esp_wifi::{EspWifiController, ble::controller::BleConnector};
+use espcrypt_protocol::serve_lines;
+use trouble_host::prelude::*;
+
+use crate::commands::SharedDeviceCommands;
+use crate::remote::{REQUEST_CAP, RESPONSE_CAP, SessionHandler};
+
+type Shared = SharedDeviceCommands<esp_storage::FlashStorage>;
+
+/// espcrypt link service and its characteristics (the manager uses the same).
+const SERVICE_UUID: [u8; 16] = uuid_bytes(0x0001);
+const CHUNK: usize = 244;
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn connected() -> bool {
+    CONNECTED.load(Ordering::Relaxed)
+}
+
+// 6e5fXXXX-8b2a-4c3e-9a51-7a3c1d2e4f60, little-endian as Bluetooth sends it.
+const fn uuid_bytes(short: u16) -> [u8; 16] {
+    let be: [u8; 16] = [
+        0x6e, 0x5f, (short >> 8) as u8, short as u8, 0x8b, 0x2a, 0x4c, 0x3e, 0x9a, 0x51, 0x7a,
+        0x3c, 0x1d, 0x2e, 0x4f, 0x60,
+    ];
+    let mut le = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        le[i] = be[15 - i];
+        i += 1;
+    }
+    le
+}
+
+#[gatt_server]
+struct Server {
+    link: Link,
+}
+
+#[gatt_service(uuid = "6e5f0001-8b2a-4c3e-9a51-7a3c1d2e4f60")]
+struct Link {
+    /// Computer to espvault.
+    #[characteristic(uuid = "6e5f0002-8b2a-4c3e-9a51-7a3c1d2e4f60", write, write_without_response, value = [0u8; CHUNK])]
+    rx: [u8; CHUNK],
+    /// espvault to computer.
+    #[characteristic(uuid = "6e5f0003-8b2a-4c3e-9a51-7a3c1d2e4f60", notify)]
+    tx: heapless08::Vec<u8, CHUNK>,
+}
+
+// Bytes from the computer, and bytes for it, between the radio and the session.
+static INBOX: Pipe<CriticalSectionRawMutex, 2048> = Pipe::new();
+static OUTBOX: Pipe<CriticalSectionRawMutex, 2048> = Pipe::new();
+
+/// A fixed (static random) Bluetooth address from the device ID, so the
+/// computer finds the same espvault again.
+fn address(device_id: &str) -> Address {
+    let mut bytes = [0u8; 6];
+    let hex = device_id.as_bytes();
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let pair = hex.get(hex.len().saturating_sub(12) + i * 2..hex.len().saturating_sub(12) + i * 2 + 2);
+        *byte = pair
+            .and_then(|p| core::str::from_utf8(p).ok())
+            .and_then(|p| u8::from_str_radix(p, 16).ok())
+            .unwrap_or(0x5a);
+    }
+    bytes.reverse();
+    bytes[5] |= 0xc0; // static random
+    Address::random(bytes)
+}
+
+#[embassy_executor::task]
+pub async fn ble_task(
+    radio: &'static EspWifiController<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
+    name: String,
+    device_id: String,
+    shared: &'static Shared,
+) {
+    let connector = BleConnector::new(radio, bt);
+    let controller: ExternalController<_, 20> = ExternalController::new(connector);
+    let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources).set_random_address(address(&device_id));
+    let Host {
+        mut peripheral,
+        mut runner,
+        ..
+    } = stack.build();
+    let Ok(server) = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+        name: "espcrypt",
+        appearance: &appearance::UNKNOWN,
+    })) else {
+        return;
+    };
+    ACTIVE.store(true, Ordering::Relaxed);
+
+    let mut id = [0u8; 6];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = device_id
+            .get(i * 2..i * 2 + 2)
+            .and_then(|p| u8::from_str_radix(p, 16).ok())
+            .unwrap_or(0);
+    }
+    let mut adv = [0u8; 31];
+    let mut scan = [0u8; 31];
+    let adv_len = AdStructure::encode_slice(
+        &[
+            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+            AdStructure::ServiceUuids128(&[SERVICE_UUID]),
+        ],
+        &mut adv[..],
+    )
+    .unwrap_or(0);
+    let name_bytes = &name.as_bytes()[..name.len().min(16)];
+    let scan_len = AdStructure::encode_slice(
+        &[
+            AdStructure::CompleteLocalName(name_bytes),
+            // 0xFFFF: no company; the payload is the espvault's device ID.
+            AdStructure::ManufacturerSpecificData {
+                company_identifier: 0xffff,
+                payload: &id,
+            },
+        ],
+        &mut scan[..],
+    )
+    .unwrap_or(0);
+
+    let _ = embassy_futures::join::join(
+        async {
+            loop {
+                let _ = runner.run().await;
+            }
+        },
+        async {
+            loop {
+                let Ok(advertiser) = peripheral
+                    .advertise(
+                        &Default::default(),
+                        Advertisement::ConnectableScannableUndirected {
+                            adv_data: &adv[..adv_len],
+                            scan_data: &scan[..scan_len],
+                        },
+                    )
+                    .await
+                else {
+                    embassy_time::Timer::after_secs(1).await;
+                    continue;
+                };
+                let Ok(conn) = advertiser.accept().await else {
+                    continue;
+                };
+                let Ok(conn) = conn.with_attribute_server(&server) else {
+                    continue;
+                };
+                CONNECTED.store(true, Ordering::Relaxed);
+                INBOX.clear();
+                OUTBOX.clear();
+                serve(&server, &conn, shared).await;
+                INBOX.clear();
+                OUTBOX.clear();
+                CONNECTED.store(false, Ordering::Relaxed);
+            }
+        },
+    )
+    .await;
+}
+
+/// One connection: radio events, the session, and sending its replies, until
+/// the computer disconnects or the session ends.
+async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>, shared: &'static Shared) {
+    let rx_handle = server.link.rx.handle;
+    let events = async {
+        loop {
+            match conn.next().await {
+                GattConnectionEvent::Disconnected { .. } => break,
+                GattConnectionEvent::Gatt { event } => {
+                    if let GattEvent::Write(write) = &event {
+                        if write.handle() == rx_handle {
+                            // A full inbox holds the radio back: the computer
+                            // waits for the write to be answered.
+                            let _ = INBOX.write_all_bytes(write.data()).await;
+                        }
+                    }
+                    if let Ok(reply) = event.accept() {
+                        reply.send().await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    let session = async {
+        let mut handler = SessionHandler::new(shared).await;
+        let mut reader = &INBOX;
+        let mut writer = &OUTBOX;
+        let _ = alloc::boxed::Box::pin(serve_lines::<REQUEST_CAP, RESPONSE_CAP, _, _, _>(
+            &mut reader,
+            &mut writer,
+            &mut handler,
+        ))
+        .await;
+        handler.close();
+    };
+    let sender = async {
+        let mut buf = [0u8; CHUNK];
+        loop {
+            let room = (conn.raw().att_mtu() as usize).saturating_sub(3).clamp(20, CHUNK);
+            let n = OUTBOX.read(&mut buf[..room]).await;
+            let Ok(value) = heapless08::Vec::<u8, CHUNK>::from_slice(&buf[..n]) else {
+                continue;
+            };
+            if server.link.tx.notify(conn, &value).await.is_err() {
+                break;
+            }
+        }
+    };
+    match select3(events, session, sender).await {
+        Either3::First(()) | Either3::Second(()) | Either3::Third(()) => {}
+    }
+}
+
+trait WriteAllBytes {
+    async fn write_all_bytes(&self, data: &[u8]) -> Result<(), ()>;
+}
+
+impl<const N: usize> WriteAllBytes for Pipe<CriticalSectionRawMutex, N> {
+    async fn write_all_bytes(&self, mut data: &[u8]) -> Result<(), ()> {
+        while !data.is_empty() {
+            let n = self.write(data).await;
+            data = &data[n..];
+        }
+        Ok(())
+    }
+}
