@@ -51,6 +51,17 @@ fn ble_connected() -> bool {
     }
 }
 
+fn ble_stats() -> [u32; 12] {
+    #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
+    {
+        crate::ble::stats()
+    }
+    #[cfg(not(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")))]
+    {
+        [0; 12]
+    }
+}
+
 fn device_identifier() -> String {
     let mac = esp_hal::efuse::Efuse::mac_address();
     alloc::format!(
@@ -1696,6 +1707,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "bleSupported": cfg!(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")),
             "bleActive": ble_active(),
             "bleConnected": ble_connected(),
+            "bleStats": ble_stats(),
             "ssid": ssid,
             "wifiConnected": crate::wifi::connected(),
             "wifiActive": crate::wifi::active(),

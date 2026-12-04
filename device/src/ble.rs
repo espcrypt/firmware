@@ -12,7 +12,7 @@
 //! a newline, as on USB and Wi-Fi.
 
 use alloc::string::String;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bt_hci::controller::ExternalController;
 use embassy_futures::select::{Either3, select3};
@@ -38,6 +38,32 @@ pub fn active() -> bool {
 
 pub fn connected() -> bool {
     CONNECTED.load(Ordering::Relaxed)
+}
+
+/// What the Bluetooth host did since boot, for `radio_get`: advertising
+/// started, advertising failed, connections, accept failed, attribute server
+/// failed, disconnects, last disconnect reason, runner errors, writes to RX,
+/// notifications sent, notifications failed, sessions ended.
+static STATS: [AtomicU32; 12] = [const { AtomicU32::new(0) }; 12];
+const ADVERTISE: usize = 0;
+const ADVERTISE_FAILED: usize = 1;
+const ACCEPTED: usize = 2;
+const ACCEPT_FAILED: usize = 3;
+const SERVER_FAILED: usize = 4;
+const DISCONNECTS: usize = 5;
+const LAST_REASON: usize = 6;
+const RUNNER_FAILED: usize = 7;
+const WRITES: usize = 8;
+const NOTIFIED: usize = 9;
+const NOTIFY_FAILED: usize = 10;
+const SESSIONS_ENDED: usize = 11;
+
+fn count(index: usize) {
+    STATS[index].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn stats() -> [u32; 12] {
+    core::array::from_fn(|i| STATS[i].load(Ordering::Relaxed))
 }
 
 // 6e5fXXXX-8b2a-4c3e-9a51-7a3c1d2e4f60, little-endian as Bluetooth sends it.
@@ -161,6 +187,7 @@ pub async fn ble_task(
                 // that starves the other tasks until the watchdog resets the
                 // espvault, which then counts as a radio crash.
                 if runner.run().await.is_err() {
+                    count(RUNNER_FAILED);
                     ACTIVE.store(false, Ordering::Relaxed);
                     embassy_time::Timer::after_secs(2).await;
                     ACTIVE.store(true, Ordering::Relaxed);
@@ -170,6 +197,7 @@ pub async fn ble_task(
         async {
             loop {
                 crate::crash::stage(crate::crash::Stage::BleAdvertise);
+                count(ADVERTISE);
                 let Ok(advertiser) = peripheral
                     .advertise(
                         &Default::default(),
@@ -180,14 +208,18 @@ pub async fn ble_task(
                     )
                     .await
                 else {
+                    count(ADVERTISE_FAILED);
                     embassy_time::Timer::after_secs(1).await;
                     continue;
                 };
                 let Ok(conn) = advertiser.accept().await else {
+                    count(ACCEPT_FAILED);
                     embassy_time::Timer::after_millis(200).await;
                     continue;
                 };
+                count(ACCEPTED);
                 let Ok(conn) = conn.with_attribute_server(&server) else {
+                    count(SERVER_FAILED);
                     continue;
                 };
                 crate::crash::stage(crate::crash::Stage::BleConnected);
@@ -211,10 +243,15 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
     let events = async {
         loop {
             match conn.next().await {
-                GattConnectionEvent::Disconnected { .. } => break,
+                GattConnectionEvent::Disconnected { reason } => {
+                    count(DISCONNECTS);
+                    STATS[LAST_REASON].store(u32::from(reason.into_inner()), Ordering::Relaxed);
+                    break;
+                }
                 GattConnectionEvent::Gatt { event } => {
                     if let GattEvent::Write(write) = &event {
                         if write.handle() == rx_handle {
+                            count(WRITES);
                             // A full inbox holds the radio back: the computer
                             // waits for the write to be answered.
                             let _ = INBOX.write_all_bytes(write.data()).await;
@@ -232,6 +269,7 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
         let mut reader = &INBOX;
         let mut writer = &OUTBOX;
         alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer)).await;
+        count(SESSIONS_ENDED);
     };
     let sender = async {
         let mut buf = [0u8; CHUNK];
@@ -242,8 +280,10 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
                 continue;
             };
             if server.link.tx.notify(conn, &value).await.is_err() {
+                count(NOTIFY_FAILED);
                 break;
             }
+            count(NOTIFIED);
         }
     };
     match select3(events, session, sender).await {
