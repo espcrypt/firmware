@@ -363,7 +363,12 @@ where
     let mut writer = CdcWriter(sender);
 
     let usb_run = usb.run();
+    // One USB error (the computer closing the serial port, a suspend, a reset)
+    // ends a session; the service then starts over. Before, it stopped for
+    // good, and the security key stayed silent until the espvault restarted.
     let service = async {
+      loop {
+        let session = async {
         let mut line_decoder = LineDecoder::<12_288>::new();
         let mut cdc_input = [0u8; 128];
         let mut hid_packet = [0u8; ctaphid::PACKET_SIZE];
@@ -524,6 +529,10 @@ where
                 }
             }
         }
+        };
+        session.await;
+        embassy_time::Timer::after_millis(50).await;
+      }
     };
     let typing = async {
         loop {
