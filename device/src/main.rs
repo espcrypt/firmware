@@ -174,6 +174,7 @@ async fn radio_task(
 ) {
     embassy_time::Timer::after_secs(3).await;
     crash::stage(crash::Stage::RadioInit);
+    crash::start_radio_log();
     let Some(radio) = wifi::init_radio(TimerGroup::new(timer_group).timer0, rng) else {
         return;
     };
@@ -206,6 +207,7 @@ async fn radio_task(
     }
     embassy_time::Timer::after_secs(60).await;
     shared_commands.lock().await.reset_wifi_boots();
+    crash::stop_radio_log();
     crash::stage(crash::Stage::Stable);
 }
 
@@ -246,6 +248,7 @@ async fn main(spawner: Spawner) {
     esp_alloc::heap_allocator!(size: 224 * 1024);
 
     crash::collect();
+    crash::collect_log();
     esp_hal_embassy::init(timers.timer0);
     esp_println::println!("ESPCRYPT_BOOT:embassy");
 

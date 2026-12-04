@@ -144,3 +144,96 @@ fn custom_halt() -> ! {
     }
     esp_hal::system::software_reset()
 }
+
+// The radio's own log lines (esp-wifi and its blobs) while the radio starts,
+// kept in RTC memory so they survive a watchdog reset. The status shows the
+// tail of the previous start as `radioLog`.
+const LOG_MAGIC: u32 = 0x524c_4f47;
+const LOG_CAPACITY: usize = 1536;
+#[unsafe(link_section = ".rtc_fast.persistent")]
+static mut LOG_MAGIC_WORD: u32 = 0;
+#[unsafe(link_section = ".rtc_fast.persistent")]
+static mut LOG_POS: u32 = 0;
+#[unsafe(link_section = ".rtc_fast.persistent")]
+static mut LOG_BUF: [u8; LOG_CAPACITY] = [0; LOG_CAPACITY];
+
+static LAST_LOG: spin::Once<String> = spin::Once::new();
+static LOG_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn log_push(bytes: &[u8]) {
+    critical_section::with(|_| unsafe {
+        let mut pos = core::ptr::addr_of!(LOG_POS).read_volatile() as usize % LOG_CAPACITY;
+        for &b in bytes {
+            (*core::ptr::addr_of_mut!(LOG_BUF))[pos] = b;
+            pos = (pos + 1) % LOG_CAPACITY;
+        }
+        core::ptr::addr_of_mut!(LOG_POS).write_volatile(pos as u32);
+        core::ptr::addr_of_mut!(LOG_MAGIC_WORD).write_volatile(LOG_MAGIC);
+    });
+}
+
+/// Called once at boot, before the radio starts: keeps the previous start's
+/// log and clears the buffer.
+pub fn collect_log() {
+    LAST_LOG.call_once(|| unsafe {
+        if core::ptr::addr_of!(LOG_MAGIC_WORD).read_volatile() != LOG_MAGIC {
+            return String::new();
+        }
+        let pos = core::ptr::addr_of!(LOG_POS).read_volatile() as usize % LOG_CAPACITY;
+        let buf = core::ptr::addr_of!(LOG_BUF).read_volatile();
+        let mut out = alloc::vec::Vec::with_capacity(LOG_CAPACITY);
+        out.extend_from_slice(&buf[pos..]);
+        out.extend_from_slice(&buf[..pos]);
+        out.retain(|&b| b != 0);
+        core::ptr::addr_of_mut!(LOG_MAGIC_WORD).write_volatile(0);
+        core::ptr::addr_of_mut!(LOG_POS).write_volatile(0);
+        (*core::ptr::addr_of_mut!(LOG_BUF)).fill(0);
+        String::from_utf8_lossy(&out).into_owned()
+    });
+}
+
+pub fn last_log() -> &'static str {
+    LAST_LOG.get().map(String::as_str).unwrap_or("")
+}
+
+/// Records radio log lines from now on (until `stop_radio_log`).
+pub fn start_radio_log() {
+    LOG_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    // Racy versions: the C3 has no atomic compare-and-swap. Only the radio
+    // task calls these, once each.
+    unsafe {
+        let _ = log::set_logger_racy(&RadioLog);
+        log::set_max_level_racy(log::LevelFilter::Trace);
+    }
+}
+
+pub fn stop_radio_log() {
+    LOG_ON.store(false, core::sync::atomic::Ordering::Relaxed);
+    unsafe { log::set_max_level_racy(log::LevelFilter::Off) };
+}
+
+struct RadioLog;
+
+struct LogWriter;
+
+impl Write for LogWriter {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        log_push(text.as_bytes());
+        Ok(())
+    }
+}
+
+impl log::Log for RadioLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        LOG_ON.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let _ = write!(LogWriter, "{}|", record.args());
+    }
+
+    fn flush(&self) {}
+}

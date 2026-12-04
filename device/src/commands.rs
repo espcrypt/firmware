@@ -2079,6 +2079,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "trigger": trigger,
             "resetReason": alloc::format!("{:?}", esp_hal::system::reset_reason()),
             "lastCrash": crate::crash::last(),
+            "radioLog": crate::crash::last_log(),
             "passkey": passkey_enabled,
             "ssh": cfg!(feature = "ssh"),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },

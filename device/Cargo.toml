@@ -12,12 +12,14 @@ default = []
 ssh = []
 passkey-store = ["ssh"]
 passkey-only = ["passkey-store"]
-chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
 chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:sha1", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
-chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "esp-wifi/wifi", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "esp-wifi/wifi", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
 chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 
 [dependencies]
+log = "0.4"
+critical-section = "1"
 esp-hal = { version = "=1.0.0-rc.0", default-features = false, features = ["rt", "unstable"] }
 esp-hal-embassy = { version = "=0.9.1", default-features = false, features = ["executors"] }
 embassy-executor = { version = "0.7", default-features = false, features = ["nightly"] }
