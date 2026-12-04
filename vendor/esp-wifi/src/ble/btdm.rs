@@ -423,6 +423,23 @@ pub(crate) fn ble_init() {
         ble_os_adapter_chip_specific::disable_sleep_mode();
         espcrypt_ble_step(4);
 
+        // As ESP-IDF's esp_bt_controller_init does on ESP32-C3/S3 (esp-wifi
+        // skipped these): power up the Bluetooth domain, and give the
+        // controller its low-power clock (main XTAL, 2 us per cycle).
+        #[cfg(any(esp32c3, esp32s3))]
+        {
+            unsafe extern "C" {
+                fn btdm_lpclk_select_src(sel: u32) -> bool;
+                fn btdm_lpclk_set_div(div: u32) -> bool;
+            }
+            let rtc_cntl = &*crate::hal::peripherals::LPWR::ptr();
+            rtc_cntl.dig_pwc().modify(|_, w| w.bt_force_pu().set_bit());
+            rtc_cntl.dig_iso().modify(|_, w| w.bt_force_iso().clear_bit());
+            const BTDM_LPCLK_SEL_XTAL: u32 = 0;
+            btdm_lpclk_select_src(BTDM_LPCLK_SEL_XTAL);
+            btdm_lpclk_set_div(40 * 2 - 1);
+        }
+
         #[cfg(any(esp32c3, esp32s3))]
         let res = btdm_controller_init(&mut cfg as *mut esp_bt_controller_config_t);
 
@@ -444,6 +461,17 @@ pub(crate) fn ble_init() {
 
         crate::common_adapter::chip_specific::phy_enable();
         espcrypt_ble_step(6);
+
+        // ESP-IDF's esp_phy_enable initializes the Bluetooth baseband on
+        // ESP32-C3/S3 before the controller starts (esp-wifi only did this for
+        // the NPL chips). Without it btdm_controller_enable never returned.
+        #[cfg(any(esp32c3, esp32s3))]
+        {
+            unsafe extern "C" {
+                fn bt_bb_v2_init_cmplx(print_version: u8);
+            }
+            bt_bb_v2_init_cmplx(1);
+        }
 
         #[cfg(esp32)]
         {
