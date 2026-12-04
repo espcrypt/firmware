@@ -83,6 +83,10 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     import_buffer: Option<Vec<u8>>,
     import_received: usize,
     import_revision: u32,
+    // Size and hash of the sealed container for status, so a status poll does
+    // not read the whole container from flash every time. Cleared by every
+    // other command (any of them may change the container).
+    status_container: Option<(usize, String)>,
     restart_after_response: bool,
     ota_expected: usize,
     ota_received: usize,
@@ -146,6 +150,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             import_buffer: None,
             import_received: 0,
             import_revision: 0,
+            status_container: None,
             restart_after_response: false,
             ota_expected: 0,
             ota_received: 0,
@@ -506,6 +511,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some(command) = request.command() else {
             return (false, Some("unknown command"), Value::Null);
         };
+        if command != Command::Status {
+            self.status_container = None;
+        }
         if !cfg!(feature = "passkey-store")
             && matches!(
                 command,
@@ -593,6 +601,26 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                         };
                         Timer::after_secs(seconds).await;
                     }
+                }
+                // Opening needs the sealed container and its plaintext in memory
+                // at once. A container too large for this board (a backup of an
+                // ESP32-S3 on a C3 next to Wi-Fi) gets an answer, not a crash.
+                let sealed_len = store
+                    .read_blob(&crate::storage::VAULT_NAMESPACE, &esp_nvs::Key::from_str("sealed"))
+                    .ok()
+                    .flatten()
+                    .map(|mut blob| {
+                        let len = blob.len();
+                        blob.fill(0);
+                        len
+                    })
+                    .unwrap_or(0);
+                if !fits_in_heap(sealed_len, 2) {
+                    return (
+                        false,
+                        Some("the data on this espvault is too large for this board's memory; restore a smaller backup or erase it and start again"),
+                        Value::Null,
+                    );
                 }
                 match self.vault.unlock(store, pin).await {
                     Ok(()) => (true, None, Value::Null),
@@ -727,7 +755,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
                 _ => (false, Some("invalid time"), Value::Null),
             },
-            Command::SlotList | Command::SlotWrite | Command::SlotDelete
+            Command::SlotList
+            | Command::SlotWrite
+            | Command::SlotDelete
+            | Command::SlotExport
+            | Command::SlotImport
                 if !cfg!(all(
                     feature = "passkey-store",
                     any(feature = "chip-s2", feature = "chip-s3")
@@ -742,6 +774,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 request.data.as_deref(),
             ),
             Command::SlotDelete => self.slot_delete(request.object_id),
+            Command::SlotExport => self.slot_export(),
+            Command::SlotImport => self.slot_import(request.data.as_deref()),
             Command::Download | Command::Restart => {
                 self.restart_after_response = true;
                 (true, None, Value::Null)
@@ -1872,7 +1906,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 .ok()
                 .flatten()
                 .unwrap_or(revision);
-            if let Some(mut blob) = store
+            if let Some((bytes, hash)) = self.status_container.as_ref() {
+                container_bytes = *bytes;
+                initialized = *bytes >= 48;
+                container_hash.push_str(hash);
+            } else if let Some(mut blob) = store
                 .read_blob(
                     &crate::storage::VAULT_NAMESPACE,
                     &esp_nvs::Key::from_str("sealed"),
@@ -1889,6 +1927,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     }
                 }
                 blob.fill(0);
+                self.status_container = Some((container_bytes, container_hash.clone()));
             }
         }
         let mac = esp_hal::efuse::Efuse::mac_address();
@@ -1912,7 +1951,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "maxContainerBytes": espcrypt_vault_core::MAX_CONTAINER_BYTES,
             "maxObjects": 16,
             "maxObjectBytes": 4096,
-            "objects": self.objects().and_then(|objects| objects.as_array().map(|rows| rows.len())).unwrap_or(0)
+            "objects": self.vault.objects_json().map(espcrypt_vault_core::count_objects).unwrap_or(0)
         });
         let radio = self.radio_status();
         let passkey_enabled = cfg!(all(
@@ -2383,6 +2422,56 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
+    // Slots for a backup or a mirror: sealed with the key of the passphrase
+    // container, like the passkeys, so they never leave the espvault readable.
+    // Only a board holding the same container (same passphrase) opens them.
+    fn slot_export(&mut self) -> (bool, Option<&'static str>, Value) {
+        if !self.vault.is_unlocked() {
+            return (false, Some("locked"), Value::Null);
+        }
+        let mut slots = self.read_slots();
+        let count = slots.len();
+        let plain = serde_json::to_vec(&slots);
+        slots.iter_mut().for_each(wipe_value);
+        let Ok(mut plain) = plain else {
+            return (false, Some("could not export the slots"), Value::Null);
+        };
+        let wrapped = self.vault.seal_session_payload(&mut self.rng, b"SLT1", &plain);
+        plain.zeroize();
+        let Ok(mut wrapped) = wrapped else {
+            return (false, Some("could not export the slots"), Value::Null);
+        };
+        let encoded = STANDARD.encode(&wrapped);
+        wrapped.zeroize();
+        (true, None, serde_json::json!({ "data": encoded, "count": count }))
+    }
+
+    fn slot_import(&mut self, encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        if !self.vault.is_unlocked() {
+            return (false, Some("locked"), Value::Null);
+        }
+        let mut wrapped = Vec::new();
+        if STANDARD.decode_vec(encoded.unwrap_or(""), &mut wrapped).is_err() || wrapped.len() < 28 {
+            wrapped.zeroize();
+            return (false, Some("invalid slot backup"), Value::Null);
+        }
+        let plain = self.vault.open_session_payload(b"SLT1", &wrapped);
+        wrapped.zeroize();
+        let Ok(mut plain) = plain else {
+            return (false, Some("these slots belong to another Vault container"), Value::Null);
+        };
+        let parsed: Option<Vec<Value>> = serde_json::from_slice(&plain).ok();
+        plain.zeroize();
+        let Some(mut slots) = parsed.filter(|s| s.len() <= 8) else {
+            return (false, Some("invalid slot backup"), Value::Null);
+        };
+        let count = slots.len();
+        match self.write_slots(&mut slots) {
+            Ok(()) => (true, None, serde_json::json!({ "count": count })),
+            Err(()) => (false, Some("could not save the slots"), Value::Null),
+        }
+    }
+
     fn slot_delete(&mut self, object_id: Option<i64>) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
@@ -2563,6 +2652,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !(48..=espcrypt_vault_core::MAX_CONTAINER_BYTES).contains(&size) {
             return (false, Some("backup size is invalid"), Value::Null);
         }
+        // After the import the board must still be able to open and use it:
+        // the plaintext plus one parsed copy of it, with room to spare.
+        if !fits_in_heap(size, 3) {
+            return (
+                false,
+                Some("this backup is too large for this board's memory"),
+                Value::Null,
+            );
+        }
         self.import_buffer = Some(alloc::vec![0; size]);
         self.import_revision = revision.unwrap_or(0);
         (true, None, Value::Null)
@@ -2726,6 +2824,13 @@ fn c_string(bytes: &[u8]) -> String {
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Whether `copies` times `bytes`, plus a margin for everything else, fits in
+/// the free heap right now.
+fn fits_in_heap(bytes: usize, copies: usize) -> bool {
+    const MARGIN: usize = 16 * 1024;
+    bytes.saturating_mul(copies).saturating_add(MARGIN) <= esp_alloc::HEAP.free()
 }
 
 fn resident_key(slot: usize) -> esp_nvs::Key {
