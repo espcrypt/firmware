@@ -126,24 +126,29 @@ pub async fn ble_task(
     }
     let mut adv = [0u8; 31];
     let mut scan = [0u8; 31];
-    let adv_len = AdStructure::encode_slice(
-        &[
-            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-            AdStructure::ServiceUuids128(&[SERVICE_UUID]),
-        ],
-        &mut adv[..],
-    )
-    .unwrap_or(0);
+    // 0xFFFF: no company; the payload is the espvault's device ID. It goes in
+    // the advertisement itself (exactly 31 bytes) and in the scan response, so
+    // a computer finds the espvault from either packet.
+    let device = AdStructure::ManufacturerSpecificData {
+        company_identifier: 0xffff,
+        payload: &id,
+    };
+    let flags = AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED);
+    let service = AdStructure::ServiceUuids128(&[SERVICE_UUID]);
+    let adv_len = AdStructure::encode_slice(&[flags, service, device], &mut adv[..])
+        .or_else(|_| {
+            let flags = AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED);
+            let service = AdStructure::ServiceUuids128(&[SERVICE_UUID]);
+            AdStructure::encode_slice(&[flags, service], &mut adv[..])
+        })
+        .unwrap_or(0);
     let name_bytes = &name.as_bytes()[..name.len().min(16)];
+    let device = AdStructure::ManufacturerSpecificData {
+        company_identifier: 0xffff,
+        payload: &id,
+    };
     let scan_len = AdStructure::encode_slice(
-        &[
-            AdStructure::CompleteLocalName(name_bytes),
-            // 0xFFFF: no company; the payload is the espvault's device ID.
-            AdStructure::ManufacturerSpecificData {
-                company_identifier: 0xffff,
-                payload: &id,
-            },
-        ],
+        &[AdStructure::CompleteLocalName(name_bytes), device],
         &mut scan[..],
     )
     .unwrap_or(0);
@@ -151,7 +156,14 @@ pub async fn ble_task(
     let _ = embassy_futures::join::join(
         async {
             loop {
-                let _ = runner.run().await;
+                // An error from the controller must not turn into a busy loop:
+                // that starves the other tasks until the watchdog resets the
+                // espvault, which then counts as a radio crash.
+                if runner.run().await.is_err() {
+                    ACTIVE.store(false, Ordering::Relaxed);
+                    embassy_time::Timer::after_secs(2).await;
+                    ACTIVE.store(true, Ordering::Relaxed);
+                }
             }
         },
         async {
@@ -170,6 +182,7 @@ pub async fn ble_task(
                     continue;
                 };
                 let Ok(conn) = advertiser.accept().await else {
+                    embassy_time::Timer::after_millis(200).await;
                     continue;
                 };
                 let Ok(conn) = conn.with_attribute_server(&server) else {
