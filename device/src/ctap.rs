@@ -110,7 +110,7 @@ impl Ctap {
             0x04 => self.get_info(&mut writer, store),
             0x06 => self.client_pin(&request[1..], &mut writer, store, rng),
             0x07 => {
-                if self.started_at.elapsed().as_millis() > 10_000 {
+                if self.started_at.elapsed().as_millis() > 60_000 {
                     CTAP_NOT_ALLOWED
                 } else if !wait_presence(store, boot_button).await {
                     CTAP_USER_ACTION_TIMEOUT

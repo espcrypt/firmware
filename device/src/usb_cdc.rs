@@ -92,7 +92,11 @@ where
     let mut writer = CdcWriter(sender);
 
     let usb_run = usb.run();
-    let command_run = espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(&mut reader, &mut writer, handler);
+    let command_run = espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
+        &mut reader,
+        &mut writer,
+        handler,
+    );
     let _ = embassy_futures::join::join(usb_run, command_run).await;
 }
 
@@ -186,46 +190,15 @@ where
 
 #[cfg(feature = "passkey-store")]
 const FIDO_REPORT_DESCRIPTOR: &[u8] = &[
-    0x06, 0xd0, 0xf1,
-    0x09, 0x01,
-    0xa1, 0x01,
-    0x09, 0x20,
-    0x15, 0x00,
-    0x26, 0xff, 0x00,
-    0x75, 0x08,
-    0x95, 0x40,
-    0x81, 0x02,
-    0x09, 0x21,
-    0x95, 0x40,
-    0x91, 0x02,
-    0xc0,
+    0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x20, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+    0x95, 0x40, 0x81, 0x02, 0x09, 0x21, 0x95, 0x40, 0x91, 0x02, 0xc0,
 ];
 
 #[cfg(feature = "passkey-store")]
 const KEYBOARD_REPORT_DESCRIPTOR: &[u8] = &[
-    0x05, 0x01,
-    0x09, 0x06,
-    0xa1, 0x01,
-    0x05, 0x07,
-    0x19, 0xe0,
-    0x29, 0xe7,
-    0x15, 0x00,
-    0x25, 0x01,
-    0x75, 0x01,
-    0x95, 0x08,
-    0x81, 0x02,
-    0x95, 0x01,
-    0x75, 0x08,
-    0x81, 0x01,
-    0x95, 0x06,
-    0x75, 0x08,
-    0x15, 0x00,
-    0x25, 0x65,
-    0x05, 0x07,
-    0x19, 0x00,
-    0x29, 0x65,
-    0x81, 0x00,
-    0xc0,
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08,
+    0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0,
 ];
 
 /// HID modifier byte and usage for one character typed with the US layout.
@@ -279,11 +252,17 @@ fn key_usage(byte: u8) -> Option<(u8, u8)> {
 }
 
 #[cfg(feature = "passkey-store")]
-pub async fn serve_composite<'d, Dp, Dm, H>(peripheral: USB0<'d>, dp: Dp, dm: Dm, handler: &mut H)
-where
+pub async fn serve_composite<'d, Dp, Dm, H, C>(
+    peripheral: USB0<'d>,
+    dp: Dp,
+    dm: Dm,
+    handler: &mut H,
+    ctap_handler: &mut C,
+) where
     Dp: UsbDp + 'd,
     Dm: UsbDm + 'd,
-    H: AsyncLineHandler<12_288> + CtapHandler,
+    H: AsyncLineHandler<12_288>,
+    C: CtapHandler,
 {
     use embassy_futures::select::{Either, select};
     use embassy_usb::class::hid::{Config as HidConfig, HidReaderWriter, State as HidState};
@@ -363,181 +342,200 @@ where
     let mut writer = CdcWriter(sender);
 
     let usb_run = usb.run();
+    // The serial commands of the app and the security key run side by side:
+    // a long command (an unlock derives its key for seconds) must not leave
+    // the browser's security-key requests unanswered, or Windows gives up.
     // One USB error (the computer closing the serial port, a suspend, a reset)
-    // ends a session; the service then starts over. Before, it stopped for
-    // good, and the security key stayed silent until the espvault restarted.
-    let service = async {
-      loop {
-        let session = async {
-        let mut line_decoder = LineDecoder::<12_288>::new();
-        let mut cdc_input = [0u8; 128];
-        let mut hid_packet = [0u8; ctaphid::PACKET_SIZE];
-        let mut assembler = ctaphid::Reassembler::new();
-        let mut latest_channel = 0u32;
-        let mut reports = [[0u8; ctaphid::PACKET_SIZE]; 36];
-
+    // ends a session of either; it then starts over instead of stopping.
+    let cdc_service = async {
         loop {
-            match select(
-                reader.read(&mut cdc_input),
-                hid_reader.read(&mut hid_packet),
-            )
-            .await
-            {
-                Either::First(Ok(count)) => {
-                    for byte in &cdc_input[..count] {
-                        let mut response = match line_decoder.push(*byte) {
-                            LineEvent::None => continue,
-                            LineEvent::Line(line) => {
-                                let result = handler.handle(line).await;
-                                line_decoder.consume_line();
-                                match result {
+            let session = async {
+                let mut line_decoder = LineDecoder::<12_288>::new();
+                let mut cdc_input = [0u8; 128];
+                loop {
+                    let count = match reader.read(&mut cdc_input).await {
+                        Ok(count) => count,
+                        Err(_) => return,
+                    };
+                    {
+                        for byte in &cdc_input[..count] {
+                            let mut response = match line_decoder.push(*byte) {
+                                LineEvent::None => continue,
+                                LineEvent::Line(line) => {
+                                    let result = handler.handle(line).await;
+                                    line_decoder.consume_line();
+                                    match result {
+                                        Ok(response) => response,
+                                        Err(_) => return,
+                                    }
+                                }
+                                LineEvent::Error(_) => match handler.too_large() {
                                     Ok(response) => response,
                                     Err(_) => return,
-                                }
-                            }
-                            LineEvent::Error(_) => match handler.too_large() {
-                                Ok(response) => response,
-                                Err(_) => return,
-                            },
-                        };
-                        if writer.write_all(response.as_slice()).await.is_err()
-                            || writer.write_all(b"\n").await.is_err()
-                        {
-                            response.as_mut_slice().fill(0);
-                            return;
-                        }
-                        let flush = writer.flush().await;
-                        response.as_mut_slice().fill(0);
-                        if flush.is_err() {
-                            return;
-                        }
-                        handler.after_response().await;
-                    }
-                    cdc_input[..count].fill(0);
-                }
-                Either::First(Err(_)) => return,
-                Either::Second(Err(embassy_usb::class::hid::ReadError::Disabled)) => {
-                    hid_reader.ready().await;
-                }
-                Either::Second(Err(_)) => return,
-                Either::Second(Ok(count)) => {
-                    let result = assembler.push(&hid_packet[..count]);
-                    // Keep a request that is still arriving (more packets follow) and one that
-                    // another channel interrupted; start over after anything else. Resetting
-                    // after the first packet dropped every request longer than one packet:
-                    // MakeCredential and GetAssertion never got an answer.
-                    let preserve_assembly =
-                        matches!(result, Ok(None) | Err(ctaphid::HidError::ChannelBusy));
-                    match result {
-                        Ok(Some(message)) => {
-                            let cid = message.channel;
-                            let suppress_response = message.command == ctaphid::CANCEL;
-                            let mut response_command = message.command;
-                            let response = if cid == 0
-                                || (cid == ctaphid::BROADCAST_CHANNEL
-                                    && message.command != ctaphid::INIT)
+                                },
+                            };
+                            if writer.write_all(response.as_slice()).await.is_err()
+                                || writer.write_all(b"\n").await.is_err()
                             {
-                                response_command = ctaphid::ERROR;
-                                alloc::vec![ctaphid::HidError::InvalidChannel as u8]
-                            } else if message.command != ctaphid::INIT && !handler.ctap_ready() {
-                                response_command = ctaphid::ERROR;
-                                alloc::vec![ctaphid::HidError::Other as u8]
-                            } else {
-                                match message.command {
-                                    ctaphid::INIT => {
-                                        if message.payload.len() != 8 {
-                                            response_command = ctaphid::ERROR;
-                                            alloc::vec![ctaphid::HidError::InvalidLength as u8]
-                                        } else {
-                                            let new_cid = if cid == ctaphid::BROADCAST_CHANNEL {
-                                                latest_channel =
-                                                    ctaphid::next_channel(latest_channel);
-                                                latest_channel
-                                            } else {
-                                                cid
-                                            };
-                                            let mut payload = [0u8; 17];
-                                            if !ctaphid::init_reply(
-                                                message.payload,
-                                                new_cid,
-                                                &mut payload,
-                                            ) {
+                                response.as_mut_slice().fill(0);
+                                return;
+                            }
+                            let flush = writer.flush().await;
+                            response.as_mut_slice().fill(0);
+                            if flush.is_err() {
+                                return;
+                            }
+                            handler.after_response().await;
+                        }
+                        cdc_input[..count].fill(0);
+                    }
+                }
+            };
+            session.await;
+            embassy_time::Timer::after_millis(50).await;
+        }
+    };
+    let hid_service = async {
+        let handler = &mut *ctap_handler;
+        loop {
+            let session = async {
+                let mut hid_packet = [0u8; ctaphid::PACKET_SIZE];
+                let mut assembler = ctaphid::Reassembler::new();
+                let mut latest_channel = 0u32;
+                let mut reports = [[0u8; ctaphid::PACKET_SIZE]; 36];
+                loop {
+                    match hid_reader.read(&mut hid_packet).await {
+                        Err(embassy_usb::class::hid::ReadError::Disabled) => {
+                            hid_reader.ready().await;
+                        }
+                        Err(_) => return,
+                        Ok(count) => {
+                            let result = assembler.push(&hid_packet[..count]);
+                            // Keep a request that is still arriving (more packets follow) and one that
+                            // another channel interrupted; start over after anything else. Resetting
+                            // after the first packet dropped every request longer than one packet:
+                            // MakeCredential and GetAssertion never got an answer.
+                            let preserve_assembly =
+                                matches!(result, Ok(None) | Err(ctaphid::HidError::ChannelBusy));
+                            match result {
+                                Ok(Some(message)) => {
+                                    let cid = message.channel;
+                                    let suppress_response = message.command == ctaphid::CANCEL;
+                                    let mut response_command = message.command;
+                                    let response = if cid == 0
+                                        || (cid == ctaphid::BROADCAST_CHANNEL
+                                            && message.command != ctaphid::INIT)
+                                    {
+                                        response_command = ctaphid::ERROR;
+                                        alloc::vec![ctaphid::HidError::InvalidChannel as u8]
+                                    } else if message.command != ctaphid::INIT
+                                        && !handler.ctap_ready()
+                                    {
+                                        response_command = ctaphid::ERROR;
+                                        alloc::vec![ctaphid::HidError::Other as u8]
+                                    } else {
+                                        match message.command {
+                                            ctaphid::INIT => {
+                                                if message.payload.len() != 8 {
+                                                    response_command = ctaphid::ERROR;
+                                                    alloc::vec![
+                                                        ctaphid::HidError::InvalidLength as u8
+                                                    ]
+                                                } else {
+                                                    let new_cid = if cid
+                                                        == ctaphid::BROADCAST_CHANNEL
+                                                    {
+                                                        latest_channel =
+                                                            ctaphid::next_channel(latest_channel);
+                                                        latest_channel
+                                                    } else {
+                                                        cid
+                                                    };
+                                                    let mut payload = [0u8; 17];
+                                                    if !ctaphid::init_reply(
+                                                        message.payload,
+                                                        new_cid,
+                                                        &mut payload,
+                                                    ) {
+                                                        response_command = ctaphid::ERROR;
+                                                        alloc::vec![ctaphid::HidError::Other as u8]
+                                                    } else {
+                                                        payload.to_vec()
+                                                    }
+                                                }
+                                            }
+                                            ctaphid::PING => message.payload.to_vec(),
+                                            ctaphid::WINK => {
+                                                handler.wink();
+                                                alloc::vec![]
+                                            }
+                                            ctaphid::CBOR => {
+                                                ctap_with_keepalive(
+                                                    &mut hid_reader,
+                                                    &mut hid_writer,
+                                                    handler,
+                                                    cid,
+                                                    message.payload,
+                                                )
+                                                .await
+                                            }
+                                            ctaphid::CANCEL => alloc::vec![],
+                                            _ => {
                                                 response_command = ctaphid::ERROR;
-                                                alloc::vec![ctaphid::HidError::Other as u8]
-                                            } else {
-                                                payload.to_vec()
+                                                alloc::vec![ctaphid::HidError::InvalidCommand as u8]
+                                            }
+                                        }
+                                    };
+                                    if !suppress_response {
+                                        if let Some(report_count) = ctaphid::encode(
+                                            cid,
+                                            response_command,
+                                            &response,
+                                            &mut reports,
+                                        ) {
+                                            for report in &reports[..report_count] {
+                                                if hid_writer.write(report).await.is_err() {
+                                                    return;
+                                                }
                                             }
                                         }
                                     }
-                                    ctaphid::PING => message.payload.to_vec(),
-                                    ctaphid::WINK => {
-                                        handler.wink();
-                                        alloc::vec![]
-                                    }
-                                    ctaphid::CBOR => {
-                                        ctap_with_keepalive(
-                                            &mut hid_reader,
-                                            &mut hid_writer,
-                                            handler,
-                                            cid,
-                                            message.payload,
-                                        )
-                                        .await
-                                    }
-                                    ctaphid::CANCEL => alloc::vec![],
-                                    _ => {
-                                        response_command = ctaphid::ERROR;
-                                        alloc::vec![ctaphid::HidError::InvalidCommand as u8]
-                                    }
                                 }
-                            };
-                            if !suppress_response {
-                                if let Some(report_count) =
-                                    ctaphid::encode(cid, response_command, &response, &mut reports)
-                                {
-                                    for report in &reports[..report_count] {
-                                        if hid_writer.write(report).await.is_err() {
-                                            return;
+                                Ok(None) => {}
+                                Err(error) => {
+                                    let cid = if count >= 4 {
+                                        u32::from_be_bytes([
+                                            hid_packet[0],
+                                            hid_packet[1],
+                                            hid_packet[2],
+                                            hid_packet[3],
+                                        ])
+                                    } else {
+                                        ctaphid::BROADCAST_CHANNEL
+                                    };
+                                    let payload = [error as u8];
+                                    if let Some(count) =
+                                        ctaphid::encode(cid, ctaphid::ERROR, &payload, &mut reports)
+                                    {
+                                        for report in &reports[..count] {
+                                            if hid_writer.write(report).await.is_err() {
+                                                return;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            let cid = if count >= 4 {
-                                u32::from_be_bytes([
-                                    hid_packet[0],
-                                    hid_packet[1],
-                                    hid_packet[2],
-                                    hid_packet[3],
-                                ])
-                            } else {
-                                ctaphid::BROADCAST_CHANNEL
-                            };
-                            let payload = [error as u8];
-                            if let Some(count) =
-                                ctaphid::encode(cid, ctaphid::ERROR, &payload, &mut reports)
-                            {
-                                for report in &reports[..count] {
-                                    if hid_writer.write(report).await.is_err() {
-                                        return;
-                                    }
-                                }
+                            if !preserve_assembly {
+                                assembler.reset();
                             }
+                            hid_packet.fill(0);
                         }
                     }
-                    if !preserve_assembly {
-                        assembler.reset();
-                    }
-                    hid_packet.fill(0);
                 }
-            }
+            };
+            session.await;
+            embassy_time::Timer::after_millis(50).await;
         }
-        };
-        session.await;
-        embassy_time::Timer::after_millis(50).await;
-      }
     };
     let typing = async {
         loop {
@@ -556,5 +554,5 @@ where
             zeroize::Zeroize::zeroize(text.as_mut_slice());
         }
     };
-    let _ = embassy_futures::join::join3(usb_run, service, typing).await;
+    let _ = embassy_futures::join::join4(usb_run, cdc_service, hid_service, typing).await;
 }

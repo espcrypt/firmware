@@ -312,6 +312,8 @@ async fn main(spawner: Spawner) {
             .unwrap();
     }
     let mut command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
+    #[cfg(all(any(feature = "chip-s2", feature = "chip-s3"), feature = "passkey-store"))]
+    let mut ctap_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
 
     #[cfg(feature = "chip-c3")]
     if led_config::ENABLED {
@@ -361,6 +363,7 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO20,
         peripherals.GPIO19,
         &mut command_handler,
+        &mut ctap_handler,
     ))
     .await;
 
@@ -382,6 +385,7 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO20,
         peripherals.GPIO19,
         &mut command_handler,
+        &mut ctap_handler,
     ))
     .await;
 
