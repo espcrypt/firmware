@@ -1,11 +1,13 @@
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use embedded_io_async::{Read, Write};
 use espcrypt_protocol::{AsyncLineHandler, VaultSession};
-use heapless::Vec as FixedVec;
 use zeroize::Zeroize;
 
 use crate::commands::{SharedDeviceCommands, SharedDeviceHandler};
 
-pub const REQUEST_CAP: usize = 20_480;
-pub const RESPONSE_CAP: usize = 17_408;
+const REQUEST_CAP: usize = 20_480;
 
 type Shared = SharedDeviceCommands<esp_storage::FlashStorage>;
 
@@ -16,58 +18,51 @@ enum Phase {
     Closed,
 }
 
-pub struct SessionHandler {
+struct SessionHandler {
     shared: &'static Shared,
     inner: SharedDeviceHandler<'static, esp_storage::FlashStorage>,
     phase: Phase,
 }
 
-fn line(mut bytes: alloc::vec::Vec<u8>) -> Result<FixedVec<u8, RESPONSE_CAP>, ()> {
-    let out = FixedVec::from_slice(&bytes).map_err(|_| ());
-    bytes.zeroize();
-    out
+fn error_vec(reason: &'static str) -> Result<Vec<u8>, ()> {
+    VaultSession::error_line(reason).map_err(|_| ())
 }
 
-fn error_line(reason: &'static str) -> Result<FixedVec<u8, RESPONSE_CAP>, ()> {
-    line(VaultSession::error_line(reason).map_err(|_| ())?)
-}
-
-impl AsyncLineHandler<RESPONSE_CAP> for SessionHandler {
-    type Error = ();
-
-    async fn handle(&mut self, request: &[u8]) -> Result<FixedVec<u8, RESPONSE_CAP>, ()> {
+impl SessionHandler {
+    /// One request, answered with a reply on the heap.
+    async fn handle_line(&mut self, request: &[u8]) -> Result<Vec<u8>, ()> {
         match core::mem::replace(&mut self.phase, Phase::Closed) {
             Phase::Hello => {
                 let kid = match VaultSession::client_id(request) {
                     Ok(kid) => kid,
                     Err(error) => {
-                        return error_line(VaultSession::wire_error(error).unwrap_or("bad hello"));
+                        return error_vec(VaultSession::wire_error(error).unwrap_or("bad hello"));
                     }
                 };
                 let material = self.shared.lock().await.session_material(&kid);
                 let Some((mut key, device_id, secret, nonce)) = material else {
-                    return error_line("unknown client");
+                    return error_vec("unknown client");
                 };
                 let accepted = VaultSession::accept_hello(request, &key, &device_id, secret, nonce);
                 key.zeroize();
                 match accepted {
                     Ok((session, reply)) => {
                         self.phase = Phase::Finish(session);
-                        line(reply)
+                        Ok(reply)
                     }
-                    Err(error) => error_line(VaultSession::wire_error(error).unwrap_or("bad hello")),
+                    Err(error) => error_vec(VaultSession::wire_error(error).unwrap_or("bad hello")),
                 }
             }
             Phase::Finish(mut session) => match session.finish(request) {
                 Ok(reply) => {
                     self.phase = Phase::Ready(session);
-                    line(reply)
+                    Ok(reply)
                 }
-                Err(error) => error_line(VaultSession::wire_error(error).unwrap_or("authentication failed")),
+                Err(error) => error_vec(VaultSession::wire_error(error).unwrap_or("authentication failed")),
             },
             Phase::Ready(mut session) => {
                 let Ok(mut plain) = session.decrypt(request) else {
-                    return error_line("authentication failed");
+                    return error_vec("authentication failed");
                 };
                 let response = self.inner.handle(&plain).await;
                 plain.zeroize();
@@ -76,15 +71,10 @@ impl AsyncLineHandler<RESPONSE_CAP> for SessionHandler {
                 response.as_mut_slice().fill(0);
                 let sealed = sealed.map_err(|_| ())?;
                 self.phase = Phase::Ready(session);
-                line(sealed)
+                Ok(sealed)
             }
             Phase::Closed => Err(()),
         }
-    }
-
-    fn too_large(&mut self) -> Result<FixedVec<u8, RESPONSE_CAP>, ()> {
-        self.phase = Phase::Closed;
-        error_line("message too large")
     }
 
     async fn after_response(&mut self) {
@@ -92,10 +82,8 @@ impl AsyncLineHandler<RESPONSE_CAP> for SessionHandler {
             self.inner.after_response().await;
         }
     }
-}
 
-impl SessionHandler {
-    pub async fn new(shared: &'static Shared) -> Self {
+    async fn new(shared: &'static Shared) -> Self {
         let passkey_ready = shared.lock().await.passkey_ready();
         Self {
             shared,
@@ -104,7 +92,61 @@ impl SessionHandler {
         }
     }
 
-    pub fn close(&mut self) {
+    fn close(&mut self) {
         self.phase = Phase::Closed;
     }
+}
+
+/// A whole session over a byte stream (Bluetooth or Wi-Fi), until the computer
+/// stops or the session ends. The request line and the reply live on the heap
+/// and the reply is built in a boxed future, so a request does not need tens
+/// of KB of stack: the stack is shared by every task, and running past its end
+/// corrupted the tasks stored below it.
+pub async fn serve<R: Read, W: Write>(shared: &'static Shared, reader: &mut R, writer: &mut W) {
+    let mut handler = SessionHandler::new(shared).await;
+    let mut request: Vec<u8> = Vec::new();
+    let mut input = [0u8; 128];
+    'session: loop {
+        let count = match reader.read(&mut input).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        for &byte in &input[..count] {
+            let reply = match byte {
+                b'\r' => continue,
+                b'\n' if request.is_empty() => continue,
+                b'\n' => {
+                    let reply = Box::pin(handler.handle_line(&request)).await;
+                    request.zeroize();
+                    reply
+                }
+                _ if request.len() >= REQUEST_CAP => {
+                    request.zeroize();
+                    handler.close();
+                    error_vec("message too large")
+                }
+                _ => {
+                    request.push(byte);
+                    continue;
+                }
+            };
+            let Ok(mut reply) = reply else {
+                break 'session;
+            };
+            reply.push(b'\n');
+            let sent = writer.write_all(&reply).await;
+            reply.zeroize();
+            if sent.is_err() || writer.flush().await.is_err() {
+                break 'session;
+            }
+            if matches!(handler.phase, Phase::Closed) {
+                break 'session;
+            }
+            handler.after_response().await;
+        }
+        input.fill(0);
+    }
+    input.fill(0);
+    request.zeroize();
+    handler.close();
 }

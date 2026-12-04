@@ -13,12 +13,10 @@ use esp_wifi::{
     EspWifiController,
     wifi::{AuthMethod, ClientConfiguration, Configuration, WifiController, WifiDevice, WifiEvent, WifiState},
 };
-use espcrypt_protocol::serve_lines;
 use static_cell::StaticCell;
 use zeroize::Zeroize;
 
 use crate::commands::SharedDeviceCommands;
-use crate::remote::{REQUEST_CAP, RESPONSE_CAP, SessionHandler};
 
 pub const PORT: u16 = 7531;
 
@@ -222,17 +220,10 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
             Timer::after_millis(500).await;
             continue;
         }
-        let mut handler = SessionHandler::new(shared).await;
         {
             let (mut reader, mut writer) = socket.split();
-            let _ = alloc::boxed::Box::pin(serve_lines::<REQUEST_CAP, RESPONSE_CAP, _, _, _>(
-                &mut reader,
-                &mut writer,
-                &mut handler,
-            ))
-            .await;
+            alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer)).await;
         }
-        handler.close();
         socket.close();
         let _ = embassy_time::with_timeout(Duration::from_secs(2), socket.flush()).await;
         socket.abort();

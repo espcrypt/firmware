@@ -12,6 +12,26 @@ use esp_hal::{
 };
 use espcrypt_protocol::AsyncLineHandler;
 
+/// Tells the LED whether a computer set up the USB connection: a power-only
+/// cable or charger never does.
+struct DataLink;
+
+impl embassy_usb::Handler for DataLink {
+    fn enabled(&mut self, enabled: bool) {
+        if !enabled {
+            crate::led::set_usb_data(false);
+        }
+    }
+
+    fn reset(&mut self) {
+        crate::led::set_usb_data(false);
+    }
+
+    fn configured(&mut self, configured: bool) {
+        crate::led::set_usb_data(configured);
+    }
+}
+
 struct CdcReader<'d, D: embassy_usb::driver::Driver<'d>>(Receiver<'d, D>);
 struct CdcWriter<'d, D: embassy_usb::driver::Driver<'d>>(Sender<'d, D>);
 
@@ -77,6 +97,8 @@ where
     let mut msos_descriptor = [0u8; 128];
     let mut control_buffer = [0u8; 64];
     let mut class_state = State::new();
+    let mut data_link = DataLink;
+    crate::led::set_usb_data(false);
     let mut builder = Builder::new(
         driver,
         config,
@@ -85,6 +107,7 @@ where
         &mut msos_descriptor,
         &mut control_buffer,
     );
+    builder.handler(&mut data_link);
     let class = CdcAcmClass::new(&mut builder, &mut class_state, 64);
     let mut usb = builder.build();
     let (sender, receiver) = class.split();
@@ -306,6 +329,8 @@ pub async fn serve_composite<'d, Dp, Dm, H, C>(
     let mut cdc_state = State::new();
     let mut hid_state = HidState::new();
     let mut keyboard_state = HidState::new();
+    let mut data_link = DataLink;
+    crate::led::set_usb_data(false);
     let mut builder = Builder::new(
         driver,
         config,
@@ -314,6 +339,7 @@ pub async fn serve_composite<'d, Dp, Dm, H, C>(
         &mut msos_descriptor,
         &mut control_buffer,
     );
+    builder.handler(&mut data_link);
     let cdc = CdcAcmClass::new(&mut builder, &mut cdc_state, 64);
     let hid = HidReaderWriter::<_, 64, 64>::new(
         &mut builder,

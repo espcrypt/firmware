@@ -1,7 +1,7 @@
 //! Bluetooth LE: the espvault as a GATT peripheral.
 //!
 //! Bluetooth only carries bytes. What goes over it is the same session as over
-//! Wi-Fi (`remote::SessionHandler`): only a computer that was paired with this
+//! Wi-Fi (`remote::serve`): only a computer that was paired with this
 //! espvault over USB (`radio_pair`) can open it, both sides prove they hold the
 //! pairing key, and every message is encrypted and authenticated with keys
 //! from a fresh key exchange. Someone listening to, or pretending to be, either
@@ -18,11 +18,10 @@ use bt_hci::controller::ExternalController;
 use embassy_futures::select::{Either3, select3};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, pipe::Pipe};
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
-use espcrypt_protocol::serve_lines;
 use trouble_host::prelude::*;
 
 use crate::commands::SharedDeviceCommands;
-use crate::remote::{REQUEST_CAP, RESPONSE_CAP, SessionHandler};
+
 
 type Shared = SharedDeviceCommands<esp_storage::FlashStorage>;
 
@@ -230,16 +229,9 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
         }
     };
     let session = async {
-        let mut handler = SessionHandler::new(shared).await;
         let mut reader = &INBOX;
         let mut writer = &OUTBOX;
-        let _ = alloc::boxed::Box::pin(serve_lines::<REQUEST_CAP, RESPONSE_CAP, _, _, _>(
-            &mut reader,
-            &mut writer,
-            &mut handler,
-        ))
-        .await;
-        handler.close();
+        alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer)).await;
     };
     let sender = async {
         let mut buf = [0u8; CHUNK];

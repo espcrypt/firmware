@@ -24,6 +24,30 @@ pub const BOOT_CONFIRM: u8 = 7;
 static STATE: AtomicU8 = AtomicU8::new(NO_PASSPHRASE);
 static RGB_PRESENT: AtomicBool = AtomicBool::new(false);
 static WINK_TICKS: AtomicU8 = AtomicU8::new(0);
+/// Whether a computer set up the USB connection. Without a USB stack of our
+/// own (USB-Serial-JTAG) this stays true: it cannot be told apart there.
+static USB_DATA: AtomicBool = AtomicBool::new(true);
+
+#[cfg_attr(
+    not(any(feature = "chip-s2", all(feature = "chip-s3", feature = "passkey-store"))),
+    allow(dead_code)
+)]
+pub fn set_usb_data(connected: bool) {
+    USB_DATA.store(connected, Ordering::Relaxed);
+}
+
+/// Bluetooth is on and the USB cable only gives power: the espvault can only
+/// be reached wirelessly.
+fn wireless() -> bool {
+    #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
+    {
+        crate::ble::active() && !USB_DATA.load(Ordering::Relaxed)
+    }
+    #[cfg(not(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")))]
+    {
+        false
+    }
+}
 
 pub fn wink() {
     WINK_TICKS.store(30, Ordering::Relaxed);
@@ -43,6 +67,7 @@ pub fn set_state(state: u8) {
 
 fn action() -> ActionConfig {
     match STATE.load(Ordering::Relaxed) {
+        LOCKED if wireless() => led_config::WIRELESS,
         LOCKED => led_config::LOCKED,
         UNLOCKED => led_config::UNLOCKED,
         UNLOCKING => led_config::UNLOCKING,

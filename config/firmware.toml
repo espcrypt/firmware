@@ -50,6 +50,10 @@ pattern = "fast_blink"
 color = "#ffffff"
 pattern = "blink"
 
+[led.actions.wireless]
+color = "#0030ff"
+pattern = "pulse"
+
 [led.actions.wrong_passphrase]
 color = "#ff0000"
 pattern = "triple_pulse"

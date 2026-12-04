@@ -45,6 +45,7 @@ fn main() {
         "updating",
         "boot_confirm",
         "wrong_passphrase",
+        "wireless",
     ] {
         let color = parse_color(get(&values, &format!("led.actions.{action}.color")));
         let pattern = get(&values, &format!("led.actions.{action}.pattern"));
