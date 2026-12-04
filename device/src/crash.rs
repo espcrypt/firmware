@@ -23,9 +23,24 @@ pub enum Stage {
     RadioInit,
     Wifi,
     Stable,
+    BleInit,
+    BleHost,
+    BleAdvertise,
+    BleConnected,
 }
 
-const STAGE_NAMES: [&str; 6] = ["", "boot", "usb", "radio init", "wifi start", "stable"];
+const STAGE_NAMES: [&str; 10] = [
+    "",
+    "boot",
+    "usb",
+    "radio init",
+    "wifi start",
+    "stable",
+    "bluetooth controller start",
+    "bluetooth host start",
+    "bluetooth advertising",
+    "bluetooth connection",
+];
 
 pub fn stage(stage: Stage) {
     unsafe { core::ptr::addr_of_mut!(STAGE).write_volatile(STAGE_MAGIC | stage as u32) }

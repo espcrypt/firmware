@@ -100,7 +100,9 @@ pub async fn ble_task(
     device_id: String,
     shared: &'static Shared,
 ) {
+    crate::crash::stage(crate::crash::Stage::BleInit);
     let connector = BleConnector::new(radio, bt);
+    crate::crash::stage(crate::crash::Stage::BleHost);
     let controller: ExternalController<_, 20> = ExternalController::new(connector);
     let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
     let stack = trouble_host::new(controller, &mut resources).set_random_address(address(&device_id));
@@ -168,6 +170,7 @@ pub async fn ble_task(
         },
         async {
             loop {
+                crate::crash::stage(crate::crash::Stage::BleAdvertise);
                 let Ok(advertiser) = peripheral
                     .advertise(
                         &Default::default(),
@@ -188,6 +191,7 @@ pub async fn ble_task(
                 let Ok(conn) = conn.with_attribute_server(&server) else {
                     continue;
                 };
+                crate::crash::stage(crate::crash::Stage::BleConnected);
                 CONNECTED.store(true, Ordering::Relaxed);
                 INBOX.clear();
                 OUTBOX.clear();
