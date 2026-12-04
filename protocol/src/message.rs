@@ -101,6 +101,8 @@ pub enum Command {
     SlotList,
     SlotWrite,
     SlotDelete,
+    SlotExport,
+    SlotImport,
 }
 
 impl Command {
@@ -151,6 +153,8 @@ impl Command {
             "slot_list" => Self::SlotList,
             "slot_write" => Self::SlotWrite,
             "slot_delete" => Self::SlotDelete,
+            "slot_export" => Self::SlotExport,
+            "slot_import" => Self::SlotImport,
             _ => return None,
         })
     }
