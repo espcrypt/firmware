@@ -320,6 +320,18 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .ok()
             .flatten()
             .unwrap_or(0);
+        // Only a start after a crash, a watchdog reset or a brown-out counts
+        // against the radio. Unplugging, a restart after an update or new
+        // settings, or the computer resetting the USB port are normal: they
+        // clear the count, so safe mode only follows real radio trouble.
+        let reason = alloc::format!("{:?}", esp_hal::system::reset_reason());
+        let troubled = !crate::crash::last().is_empty() || reason.contains("Brown");
+        if !troubled {
+            if boots != 0 {
+                let _ = store.write_u8(&crate::storage::RADIO_NAMESPACE, &boots_key, 0);
+            }
+            return true;
+        }
         if boots >= WIFI_SAFE_MODE_BOOTS {
             return false;
         }
