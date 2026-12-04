@@ -76,3 +76,31 @@ impl Future for YieldOnce {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // The manager opens backup files itself with standard PBKDF2-HMAC-SHA256;
+    // this key comes from Go's golang.org/x/crypto/pbkdf2 for the same input.
+    #[test]
+    fn matches_standard_pbkdf2() {
+        let salt: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let key = futures_lite_block_on(super::derive_key_async(b"test passphrase", &salt));
+        let hex: alloc::string::String = key.iter().map(|b| alloc::format!("{b:02x}")).collect();
+        assert_eq!(hex, "bae97e867c05e3fe1575c10713e7bc1bbcd4bb1cbd0db4cf025993e0cdb5b50a");
+    }
+
+    fn futures_lite_block_on<F: core::future::Future>(f: F) -> F::Output {
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        fn noop(_: *const ()) {}
+        fn clone(p: *const ()) -> RawWaker { RawWaker::new(p, &VTABLE) }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut f = core::pin::pin!(f);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+}
