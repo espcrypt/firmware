@@ -6,6 +6,7 @@ members = ["device", "protocol", "vault-core"]
 esp-nvs = { path = "vendor/esp-nvs" }
 esp-storage = { path = "vendor/esp-storage" }
 esp-wifi = { path = "vendor/esp-wifi" }
+esp-rom-sys = { path = "vendor/esp-rom-sys" }
 
 
 [profile.release]
