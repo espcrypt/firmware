@@ -614,7 +614,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (false, Some("Vault storage is not initialized"), Value::Null);
         }
         match command {
-            Command::Status => (true, None, self.status_result()),
+            Command::Status => (true, None, self.status_result(request.log == Some(true))),
             Command::InitStorage => {
                 if self.store.is_some() {
                     (true, None, Value::Null)
@@ -1969,7 +1969,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         serde_json::from_slice(self.vault.objects_json().ok()?).ok()
     }
 
-    fn status_result(&mut self) -> Value {
+    fn status_result(&mut self, with_log: bool) -> Value {
         let storage_ready = self.store.is_some();
         let mut container_bytes = 0usize;
         let mut initialized = false;
@@ -2092,7 +2092,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "trigger": trigger,
             "resetReason": alloc::format!("{:?}", esp_hal::system::reset_reason()),
             "lastCrash": crate::crash::last(),
-            "radioLog": crate::crash::last_log(),
+            "radioLog": if with_log { Value::from(crate::crash::last_log()) } else { Value::Null },
             "passkey": passkey_enabled,
             "ssh": cfg!(feature = "ssh"),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },

@@ -23,6 +23,10 @@ pub struct Request<'a> {
     pub offset: Option<i64>,
     pub rev: Option<u32>,
     pub time: Option<u64>,
+    /// `status` only: include the radio log (`radioLog`). It is up to 1.5 KB
+    /// and the app asks for `status` every few seconds, which over Bluetooth
+    /// is slow; only diagnostics need it.
+    pub log: Option<bool>,
 }
 
 impl<'a> Request<'a> {
