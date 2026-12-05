@@ -2066,6 +2066,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "via": "usb",
             "heapFree": heap_free,
             "heapMin": crate::HEAP_MIN.load(core::sync::atomic::Ordering::Relaxed),
+            "stackFree": crate::stack::free(),
             "kdf": "cpu",
             "uptime": embassy_time::Instant::now().as_secs(),
             "clockSet": cfg!(all(

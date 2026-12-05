@@ -84,6 +84,50 @@ mod remote;
 #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
 mod ble;
 
+/// How much of the stack was never used, for `status`. The stack is shared by
+/// every task: running past its end silently corrupts what is stored below
+/// it, so this shows how close a request (over Bluetooth, say) came to that.
+pub mod stack {
+    const PATTERN: u32 = 0xA5A5_A5A5;
+
+    unsafe extern "C" {
+        static _stack_end: u32;
+    }
+
+    fn bottom() -> *mut u32 {
+        // A few words above the end, in case something keeps a guard there.
+        unsafe { core::ptr::addr_of!(_stack_end).cast_mut().add(16) }
+    }
+
+    /// Fills the unused part of the stack with a pattern. Called first thing
+    /// in `main`, when the stack is still shallow.
+    #[inline(never)]
+    pub fn paint() {
+        let marker = 0u32;
+        let top = (core::ptr::addr_of!(marker) as usize).saturating_sub(4096) & !3;
+        critical_section::with(|_| {
+            let mut word = bottom();
+            while (word as usize) < top {
+                unsafe {
+                    word.write_volatile(PATTERN);
+                    word = word.add(1);
+                }
+            }
+        });
+    }
+
+    /// Bytes at the end of the stack that still hold the pattern.
+    pub fn free() -> usize {
+        let mut word = bottom();
+        let mut free = 0;
+        while free < 512 * 1024 && unsafe { word.read_volatile() } == PATTERN {
+            free += 4;
+            word = unsafe { word.add(1) };
+        }
+        free
+    }
+}
+
 pub static HEAP_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 
 pub fn note_heap(free: usize) {
@@ -213,6 +257,7 @@ async fn radio_task(
 
 #[esp_hal_embassy::main]
 async fn main(spawner: Spawner) {
+    stack::paint();
     esp_println::println!("ESPCRYPT_BOOT:main");
     let peripherals =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
@@ -233,7 +278,9 @@ async fn main(spawner: Spawner) {
     }
     #[cfg(feature = "chip-s3")]
     {
-        esp_alloc::heap_allocator!(size: 160 * 1024);
+        // 128 KB rather than 160: the rest goes to the stack, which a request
+        // over Bluetooth needs most of (about 55 KB of the 73 KB it had).
+        esp_alloc::heap_allocator!(size: 128 * 1024);
         unsafe {
             esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
                 core::ptr::addr_of_mut!(S3_RECLAIMED_HEAP).cast::<u8>(),
