@@ -26,7 +26,7 @@ static CONNECTED: AtomicBool = AtomicBool::new(false);
 static ADDRESS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
-static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
 
 pub struct Settings {
     pub ssid: String,
@@ -87,6 +87,9 @@ pub fn start(
         && spawner.spawn(net_task(runner)).is_ok()
         && spawner.spawn(address_task(stack)).is_ok()
 
+        && spawner
+            .spawn(crate::mdns::mdns_task(stack, name.clone(), device_id.clone(), chip_name(), PORT))
+            .is_ok()
         && spawner.spawn(discovery_task(stack, name, device_id)).is_ok()
         && spawner.spawn(server_task(stack, shared)).is_ok();
     ACTIVE.store(spawned, Ordering::Relaxed);
@@ -184,6 +187,7 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
     let reply = serde_json::to_vec(&serde_json::json!({
         "name": name,
         "id": device_id,
+        "host": crate::mdns::host_name(&device_id),
         "chip": chip_name(),
         "port": PORT,
         "firmware": if cfg!(feature = "passkey-store") { "espcrypt" } else { "espcrypt lite" },

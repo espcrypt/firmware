@@ -80,6 +80,7 @@ mod led;
 ))]
 mod usb_cdc;
 mod wifi;
+mod mdns;
 mod remote;
 #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
 mod ble;
