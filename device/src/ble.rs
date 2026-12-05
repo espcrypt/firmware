@@ -18,7 +18,9 @@ use bt_hci::controller::ExternalController;
 use embassy_futures::select::{Either3, select3};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, pipe::Pipe};
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
+use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
+use zeroize::Zeroize;
 
 use crate::commands::SharedDeviceCommands;
 
@@ -243,6 +245,11 @@ pub async fn ble_task(
 async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>, shared: &'static Shared) {
     let rx_handle = server.link.rx.handle;
     let events = async {
+        // A write longer than one packet arrives as a "long write": pieces
+        // (prepare write) and then a commit (execute write). macOS sends one
+        // for every piece the manager writes when the packets are small;
+        // these were dropped, so the espvault never saw such a request.
+        let mut prepared: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         loop {
             match conn.next().await {
                 GattConnectionEvent::Disconnected { reason } => {
@@ -251,13 +258,35 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
                     break;
                 }
                 GattConnectionEvent::Gatt { event } => {
-                    if let GattEvent::Write(write) = &event {
-                        if write.handle() == rx_handle {
+                    match &event {
+                        GattEvent::Write(write) if write.handle() == rx_handle => {
                             count(WRITES);
                             // A full inbox holds the radio back: the computer
                             // waits for the write to be answered.
                             let _ = INBOX.write_all_bytes(write.data()).await;
                         }
+                        GattEvent::Other(other) => match other.payload().incoming() {
+                            AttClient::Request(AttReq::PrepareWrite { handle, offset, value })
+                                if handle == rx_handle =>
+                            {
+                                // The pieces come in order; anything else is
+                                // dropped with the whole write.
+                                if usize::from(offset) == prepared.len() && prepared.len() + value.len() <= CHUNK {
+                                    prepared.extend_from_slice(value);
+                                } else {
+                                    prepared.zeroize();
+                                }
+                            }
+                            AttClient::Request(AttReq::ExecuteWrite { flags }) => {
+                                if flags & 1 != 0 && !prepared.is_empty() {
+                                    count(WRITES);
+                                    let _ = INBOX.write_all_bytes(&prepared).await;
+                                }
+                                prepared.zeroize();
+                            }
+                            _ => {}
+                        },
+                        _ => {}
                     }
                     if let Ok(reply) = event.accept() {
                         reply.send().await;
@@ -294,8 +323,18 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
             let Ok(value) = heapless08::Vec::<u8, CHUNK>::from_slice(&buf[..n]) else {
                 continue;
             };
-            if server.link.tx.notify(conn, &value).await.is_err() {
+            // No free packet for a moment is no reason to drop the
+            // connection (and the reply with it): try again shortly.
+            let mut sent = false;
+            for _ in 0..250 {
+                if server.link.tx.notify(conn, &value).await.is_ok() {
+                    sent = true;
+                    break;
+                }
                 count(NOTIFY_FAILED);
+                embassy_time::Timer::after_millis(20).await;
+            }
+            if !sent {
                 break;
             }
             count(NOTIFIED);
