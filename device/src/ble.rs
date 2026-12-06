@@ -203,9 +203,16 @@ pub async fn ble_task(
             loop {
                 crate::crash::stage(crate::crash::Stage::BleAdvertise);
                 count(ADVERTISE);
+                // Every 30 to 50 ms instead of 160 ms: the computer sees the
+                // espvault, and can connect to it, sooner.
+                let params = AdvertisementParameters {
+                    interval_min: embassy_time::Duration::from_millis(30),
+                    interval_max: embassy_time::Duration::from_millis(50),
+                    ..Default::default()
+                };
                 let Ok(advertiser) = peripheral
                     .advertise(
-                        &Default::default(),
+                        &params,
                         Advertisement::ConnectableScannableUndirected {
                             adv_data: &adv[..adv_len],
                             scan_data: &scan[..scan_len],
