@@ -92,7 +92,7 @@ pub fn start(
             .spawn(crate::mdns::mdns_task(stack, name.clone(), device_id.clone(), chip_name(), PORT))
             .is_ok()
         && spawner.spawn(discovery_task(stack, name, device_id)).is_ok()
-        && spawner.spawn(server_task(stack, shared)).is_ok();
+        && (0..SESSIONS).all(|_| spawner.spawn(server_task(stack, shared)).is_ok());
     ACTIVE.store(spawned, Ordering::Relaxed);
     spawned
 }
@@ -219,22 +219,35 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
     }
 }
 
-#[embassy_executor::task]
+// Two sessions at once: the app and the TUI can both use the board, and a
+// session the other side left without closing (the app was killed, the
+// computer slept) never keeps a new one out while it times out.
+const SESSIONS: usize = 2;
+
+#[embassy_executor::task(pool_size = SESSIONS)]
 async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
     let mut rx = [0u8; 4096];
     let mut tx = [0u8; 4096];
     loop {
         stack.wait_config_up().await;
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
-        socket.set_timeout(Some(net_time::Duration::from_secs(180)));
-        socket.set_keep_alive(Some(net_time::Duration::from_secs(30)));
+        // A gone peer shows within ~a minute: a probe every 10 s, and the
+        // socket gives up when nothing comes back before the time-out.
+        socket.set_timeout(Some(net_time::Duration::from_secs(60)));
+        socket.set_keep_alive(Some(net_time::Duration::from_secs(10)));
         if socket.accept(PORT).await.is_err() {
             Timer::after_millis(500).await;
             continue;
         }
         {
             let (mut reader, mut writer) = socket.split();
-            alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer)).await;
+            alloc::boxed::Box::pin(crate::remote::serve(
+                shared,
+                &mut reader,
+                &mut writer,
+                Some(Duration::from_secs(120)),
+            ))
+            .await;
         }
         socket.close();
         let _ = embassy_time::with_timeout(Duration::from_secs(2), socket.flush()).await;

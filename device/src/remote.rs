@@ -102,12 +102,31 @@ impl SessionHandler {
 /// and the reply is built in a boxed future, so a request does not need tens
 /// of KB of stack: the stack is shared by every task, and running past its end
 /// corrupted the tasks stored below it.
-pub async fn serve<R: Read, W: Write>(shared: &'static Shared, reader: &mut R, writer: &mut W) {
+///
+/// `idle`: end the session when the computer sends nothing for this long.
+/// Over Wi-Fi a computer that left without closing (killed, asleep, another
+/// network) is otherwise only noticed by TCP, and its session keeps a place
+/// the next one needs. The app and the TUI ask for status every few seconds
+/// and connect again by themselves when a session has ended.
+pub async fn serve<R: Read, W: Write>(
+    shared: &'static Shared,
+    reader: &mut R,
+    writer: &mut W,
+    idle: Option<embassy_time::Duration>,
+) {
     let mut handler = SessionHandler::new(shared).await;
     let mut request: Vec<u8> = Vec::new();
     let mut input = [0u8; 128];
     'session: loop {
-        let count = match reader.read(&mut input).await {
+        let read = reader.read(&mut input);
+        let read = match idle {
+            Some(limit) => match embassy_time::with_timeout(limit, read).await {
+                Ok(read) => read,
+                Err(_) => break,
+            },
+            None => read.await,
+        };
+        let count = match read {
             Ok(0) | Err(_) => break,
             Ok(count) => count,
         };

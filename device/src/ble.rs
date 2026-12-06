@@ -315,7 +315,7 @@ where
     let session = async {
         let mut reader = &INBOX;
         let mut writer = &OUTBOX;
-        let run = alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer));
+        let run = alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer, None));
         embassy_futures::join::join(tune(stack, conn.raw()), run).await;
         count(SESSIONS_ENDED);
         // The session ended (say, a refused computer): send its last reply,
