@@ -14,7 +14,8 @@
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use bt_hci::controller::ExternalController;
+use bt_hci::cmd::le::{LeConnUpdate, LeReadLocalSupportedFeatures, LeSetDataLength, LeSetPhy};
+use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync, ExternalController};
 use embassy_futures::select::{Either3, select3};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, pipe::Pipe};
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
@@ -230,7 +231,7 @@ pub async fn ble_task(
                 CONNECTED.store(true, Ordering::Relaxed);
                 INBOX.clear();
                 OUTBOX.clear();
-                serve(&server, &conn, shared).await;
+                serve(&stack, &server, &conn, shared).await;
                 INBOX.clear();
                 OUTBOX.clear();
                 CONNECTED.store(false, Ordering::Relaxed);
@@ -242,7 +243,15 @@ pub async fn ble_task(
 
 /// One connection: radio events, the session, and sending its replies, until
 /// the computer disconnects or the session ends.
-async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>, shared: &'static Shared) {
+async fn serve<C, P>(stack: &Stack<'_, C, P>, server: &Server<'_>, conn: &GattConnection<'_, '_, P>, shared: &'static Shared)
+where
+    C: Controller
+        + ControllerCmdSync<LeSetDataLength>
+        + ControllerCmdAsync<LeSetPhy>
+        + ControllerCmdAsync<LeConnUpdate>
+        + ControllerCmdSync<LeReadLocalSupportedFeatures>,
+    P: PacketPool,
+{
     let rx_handle = server.link.rx.handle;
     let events = async {
         // A write longer than one packet arrives as a "long write": pieces
@@ -299,7 +308,8 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
     let session = async {
         let mut reader = &INBOX;
         let mut writer = &OUTBOX;
-        alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer)).await;
+        let run = alloc::boxed::Box::pin(crate::remote::serve(shared, &mut reader, &mut writer));
+        embassy_futures::join::join(tune(stack, conn.raw()), run).await;
         count(SESSIONS_ENDED);
         // The session ended (say, a refused computer): send its last reply,
         // then hang up. Only the disconnect ends this connection: returning
@@ -343,6 +353,35 @@ async fn serve<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_,
     match select3(events, session, sender).await {
         Either3::First(()) | Either3::Second(()) | Either3::Third(()) => {}
     }
+}
+
+/// Ask for a faster link than the one a connection starts with. A computer
+/// opens it with 27-byte radio packets on the 1M PHY every 30 ms, so a 244-byte
+/// notification takes ten packets and a status reply about 300 ms. Each step
+/// is a request the computer may turn down; the link keeps working either way.
+async fn tune<C, P>(stack: &Stack<'_, C, P>, conn: &Connection<'_, P>)
+where
+    C: Controller
+        + ControllerCmdSync<LeSetDataLength>
+        + ControllerCmdAsync<LeSetPhy>
+        + ControllerCmdAsync<LeConnUpdate>
+        + ControllerCmdSync<LeReadLocalSupportedFeatures>,
+    P: PacketPool,
+{
+    // Data length extension: up to 251 bytes in one radio packet.
+    let _ = stack.command(LeSetDataLength::new(conn.handle(), 251, 2120)).await;
+    // The 2M PHY sends each packet in half the time.
+    let _ = conn.set_phy(stack, PhyKind::Le2M).await;
+    // 15 ms is the shortest interval macOS accepts (min = max = 15 ms is its
+    // one exception to "max at least min + 15 ms").
+    let params = ConnectParams {
+        min_connection_interval: embassy_time::Duration::from_millis(15),
+        max_connection_interval: embassy_time::Duration::from_millis(15),
+        max_latency: 0,
+        event_length: embassy_time::Duration::from_millis(0),
+        supervision_timeout: embassy_time::Duration::from_secs(4),
+    };
+    let _ = conn.update_connection_params(stack, &params).await;
 }
 
 trait WriteAllBytes {
