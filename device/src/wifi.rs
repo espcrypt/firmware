@@ -11,6 +11,7 @@ use embassy_time::{Duration, Timer};
 use esp_hal::rng::Rng;
 use esp_wifi::{
     EspWifiController,
+    config::PowerSaveMode,
     wifi::{AuthMethod, ClientConfiguration, Configuration, WifiController, WifiDevice, WifiEvent, WifiState},
 };
 use static_cell::StaticCell;
@@ -121,9 +122,16 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
             CONNECTED.store(false, Ordering::Relaxed);
             Timer::after_secs(1).await;
         }
-        if !matches!(wifi.is_started(), Ok(true)) && wifi.start_async().await.is_err() {
-            Timer::after_secs(backoff).await;
-            continue;
+        if !matches!(wifi.is_started(), Ok(true)) {
+            if wifi.start_async().await.is_err() {
+                Timer::after_secs(backoff).await;
+                continue;
+            }
+            // The radio's default (modem sleep) wakes only at the router's
+            // beacons, so every packet to the espvault waited for one: about
+            // 100 to 300 ms per request. Bluetooth is never on together with
+            // Wi-Fi, which is the one case that needs modem sleep.
+            let _ = wifi.set_power_saving(PowerSaveMode::None);
         }
         match wifi.connect_async().await {
             // The connected state can lag behind: without a pause this loop
