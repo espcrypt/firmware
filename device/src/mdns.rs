@@ -254,7 +254,7 @@ pub async fn mdns_task(stack: Stack<'static>, name: String, device_id: String, c
     let mut packet = [0u8; 512];
     let group = IpEndpoint::new(IpAddress::Ipv4(GROUP), MDNS_PORT);
     loop {
-        stack.wait_config_up().await;
+        crate::wifi::config_up(stack).await;
         let Some(ip) = stack.config_v4().map(|c| c.address.address()) else {
             Timer::after(Duration::from_secs(1)).await;
             continue;
@@ -274,7 +274,7 @@ pub async fn mdns_task(stack: Stack<'static>, name: String, device_id: String, c
             Timer::after(Duration::from_secs(1)).await;
         }
         loop {
-            let received = embassy_futures::select::select(socket.recv_from(&mut packet), stack.wait_config_down()).await;
+            let received = embassy_futures::select::select(socket.recv_from(&mut packet), crate::wifi::config_down(stack)).await;
             let (count, from) = match received {
                 embassy_futures::select::Either::First(Ok((count, meta))) => (count, meta.endpoint),
                 embassy_futures::select::Either::First(Err(_)) => continue,
