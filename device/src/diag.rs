@@ -35,7 +35,6 @@ pub fn report() -> Value {
         serde_json::json!({
             "chipTemp": chip_temperature(),
             "cpuIdlePercent": (ticks > 0).then(|| idle * 100 / ticks),
-            "bleSleep": esp_wifi::ble::modem_sleep_stats(),
         })
     }
     #[cfg(not(feature = "chip-s3"))]
