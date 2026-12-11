@@ -2740,6 +2740,11 @@ impl WifiController<'_> {
         apply_power_saving(ps)
     }
 
+    pub fn set_max_tx_power(&mut self, quarter_dbm: i8) -> Result<(), WifiError> {
+        esp_wifi_result!(unsafe { esp_wifi_sys::include::esp_wifi_set_max_tx_power(quarter_dbm) })?;
+        Ok(())
+    }
+
     /// A blocking wifi network scan with caller-provided scanning options.
     pub fn scan_with_config_sync(
         &mut self,
