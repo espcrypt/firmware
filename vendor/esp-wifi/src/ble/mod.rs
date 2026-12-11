@@ -6,7 +6,7 @@
 pub(crate) mod btdm;
 
 #[cfg(esp32s3)]
-pub use btdm::modem_sleeps;
+pub use btdm::{hold_awake, modem_sleep_stats, set_sleep_allowed};
 
 #[cfg(any(esp32c2, esp32c6, esp32h2))]
 pub(crate) mod npl;

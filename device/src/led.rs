@@ -21,6 +21,21 @@ pub const BACKUP_SYNC: u8 = 5;
 pub const UPDATING: u8 = 6;
 pub const BOOT_CONFIRM: u8 = 7;
 
+pub const ACTIONS: [&str; 8] = [
+    "locked",
+    "unlocked",
+    "noPassphrase",
+    "unlocking",
+    "backupSync",
+    "updating",
+    "bootConfirm",
+    "wireless",
+];
+const BOOT_CONFIRM_SLOT: usize = 6;
+const BOOT_CONFIRM_MINIMUM: u8 = 8;
+
+static LEVELS: [AtomicU8; ACTIONS.len()] =
+    [const { AtomicU8::new(led_config::BRIGHTNESS) }; ACTIONS.len()];
 static STATE: AtomicU8 = AtomicU8::new(NO_PASSPHRASE);
 static RGB_PRESENT: AtomicBool = AtomicBool::new(false);
 static WINK_TICKS: AtomicU8 = AtomicU8::new(0);
@@ -65,17 +80,32 @@ pub fn set_state(state: u8) {
     STATE.store(state, Ordering::Relaxed);
 }
 
-fn action() -> ActionConfig {
+pub fn set_level(slot: usize, level: u8) {
+    let level = if slot == BOOT_CONFIRM_SLOT {
+        level.max(BOOT_CONFIRM_MINIMUM)
+    } else {
+        level
+    };
+    if let Some(stored) = LEVELS.get(slot) {
+        stored.store(level, Ordering::Relaxed);
+    }
+}
+
+pub fn levels() -> [u8; ACTIONS.len()] {
+    core::array::from_fn(|slot| LEVELS[slot].load(Ordering::Relaxed))
+}
+
+fn action() -> (ActionConfig, usize) {
     match STATE.load(Ordering::Relaxed) {
-        LOCKED if wireless() => led_config::WIRELESS,
-        LOCKED => led_config::LOCKED,
-        UNLOCKED => led_config::UNLOCKED,
-        UNLOCKING => led_config::UNLOCKING,
-        BUSY => led_config::UNLOCKING,
-        BACKUP_SYNC => led_config::BACKUP_SYNC,
-        UPDATING => led_config::UPDATING,
-        BOOT_CONFIRM => led_config::BOOT_CONFIRM,
-        _ => led_config::NO_PASSPHRASE,
+        LOCKED if wireless() => (led_config::WIRELESS, 7),
+        LOCKED => (led_config::LOCKED, 0),
+        UNLOCKED => (led_config::UNLOCKED, 1),
+        UNLOCKING => (led_config::UNLOCKING, 3),
+        BUSY => (led_config::UNLOCKING, 3),
+        BACKUP_SYNC => (led_config::BACKUP_SYNC, 4),
+        UPDATING => (led_config::UPDATING, 5),
+        BOOT_CONFIRM => (led_config::BOOT_CONFIRM, BOOT_CONFIRM_SLOT),
+        _ => (led_config::NO_PASSPHRASE, 2),
     }
 }
 
@@ -125,7 +155,7 @@ async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut ms = 0u32;
     let mut wink_ticks = 0u8;
     loop {
-        let config = action();
+        let (config, _) = action();
         let requested = WINK_TICKS.load(Ordering::Relaxed);
         if requested > 0 {
             WINK_TICKS.store(0, Ordering::Relaxed);
@@ -182,9 +212,10 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
     let mut wink_ticks = 0u8;
     let mut shown: Option<[u8; 3]> = None;
     loop {
-        let config = action();
+        let (config, slot) = action();
         let pattern_level = brightness(config.pattern, ms);
-        let scale = (u16::from(led_config::BRIGHTNESS) * u16::from(pattern_level)) / 255;
+        let level = LEVELS[slot].load(Ordering::Relaxed);
+        let scale = (u16::from(level) * u16::from(pattern_level)) / 255;
         let mut color = config.color.map(|c| ((u16::from(c) * scale) / 255) as u8);
         let requested = WINK_TICKS.load(Ordering::Relaxed);
         if requested > 0 {
@@ -248,7 +279,7 @@ async fn run_single_active_high<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut ms = 0u32;
     let mut wink_ticks = 0u8;
     loop {
-        let config = action();
+        let (config, _) = action();
         let requested = WINK_TICKS.load(Ordering::Relaxed);
         if requested > 0 {
             WINK_TICKS.store(0, Ordering::Relaxed);

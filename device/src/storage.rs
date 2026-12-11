@@ -37,6 +37,7 @@ pub const RADIO_NAMESPACE: Key = Key::from_str("radio");
 pub const PASSKEY_NAMESPACE: Key = Key::from_str("passkey");
 /// Slots (TOTP secrets and passwords typed with BOOT). They are kept outside the
 /// passphrase vault so espvault types them right after plugging in, without the app.
+pub const LED_NAMESPACE: Key = Key::from_str("led");
 pub const SLOT_NAMESPACE: Key = Key::from_str("slots");
 pub const SLOT_KEY: Key = Key::from_str("list");
 const SEALED_KEY: Key = Key::from_str("sealed");

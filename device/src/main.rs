@@ -262,7 +262,7 @@ async fn main(spawner: Spawner) {
     stack::paint();
     esp_println::println!("ESPCRYPT_BOOT:main");
     let peripherals =
-        esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
+        esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::_160MHz));
     esp_println::println!("ESPCRYPT_BOOT:hal");
     let rng = Rng::new(peripherals.RNG);
     let timers = TimerGroup::new(peripherals.TIMG0);
@@ -328,6 +328,7 @@ async fn main(spawner: Spawner) {
     let mut commands =
         commands::DeviceCommands::new(rng, store, boot_button, passkey_button);
     commands.set_led_from_storage();
+    commands.load_led_levels();
     #[cfg(feature = "passkey-store")]
     if commands.initialize_passkeys().is_err() {
         esp_println::println!("ESPCRYPT_BOOT:passkey-store-init-failed");

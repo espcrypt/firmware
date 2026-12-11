@@ -22,6 +22,8 @@ use crate::{
 pub(crate) mod ble_os_adapter_chip_specific;
 
 static PACKET_SENT: AtomicBool = AtomicBool::new(true);
+static HCI_SEND_TIMEOUTS: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
+const SEND_TIMEOUT_US: u64 = 500_000;
 
 #[repr(C)]
 struct VhciHostCallbacks {
@@ -335,7 +337,10 @@ mod modem_sleep {
     const SIGNAL_WAKE_UP: i32 = 0;
     const SOURCE_HCI: usize = 0;
 
+    const WAKE_TIMEOUT_US: u32 = 100_000;
+
     static PHY_ON: AtomicBool = AtomicBool::new(true);
+    pub static WAKE_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
     static AWAKE: AtomicUsize = AtomicUsize::new(0);
     pub static SLEEPS: AtomicU32 = AtomicU32::new(0);
 
@@ -374,17 +379,28 @@ mod modem_sleep {
         unsafe {
             btdm_in_wakeup_requesting_set(true);
             if !btdm_power_state_active() {
+                let awake = AWAKE.load(Ordering::Acquire) as *mut _;
+                while crate::common_adapter::semphr_take(awake, 0) == 1 {}
                 r_btdm_vnd_offload_post(SIGNAL_WAKE_UP, SOURCE_HCI);
-                crate::common_adapter::semphr_take(
-                    AWAKE.load(Ordering::Acquire) as *mut _,
-                    crate::compat::common::OSI_FUNCS_TIME_BLOCKING,
-                );
+                if crate::common_adapter::semphr_take(awake, WAKE_TIMEOUT_US) != 1 {
+                    WAKE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
 
     pub fn allow_sleep() {
         unsafe { btdm_in_wakeup_requesting_set(false) };
+    }
+
+    pub fn set_enabled(enabled: bool) {
+        if enabled {
+            unsafe { btdm_controller_enable_sleep(true) };
+        } else {
+            request_wake_up();
+            unsafe { btdm_controller_enable_sleep(false) };
+            allow_sleep();
+        }
     }
 
     pub fn enter() {
@@ -403,8 +419,26 @@ mod modem_sleep {
 }
 
 #[cfg(esp32s3)]
-pub fn modem_sleeps() -> u32 {
-    modem_sleep::SLEEPS.load(Ordering::Relaxed)
+pub fn modem_sleep_stats() -> [u32; 3] {
+    [
+        modem_sleep::SLEEPS.load(Ordering::Relaxed),
+        modem_sleep::WAKE_TIMEOUTS.load(Ordering::Relaxed),
+        HCI_SEND_TIMEOUTS.load(Ordering::Relaxed),
+    ]
+}
+
+#[cfg(esp32s3)]
+pub fn set_sleep_allowed(allowed: bool) {
+    modem_sleep::set_enabled(allowed);
+}
+
+#[cfg(esp32s3)]
+pub fn hold_awake(hold: bool) {
+    if hold {
+        modem_sleep::request_wake_up();
+    } else {
+        modem_sleep::allow_sleep();
+    }
 }
 
 unsafe extern "C" fn btdm_sleep_enter_phase2() {
@@ -607,11 +641,17 @@ pub fn send_hci(data: &[u8]) {
         let packet = hci_out.packet();
 
         unsafe {
+            let waiting = crate::time::systimer_count();
             loop {
                 let can_send = API_vhci_host_check_send_available();
 
                 if !can_send {
                     trace!("can_send is false");
+                    if crate::time::elapsed_time_since(waiting) > SEND_TIMEOUT_US {
+                        HCI_SEND_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    crate::preempt::yield_task();
                     continue;
                 }
 
@@ -643,7 +683,15 @@ pub fn send_hci(data: &[u8]) {
             }
 
             // make sure the packet buffer doesn't get touched until sent
-            while !PACKET_SENT.load(Ordering::Relaxed) {}
+            let start = crate::time::systimer_count();
+            while !PACKET_SENT.load(Ordering::Relaxed) {
+                if crate::time::elapsed_time_since(start) > SEND_TIMEOUT_US {
+                    HCI_SEND_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                    PACKET_SENT.store(true, Ordering::Relaxed);
+                    break;
+                }
+                crate::preempt::yield_task();
+            }
         }
 
         hci_out.reset();

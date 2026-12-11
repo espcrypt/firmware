@@ -809,6 +809,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 Some("Wi-Fi networking is not available in this firmware build"),
                 Value::Null,
             ),
+            Command::LedGet => (true, None, led_status()),
+            Command::LedSet => self.set_led_levels(request.data.as_deref()),
             Command::OtaBegin => self.ota_begin(request.size),
             Command::OtaWrite => self.ota_write(request.data.as_deref()),
             Command::OtaAbort => self.ota_abort(),
@@ -1632,6 +1634,49 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .unwrap_or(0);
         store.set_resident_sequence(sequence);
         Ok(())
+    }
+
+    pub(crate) fn load_led_levels(&mut self) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        if let Ok(Some(levels)) = store.read_blob(&crate::storage::LED_NAMESPACE, &esp_nvs::Key::from_str("levels")) {
+            for (slot, level) in levels.iter().enumerate() {
+                crate::led::set_level(slot, *level);
+            }
+        }
+    }
+
+    fn set_led_levels(&mut self, data: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        let Some(config) = data.and_then(|data| serde_json::from_str::<Value>(data).ok()) else {
+            return (false, Some("invalid LED settings"), Value::Null);
+        };
+        let Some(entries) = config.as_object() else {
+            return (false, Some("invalid LED settings"), Value::Null);
+        };
+        let mut levels = crate::led::levels();
+        for (name, value) in entries {
+            let slot = crate::led::ACTIONS.iter().position(|action| action == name);
+            let level = value.as_u64().and_then(|level| u8::try_from(level).ok());
+            let (Some(slot), Some(level)) = (slot, level) else {
+                return (false, Some("invalid LED settings"), Value::Null);
+            };
+            levels[slot] = level;
+        }
+        for (slot, level) in levels.iter().enumerate() {
+            crate::led::set_level(slot, *level);
+        }
+        let Some(store) = self.store.as_mut() else {
+            return (false, Some("storage is not ready"), Value::Null);
+        };
+        let saved = crate::led::levels();
+        if store
+            .write_blob(&crate::storage::LED_NAMESPACE, &esp_nvs::Key::from_str("levels"), &saved)
+            .is_err()
+        {
+            return (false, Some("could not save the LED settings"), Value::Null);
+        }
+        (true, None, led_status())
     }
 
     fn radio_status(&mut self) -> Value {
@@ -3108,6 +3153,18 @@ fn random_u16(rng: &mut DeviceRng) -> u16 {
     u16::from_le_bytes(bytes)
 }
 
+fn led_status() -> Value {
+    let mut brightness = serde_json::Map::new();
+    for (name, level) in crate::led::ACTIONS.iter().zip(crate::led::levels()) {
+        brightness.insert((*name).into(), Value::from(level));
+    }
+    serde_json::json!({
+        "adjustable": crate::led::rgb_present(),
+        "default": crate::led_config::BRIGHTNESS,
+        "brightness": brightness
+    })
+}
+
 const fn chip_name() -> &'static str {
     #[cfg(feature = "chip-c3")]
     {
@@ -3148,7 +3205,14 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             }
             _ => {}
         }
+        let needs_entropy = !matches!(request.command(), Some(Command::Status | Command::OtaWrite));
+        if needs_entropy {
+            crate::wifi::wake_radio().await;
+        }
         let (ok, error, result) = self.dispatch(request).await;
+        if needs_entropy {
+            crate::wifi::rest_radio();
+        }
         if self.ota_active {
             crate::led::set_state(crate::led::UPDATING);
         } else if self.import_buffer.is_some() {
@@ -3201,6 +3265,10 @@ impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for SharedDevic
     }
 
     async fn ctap(&mut self, request: &[u8]) -> Vec<u8> {
-        self.shared.lock().await.ctap(request).await
+        let mut commands = self.shared.lock().await;
+        crate::wifi::wake_radio().await;
+        let response = commands.ctap(request).await;
+        crate::wifi::rest_radio();
+        response
     }
 }

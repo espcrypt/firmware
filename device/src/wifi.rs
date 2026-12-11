@@ -30,7 +30,8 @@ static ADDRESS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRAFFIC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 const MAX_TX_POWER: i8 = 34;
-const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_millis(1500);
 static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
 static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
 
@@ -55,6 +56,29 @@ pub fn address() -> String {
     }
     let [a, b, c, d] = ADDRESS.load(Ordering::Relaxed).to_be_bytes();
     alloc::format!("{a}.{b}.{c}.{d}")
+}
+
+static COMMAND_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub async fn wake_radio() {
+    COMMAND_RUNNING.store(true, Ordering::Relaxed);
+    if active() {
+        TRAFFIC.signal(());
+        Timer::after_millis(20).await;
+    }
+    #[cfg(feature = "chip-s3")]
+    if crate::ble::active() {
+        esp_wifi::ble::hold_awake(true);
+        Timer::after_millis(5).await;
+    }
+}
+
+pub fn rest_radio() {
+    COMMAND_RUNNING.store(false, Ordering::Relaxed);
+    #[cfg(feature = "chip-s3")]
+    if crate::ble::active() {
+        esp_wifi::ble::hold_awake(false);
+    }
 }
 
 pub fn init_radio(
@@ -147,6 +171,7 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 let _ = match next {
                     Either3::First(()) => Ok(()),
                     Either3::Second(()) => wifi.set_power_saving(PowerSaveMode::None),
+                    Either3::Third(()) if COMMAND_RUNNING.load(Ordering::Relaxed) => Ok(()),
                     Either3::Third(()) => wifi.set_power_saving(PowerSaveMode::Minimum),
                 };
             }
@@ -161,7 +186,13 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
             let _ = wifi.set_power_saving(PowerSaveMode::Minimum);
             let _ = wifi.set_max_tx_power(MAX_TX_POWER);
         }
-        match wifi.connect_async().await {
+        let connected = embassy_time::with_timeout(CONNECT_TIMEOUT, wifi.connect_async()).await;
+        let Ok(connected) = connected else {
+            let _ = wifi.stop_async().await;
+            Timer::after_secs(backoff).await;
+            continue;
+        };
+        match connected {
             // The connected state can lag behind: without a pause this loop
             // would spin and starve every other task until the watchdog
             // resets the espvault.
@@ -183,8 +214,10 @@ pub async fn config_up(stack: Stack<'static>) {
     }
 }
 
-pub async fn config_down(stack: Stack<'static>) {
-    while stack.is_config_up() {
+pub async fn address_lost(stack: Stack<'static>, address: embassy_net::Ipv4Address) {
+    while stack.is_link_up()
+        && stack.config_v4().is_some_and(|config| config.address.address() == address)
+    {
         Timer::after_secs(1).await;
     }
 }
@@ -199,11 +232,12 @@ async fn address_task(stack: Stack<'static>) {
     loop {
         config_up(stack).await;
         if let Some(config) = stack.config_v4() {
-            ADDRESS.store(u32::from_be_bytes(config.address.address().octets()), Ordering::Relaxed);
+            let address = config.address.address();
+            ADDRESS.store(u32::from_be_bytes(address.octets()), Ordering::Relaxed);
             CONNECTED.store(true, Ordering::Relaxed);
+            address_lost(stack, address).await;
+            CONNECTED.store(false, Ordering::Relaxed);
         }
-        config_down(stack).await;
-        CONNECTED.store(false, Ordering::Relaxed);
     }
 }
 

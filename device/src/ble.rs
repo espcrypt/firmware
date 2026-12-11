@@ -204,7 +204,7 @@ pub async fn ble_task(
             loop {
                 crate::crash::stage(crate::crash::Stage::BleAdvertise);
                 count(ADVERTISE);
-                let (interval_min, interval_max) = if fast { (30, 50) } else { (152, 171) };
+                let (interval_min, interval_max) = if fast { (30, 50) } else { (100, 120) };
                 let params = AdvertisementParameters {
                     interval_min: embassy_time::Duration::from_millis(interval_min),
                     interval_max: embassy_time::Duration::from_millis(interval_max),
@@ -249,7 +249,11 @@ pub async fn ble_task(
                 CONNECTED.store(true, Ordering::Relaxed);
                 INBOX.clear();
                 OUTBOX.clear();
+                #[cfg(feature = "chip-s3")]
+                esp_wifi::ble::set_sleep_allowed(false);
                 serve(&stack, &server, &conn, shared).await;
+                #[cfg(feature = "chip-s3")]
+                esp_wifi::ble::set_sleep_allowed(true);
                 INBOX.clear();
                 OUTBOX.clear();
                 CONNECTED.store(false, Ordering::Relaxed);
