@@ -26,6 +26,7 @@ static mut S2_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 128 * 1024]> =
 mod cbor;
 mod commands;
 mod crash;
+mod diag;
 #[cfg(all(
     feature = "passkey-store",
     any(feature = "chip-s2", feature = "chip-s3")
