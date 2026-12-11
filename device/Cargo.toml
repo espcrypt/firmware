@@ -12,10 +12,10 @@ default = []
 ssh = []
 passkey-store = ["ssh"]
 passkey-only = ["passkey-store"]
-chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
+chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
 chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:sha1", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
-chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "esp-wifi/wifi", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
-chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
+chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "dep:embassy-futures", "esp-wifi/wifi", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 
 [dependencies]
 log = "0.4"
@@ -52,10 +52,6 @@ embassy-net = { version = "=0.7.1", default-features = false, features = ["dhcpv
 static_cell = { version = "2", default-features = false, optional = true }
 net-time = { package = "embassy-time", version = "0.5.1", default-features = false, optional = true }
 embassy-sync = { version = "0.7", default-features = false }
-# Bluetooth LE: the same encrypted session as Wi-Fi, over a GATT service.
-trouble-host = { version = "=0.2.4", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool"], optional = true }
-bt-hci = { version = "0.3", default-features = false, optional = true }
-heapless08 = { package = "heapless", version = "0.8", default-features = false, optional = true }
 espcrypt-protocol = { path = "../protocol" }
 espcrypt-vault-core = { path = "../vault-core" }
 
