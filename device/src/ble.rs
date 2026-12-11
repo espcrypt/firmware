@@ -159,8 +159,7 @@ pub async fn ble_task(
     let mut adv = [0u8; 31];
     let mut scan = [0u8; 31];
     // 0xFFFF: no company; the payload is the espvault's device ID. It goes in
-    // the advertisement itself (exactly 31 bytes) and in the scan response, so
-    // a computer finds the espvault from either packet.
+    // the advertisement itself (exactly 31 bytes).
     let device = AdStructure::ManufacturerSpecificData {
         company_identifier: 0xffff,
         payload: &id,
@@ -175,12 +174,8 @@ pub async fn ble_task(
         })
         .unwrap_or(0);
     let name_bytes = &name.as_bytes()[..name.len().min(16)];
-    let device = AdStructure::ManufacturerSpecificData {
-        company_identifier: 0xffff,
-        payload: &id,
-    };
     let scan_len = AdStructure::encode_slice(
-        &[AdStructure::CompleteLocalName(name_bytes), device],
+        &[AdStructure::CompleteLocalName(name_bytes)],
         &mut scan[..],
     )
     .unwrap_or(0);

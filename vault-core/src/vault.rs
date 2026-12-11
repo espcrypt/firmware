@@ -25,6 +25,13 @@ pub trait VaultStorage {
     fn pin_failures(&mut self) -> Result<u8, StoreError>;
     fn set_pin_failures(&mut self, failures: u8) -> Result<(), StoreError>;
     fn import_backup(&mut self, blob: &[u8], revision: u32) -> Result<(), StoreError>;
+    fn accelerated_key(
+        &mut self,
+        _pin: &[u8],
+        _salt: &[u8; 16],
+    ) -> impl core::future::Future<Output = Option<[u8; 32]>> {
+        core::future::ready(None)
+    }
 }
 
 pub trait RandomSource {
@@ -170,7 +177,19 @@ impl Vault {
         }
         let mut salt = [0u8; SALT_BYTES];
         salt.copy_from_slice(&blob[..SALT_BYTES]);
-        let mut key = derive_key_async(pin, &salt).await;
+        let mut accelerated = store.accelerated_key(pin, &salt).await;
+        let usable = accelerated.is_some_and(|key| match open_container(&blob, &key) {
+            Ok(mut plaintext) => {
+                plaintext.zeroize();
+                true
+            }
+            Err(_) => false,
+        });
+        let mut key = match accelerated {
+            Some(key) if usable => key,
+            _ => derive_key_async(pin, &salt).await,
+        };
+        accelerated.zeroize();
         let opened = open_container(&blob, &key);
         let plaintext = match opened {
             Ok(value) => value,

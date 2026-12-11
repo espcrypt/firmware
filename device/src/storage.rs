@@ -50,6 +50,11 @@ pub struct PersistentStore<T: Platform> {
 }
 
 impl<T: Platform> VaultStorage for PersistentStore<T> {
+    #[cfg(feature = "chip-s3")]
+    async fn accelerated_key(&mut self, pin: &[u8], salt: &[u8; 16]) -> Option<[u8; 32]> {
+        crate::sha_hw::derive_key(pin, salt, espcrypt_vault_core::PBKDF2_ROUNDS).await
+    }
+
     fn sealed(&mut self) -> Result<Option<alloc::vec::Vec<u8>>, StoreError> {
         self.read_blob(&VAULT_NAMESPACE, &SEALED_KEY)
             .map_err(|_| StoreError::Flash)

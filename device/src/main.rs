@@ -48,6 +48,8 @@ mod fido_crypto;
 ))]
 mod resident;
 mod storage;
+#[cfg(feature = "chip-s3")]
+mod sha_hw;
 #[cfg(all(
     feature = "passkey-store",
     any(feature = "chip-s2", feature = "chip-s3")
@@ -262,9 +264,11 @@ async fn main(spawner: Spawner) {
     stack::paint();
     esp_println::println!("ESPCRYPT_BOOT:main");
     let peripherals =
-        esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::_160MHz));
+        esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     esp_println::println!("ESPCRYPT_BOOT:hal");
     let rng = Rng::new(peripherals.RNG);
+    #[cfg(feature = "chip-s3")]
+    core::mem::forget(esp_hal::sha::Sha::new(peripherals.SHA));
     let timers = TimerGroup::new(peripherals.TIMG0);
 
     #[cfg(feature = "chip-s2")]
