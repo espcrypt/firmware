@@ -2097,6 +2097,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "ssh": cfg!(feature = "ssh"),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
+            "diag": crate::diag::report(),
             "storage": storage
         })
     }
