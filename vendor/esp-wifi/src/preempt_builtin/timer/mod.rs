@@ -70,8 +70,6 @@ pub mod cpu_load {
 
     static TICKS: AtomicU32 = AtomicU32::new(0);
     static IDLE: AtomicU32 = AtomicU32::new(0);
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    static BUSY: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
     fn byte(address: u32) -> u8 {
         let word = unsafe { core::ptr::read_volatile((address & !3) as *const u32) };
@@ -86,17 +84,10 @@ pub mod cpu_load {
             && byte(pc - 1) == 0;
         if waiting {
             IDLE.fetch_add(1, Ordering::Relaxed);
-        } else {
-            let slot = NEXT.fetch_add(1, Ordering::Relaxed) as usize % BUSY.len();
-            BUSY[slot].store(pc, Ordering::Relaxed);
         }
     }
 
-    pub fn take() -> (u32, u32, [u32; 8]) {
-        (
-            IDLE.swap(0, Ordering::Relaxed),
-            TICKS.swap(0, Ordering::Relaxed),
-            core::array::from_fn(|i| BUSY[i].load(Ordering::Relaxed)),
-        )
+    pub fn take() -> (u32, u32) {
+        (IDLE.swap(0, Ordering::Relaxed), TICKS.swap(0, Ordering::Relaxed))
     }
 }
