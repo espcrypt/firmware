@@ -273,7 +273,7 @@ pub(crate) fn create_ble_config() -> esp_bt_controller_config_t {
         hci_tl_funcs: core::ptr::null_mut(),
         txant_dft: 0,
         rxant_dft: 0,
-        txpwr_dft: 9,
+        txpwr_dft: 8,
         cfg_mask: 1,
         scan_duplicate_mode: 0,
         scan_duplicate_type: 0,
