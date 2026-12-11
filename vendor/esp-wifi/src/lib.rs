@@ -136,6 +136,8 @@ mod compat;
 
 #[cfg(feature = "builtin-scheduler")]
 mod preempt_builtin;
+#[cfg(all(xtensa, feature = "builtin-scheduler"))]
+pub use preempt_builtin::cpu_load;
 
 pub mod preempt;
 
