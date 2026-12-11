@@ -261,8 +261,8 @@ pub(crate) fn create_ble_config() -> esp_bt_controller_config_t {
         controller_task_run_cpu: 0,
         bluetooth_mode: 1,
         ble_max_act: 10,
-        sleep_mode: 0,
-        sleep_clock: 0,
+        sleep_mode: 1,
+        sleep_clock: 1,
         ble_st_acl_tx_buf_nb: 0,
         ble_hw_cca_check: 0,
         ble_adv_dup_filt_max: 30,
@@ -414,13 +414,9 @@ pub(crate) unsafe extern "C" fn coex_core_ble_conn_dyn_prio_get(
     0
 }
 
-pub(crate) unsafe extern "C" fn esp_hw_power_down() {
-    todo!();
-}
+pub(crate) unsafe extern "C" fn esp_hw_power_down() {}
 
-pub(crate) unsafe extern "C" fn esp_hw_power_up() {
-    todo!();
-}
+pub(crate) unsafe extern "C" fn esp_hw_power_up() {}
 
 pub(crate) unsafe extern "C" fn ets_backup_dma_copy(
     _reg: u32,
@@ -428,5 +424,4 @@ pub(crate) unsafe extern "C" fn ets_backup_dma_copy(
     _num: u32,
     _to_rem: i32,
 ) {
-    todo!();
 }
