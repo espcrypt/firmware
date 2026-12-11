@@ -31,11 +31,11 @@ fn chip_temperature() -> Option<f32> {
 pub fn report() -> Value {
     #[cfg(feature = "chip-s3")]
     {
-        let (idle, ticks, busy) = esp_wifi::cpu_load::take();
+        let (idle, ticks) = esp_wifi::cpu_load::take();
         serde_json::json!({
             "chipTemp": chip_temperature(),
             "cpuIdlePercent": (ticks > 0).then(|| idle * 100 / ticks),
-            "busyPc": busy.map(|pc| alloc::format!("{pc:#010x}")),
+            "bleSleeps": esp_wifi::ble::modem_sleeps(),
         })
     }
     #[cfg(not(feature = "chip-s3"))]
