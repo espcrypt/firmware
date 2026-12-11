@@ -24,43 +24,8 @@ use zeroize::Zeroize;
 use crate::storage::PersistentStore;
 
 const RADIO_WIFI_MIRROR: u32 = 1 << 1;
-/// Bluetooth LE for paired computers (vaults over Bluetooth).
-const RADIO_BLE: u32 = 1 << 2;
-const RADIO_FLAGS: u32 = RADIO_WIFI_MIRROR | RADIO_BLE;
+const RADIO_FLAGS: u32 = RADIO_WIFI_MIRROR;
 const WIFI_SAFE_MODE_BOOTS: u8 = 3;
-
-fn ble_active() -> bool {
-    #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
-    {
-        crate::ble::active()
-    }
-    #[cfg(not(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")))]
-    {
-        false
-    }
-}
-
-fn ble_connected() -> bool {
-    #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
-    {
-        crate::ble::connected()
-    }
-    #[cfg(not(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")))]
-    {
-        false
-    }
-}
-
-fn ble_stats() -> [u32; 12] {
-    #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
-    {
-        crate::ble::stats()
-    }
-    #[cfg(not(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")))]
-    {
-        [0; 12]
-    }
-}
 
 fn device_identifier() -> String {
     let mac = esp_hal::efuse::Efuse::mac_address();
@@ -298,28 +263,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .unwrap_or_default();
         Some((ssid, password, name, device_identifier()))
     }
-
-    /// Bluetooth: on when switched on, a computer is paired, and Wi-Fi is not
-    /// in use (the radio does one of them at a time). Name and device ID.
-    pub(crate) fn ble_settings(&mut self) -> Option<(String, String)> {
-        let name = self
-            .radio_status()
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("espcrypt")
-            .into();
-        let store = self.store.as_mut()?;
-        let flags = store
-            .read_u32(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("flags"))
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        if flags & RADIO_BLE == 0 {
-            return None;
-        }
-        Some((name, device_identifier()))
-    }
-
 
     pub(crate) fn radio_permitted(&mut self) -> bool {
         let Some(store) = self.store.as_mut() else {
@@ -1748,11 +1691,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         serde_json::json!({
             "supported": true,
             "name": name,
-            "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0, "ble": flags & RADIO_BLE != 0 },
-            "bleSupported": cfg!(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")),
-            "bleActive": ble_active(),
-            "bleConnected": ble_connected(),
-            "bleStats": ble_stats(),
+            "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0 },
             "ssid": ssid,
             "wifiConnected": crate::wifi::connected(),
             "wifiActive": crate::wifi::active(),
@@ -1805,13 +1744,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .and_then(Value::as_bool)
         {
             flags = if enabled { flags | RADIO_WIFI_MIRROR } else { flags & !RADIO_WIFI_MIRROR };
-        }
-        if let Some(enabled) = config
-            .get("features")
-            .and_then(|v| v.get("ble"))
-            .and_then(Value::as_bool)
-        {
-            flags = if enabled { flags | RADIO_BLE } else { flags & !RADIO_BLE };
         }
         let ssid = config
             .get("ssid")
