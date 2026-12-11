@@ -48,6 +48,8 @@ pub(crate) fn disable_timebase() {
 
 extern "C" fn timer_tick_handler(_context: &mut TrapFrame) {
     clear_timer_interrupt();
+    #[cfg(xtensa)]
+    cpu_load::sample(_context.PC);
 
     // `task_switch` must be called on a single interrupt priority level only.
     // Because on ESP32 the software interrupt is triggered at priority 3 but
@@ -59,5 +61,42 @@ extern "C" fn timer_tick_handler(_context: &mut TrapFrame) {
         } else {
             super::task_switch(_context);
         }
+    }
+}
+
+#[cfg(xtensa)]
+pub mod cpu_load {
+    use portable_atomic::{AtomicU32, Ordering};
+
+    static TICKS: AtomicU32 = AtomicU32::new(0);
+    static IDLE: AtomicU32 = AtomicU32::new(0);
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    static BUSY: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+    fn byte(address: u32) -> u8 {
+        let word = unsafe { core::ptr::read_volatile((address & !3) as *const u32) };
+        (word >> ((address & 3) * 8)) as u8
+    }
+
+    pub(super) fn sample(pc: u32) {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+        let waiting = (0x4000_0000..0x4400_0000).contains(&pc)
+            && byte(pc - 3) == 0
+            && byte(pc - 2) & 0xf0 == 0x70
+            && byte(pc - 1) == 0;
+        if waiting {
+            IDLE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let slot = NEXT.fetch_add(1, Ordering::Relaxed) as usize % BUSY.len();
+            BUSY[slot].store(pc, Ordering::Relaxed);
+        }
+    }
+
+    pub fn take() -> (u32, u32, [u32; 8]) {
+        (
+            IDLE.swap(0, Ordering::Relaxed),
+            TICKS.swap(0, Ordering::Relaxed),
+            core::array::from_fn(|i| BUSY[i].load(Ordering::Relaxed)),
+        )
     }
 }
