@@ -48,7 +48,7 @@ mod fido_crypto;
 ))]
 mod resident;
 mod storage;
-#[cfg(feature = "chip-s3")]
+#[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 mod sha_hw;
 #[cfg(all(
     feature = "passkey-store",
@@ -86,11 +86,10 @@ mod wifi;
 mod mdns;
 mod remote;
 #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
-mod ble;
 
 /// How much of the stack was never used, for `status`. The stack is shared by
 /// every task: running past its end silently corrupts what is stored below
-/// it, so this shows how close a request (over Bluetooth, say) came to that.
+/// it, so this shows how close a request came to that.
 pub mod stack {
     const PATTERN: u32 = 0xA5A5_A5A5;
 
@@ -203,21 +202,13 @@ async fn watchdog_task(
     }
 }
 
-/// What the radio does: Wi-Fi (mirror and vaults over the network) or
-/// Bluetooth LE (vaults for paired computers). One at a time.
-enum RadioMode {
-    Wifi((alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String)),
-    Ble(alloc::string::String, alloc::string::String),
-}
-
 #[embassy_executor::task]
 async fn radio_task(
     spawner: Spawner,
     timer_group: esp_hal::peripherals::TIMG1<'static>,
     wifi_radio: esp_hal::peripherals::WIFI<'static>,
     rng: Rng,
-    mode: RadioMode,
-    bt: esp_hal::peripherals::BT<'static>,
+    wifi_settings: (alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String),
     shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
 ) {
     embassy_time::Timer::after_secs(3).await;
@@ -226,33 +217,22 @@ async fn radio_task(
     let Some(radio) = wifi::init_radio(TimerGroup::new(timer_group).timer0, rng) else {
         return;
     };
-    match mode {
-    RadioMode::Ble(name, device_id) => {
-        let _ = wifi_radio;
-        crash::stage(crash::Stage::Wifi);
-        let started = spawner.spawn(ble::ble_task(radio, bt, name, device_id, shared_commands)).is_ok();
-        esp_println::println!("ESPCRYPT_BOOT:ble-{}", if started { "on" } else { "failed" });
-    }
-    RadioMode::Wifi(wifi_settings) => {
-        let _ = bt;
-        let (ssid, password, name, device_id) = wifi_settings;
-        crash::stage(crash::Stage::Wifi);
-        let started = wifi::start(
-            &spawner,
-            radio,
-            rng,
-            wifi_radio,
-            wifi::Settings {
-                ssid,
-                password,
-                name,
-                device_id,
-            },
-            shared_commands,
-        );
-        esp_println::println!("ESPCRYPT_BOOT:wifi-{}", if started { "on" } else { "failed" });
-    }
-    }
+    let (ssid, password, name, device_id) = wifi_settings;
+    crash::stage(crash::Stage::Wifi);
+    let started = wifi::start(
+        &spawner,
+        radio,
+        rng,
+        wifi_radio,
+        wifi::Settings {
+            ssid,
+            password,
+            name,
+            device_id,
+        },
+        shared_commands,
+    );
+    esp_println::println!("ESPCRYPT_BOOT:wifi-{}", if started { "on" } else { "failed" });
     embassy_time::Timer::after_secs(60).await;
     shared_commands.lock().await.reset_wifi_boots();
     crash::stop_radio_log();
@@ -267,7 +247,7 @@ async fn main(spawner: Spawner) {
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     esp_println::println!("ESPCRYPT_BOOT:hal");
     let rng = Rng::new(peripherals.RNG);
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     core::mem::forget(esp_hal::sha::Sha::new(peripherals.SHA));
     let timers = TimerGroup::new(peripherals.TIMG0);
 
@@ -285,7 +265,7 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "chip-s3")]
     {
         // 128 KB rather than 160: the rest goes to the stack, which a request
-        // over Bluetooth needs most of (about 55 KB of the 73 KB it had).
+        // a request needs most of (about 55 KB of the 73 KB it had).
         esp_alloc::heap_allocator!(size: 128 * 1024);
         unsafe {
             esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
@@ -338,11 +318,7 @@ async fn main(spawner: Spawner) {
         esp_println::println!("ESPCRYPT_BOOT:passkey-store-init-failed");
     }
     let passkey_ready = commands.passkey_ready();
-    let radio_mode = match commands.wifi_settings() {
-        Some(wifi) => Some(RadioMode::Wifi(wifi)),
-        None => commands.ble_settings().map(|(name, id)| RadioMode::Ble(name, id)),
-    };
-    let radio_mode = radio_mode.filter(|_| commands.radio_permitted());
+    let radio_mode = commands.wifi_settings().filter(|_| commands.radio_permitted());
     let shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage> =
         SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
     #[cfg(all(
@@ -360,7 +336,6 @@ async fn main(spawner: Spawner) {
                 peripherals.WIFI,
                 rng,
                 radio_mode,
-                peripherals.BT,
                 shared_commands,
             ))
             .unwrap();
