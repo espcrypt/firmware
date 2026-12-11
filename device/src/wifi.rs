@@ -2,11 +2,13 @@ use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either3, select3};
 use embassy_net::{
     Runner, Stack, StackResources,
     tcp::TcpSocket,
     udp::{PacketMetadata, UdpSocket},
 };
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_time::{Duration, Timer};
 use esp_hal::rng::Rng;
 use esp_wifi::{
@@ -26,6 +28,9 @@ type Shared = SharedDeviceCommands<esp_storage::FlashStorage>;
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 static ADDRESS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRAFFIC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+const MAX_TX_POWER: i8 = 34;
+const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_secs(3);
 static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
 static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
 
@@ -97,6 +102,20 @@ pub fn start(
     spawned
 }
 
+struct Traffic<R>(R);
+
+impl<R: embedded_io_async::Read> embedded_io_async::ErrorType for Traffic<R> {
+    type Error = R::Error;
+}
+
+impl<R: embedded_io_async::Read> embedded_io_async::Read for Traffic<R> {
+    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Self::Error> {
+        let count = self.0.read(buffer).await?;
+        TRAFFIC.signal(());
+        Ok(count)
+    }
+}
+
 #[embassy_executor::task]
 async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password: String) {
     let auth_method = if password.is_empty() {
@@ -118,7 +137,19 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
     let mut backoff = 2u64;
     loop {
         if esp_wifi::wifi::sta_state() == WifiState::StaConnected {
-            wifi.wait_for_event(WifiEvent::StaDisconnected).await;
+            while esp_wifi::wifi::sta_state() == WifiState::StaConnected {
+                let next = select3(
+                    wifi.wait_for_event(WifiEvent::StaDisconnected),
+                    TRAFFIC.wait(),
+                    Timer::after(AWAKE_AFTER_TRAFFIC),
+                )
+                .await;
+                let _ = match next {
+                    Either3::First(()) => Ok(()),
+                    Either3::Second(()) => wifi.set_power_saving(PowerSaveMode::None),
+                    Either3::Third(()) => wifi.set_power_saving(PowerSaveMode::Minimum),
+                };
+            }
             CONNECTED.store(false, Ordering::Relaxed);
             Timer::after_secs(1).await;
         }
@@ -127,11 +158,8 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 Timer::after_secs(backoff).await;
                 continue;
             }
-            // The radio's default (modem sleep) wakes only at the router's
-            // beacons, so every packet to the espvault waited for one: about
-            // 100 to 300 ms per request. Bluetooth is never on together with
-            // Wi-Fi, which is the one case that needs modem sleep.
-            let _ = wifi.set_power_saving(PowerSaveMode::None);
+            let _ = wifi.set_power_saving(PowerSaveMode::Minimum);
+            let _ = wifi.set_max_tx_power(MAX_TX_POWER);
         }
         match wifi.connect_async().await {
             // The connected state can lag behind: without a pause this loop
@@ -149,6 +177,18 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
     }
 }
 
+pub async fn config_up(stack: Stack<'static>) {
+    while !stack.is_config_up() {
+        Timer::after_millis(250).await;
+    }
+}
+
+pub async fn config_down(stack: Stack<'static>) {
+    while stack.is_config_up() {
+        Timer::after_secs(1).await;
+    }
+}
+
 #[embassy_executor::task]
 async fn net_task(mut runner: Runner<'static, WifiDevice<'static>>) {
     runner.run().await
@@ -157,12 +197,12 @@ async fn net_task(mut runner: Runner<'static, WifiDevice<'static>>) {
 #[embassy_executor::task]
 async fn address_task(stack: Stack<'static>) {
     loop {
-        stack.wait_config_up().await;
+        config_up(stack).await;
         if let Some(config) = stack.config_v4() {
             ADDRESS.store(u32::from_be_bytes(config.address.address().octets()), Ordering::Relaxed);
             CONNECTED.store(true, Ordering::Relaxed);
         }
-        stack.wait_config_down().await;
+        config_down(stack).await;
         CONNECTED.store(false, Ordering::Relaxed);
     }
 }
@@ -201,7 +241,7 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
         "firmware": if cfg!(feature = "passkey-store") { "espcrypt" } else { "espcrypt lite" },
     }))
     .unwrap_or_default();
-    stack.wait_config_up().await;
+    config_up(stack).await;
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
     if socket.bind(PORT).is_err() {
         return;
@@ -229,7 +269,7 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
     let mut rx = [0u8; 4096];
     let mut tx = [0u8; 4096];
     loop {
-        stack.wait_config_up().await;
+        config_up(stack).await;
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
         // A gone peer shows within ~a minute: a probe every 10 s, and the
         // socket gives up when nothing comes back before the time-out.
@@ -239,8 +279,10 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
             Timer::after_millis(500).await;
             continue;
         }
+        TRAFFIC.signal(());
         {
-            let (mut reader, mut writer) = socket.split();
+            let (reader, mut writer) = socket.split();
+            let mut reader = Traffic(reader);
             alloc::boxed::Box::pin(crate::remote::serve(
                 shared,
                 &mut reader,
