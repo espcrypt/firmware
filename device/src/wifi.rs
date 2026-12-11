@@ -66,19 +66,10 @@ pub async fn wake_radio() {
         TRAFFIC.signal(());
         Timer::after_millis(20).await;
     }
-    #[cfg(feature = "chip-s3")]
-    if crate::ble::active() {
-        esp_wifi::ble::hold_awake(true);
-        Timer::after_millis(5).await;
-    }
 }
 
 pub fn rest_radio() {
     COMMAND_RUNNING.store(false, Ordering::Relaxed);
-    #[cfg(feature = "chip-s3")]
-    if crate::ble::active() {
-        esp_wifi::ble::hold_awake(false);
-    }
 }
 
 pub fn init_radio(
