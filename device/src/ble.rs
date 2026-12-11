@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bt_hci::cmd::le::{LeConnUpdate, LeReadLocalSupportedFeatures, LeSetDataLength, LeSetPhy};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync, ExternalController};
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, pipe::Pipe};
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
 use trouble_host::att::{AttClient, AttReq};
@@ -200,14 +200,14 @@ pub async fn ble_task(
             }
         },
         async {
+            let mut fast = true;
             loop {
                 crate::crash::stage(crate::crash::Stage::BleAdvertise);
                 count(ADVERTISE);
-                // Every 30 to 50 ms instead of 160 ms: the computer sees the
-                // espvault, and can connect to it, sooner.
+                let (interval_min, interval_max) = if fast { (30, 50) } else { (152, 171) };
                 let params = AdvertisementParameters {
-                    interval_min: embassy_time::Duration::from_millis(30),
-                    interval_max: embassy_time::Duration::from_millis(50),
+                    interval_min: embassy_time::Duration::from_millis(interval_min),
+                    interval_max: embassy_time::Duration::from_millis(interval_max),
                     ..Default::default()
                 };
                 let Ok(advertiser) = peripheral
@@ -224,7 +224,18 @@ pub async fn ble_task(
                     embassy_time::Timer::after_secs(1).await;
                     continue;
                 };
-                let Ok(conn) = advertiser.accept().await else {
+                let accepted = if fast {
+                    match select(advertiser.accept(), embassy_time::Timer::after_secs(30)).await {
+                        Either::First(accepted) => accepted,
+                        Either::Second(()) => {
+                            fast = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    advertiser.accept().await
+                };
+                let Ok(conn) = accepted else {
                     count(ACCEPT_FAILED);
                     embassy_time::Timer::after_millis(200).await;
                     continue;
@@ -242,6 +253,7 @@ pub async fn ble_task(
                 INBOX.clear();
                 OUTBOX.clear();
                 CONNECTED.store(false, Ordering::Relaxed);
+                fast = true;
             }
         },
     )
