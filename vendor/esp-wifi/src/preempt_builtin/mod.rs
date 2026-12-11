@@ -2,6 +2,8 @@
 #[cfg_attr(target_arch = "xtensa", path = "preempt_xtensa.rs")]
 mod arch_specific;
 pub mod timer;
+#[cfg(xtensa)]
+pub use timer::cpu_load;
 
 use core::{ffi::c_void, mem::MaybeUninit};
 
