@@ -5,6 +5,9 @@
 #[cfg(any(esp32, esp32c3, esp32s3))]
 pub(crate) mod btdm;
 
+#[cfg(esp32s3)]
+pub use btdm::modem_sleeps;
+
 #[cfg(any(esp32c2, esp32c6, esp32h2))]
 pub(crate) mod npl;
 
