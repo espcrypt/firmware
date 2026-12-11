@@ -288,46 +288,137 @@ unsafe extern "C" fn rand() -> i32 {
     unsafe { crate::common_adapter::random() as i32 }
 }
 
-#[ram]
-unsafe extern "C" fn btdm_lpcycles_2_hus(_cycles: u32, _error_corr: u32) -> u32 {
-    todo!();
-}
+const LPCYCLE_FRACT: u32 = 19;
+const LPCYCLE_US: u64 = 2 << LPCYCLE_FRACT;
+const MIN_SLEEP_HALF_SLOTS: i32 = 24;
+const WAKE_UP_DELAY_HALF_SLOTS: i32 = 8;
 
 #[ram]
-unsafe extern "C" fn btdm_hus_2_lpcycles(us: u32) -> u32 {
-    const RTC_CLK_CAL_FRACT: u32 = 19;
-    let g_btdm_lpcycle_us_frac = RTC_CLK_CAL_FRACT;
-    let g_btdm_lpcycle_us = 2 << (g_btdm_lpcycle_us_frac);
-
-    // Converts a duration in half us into a number of low power clock cycles.
-    let cycles: u64 = (us as u64) << (g_btdm_lpcycle_us_frac as u64 / g_btdm_lpcycle_us as u64);
-    trace!("btdm_hus_2_lpcycles {} {}", us, cycles);
-
-    cycles as u32
+unsafe extern "C" fn btdm_lpcycles_2_hus(cycles: u32, error_corr: u32) -> u32 {
+    let error_corr = error_corr as *mut u32;
+    let mut carry = if error_corr.is_null() {
+        0
+    } else {
+        u64::from(unsafe { error_corr.read() })
+    };
+    carry += LPCYCLE_US * u64::from(cycles) * 2;
+    let half_us = carry >> LPCYCLE_FRACT;
+    if !error_corr.is_null() {
+        unsafe { error_corr.write((carry - (half_us << LPCYCLE_FRACT)) as u32) };
+    }
+    half_us as u32
 }
 
-unsafe extern "C" fn btdm_sleep_check_duration(_slot_cnt: i32) -> i32 {
-    todo!();
+#[ram]
+unsafe extern "C" fn btdm_hus_2_lpcycles(half_us: u32) -> u32 {
+    (((u64::from(half_us) << LPCYCLE_FRACT) / LPCYCLE_US) >> 1) as u32
 }
 
-unsafe extern "C" fn btdm_sleep_enter_phase1(_lpcycles: i32) {
-    todo!();
+#[ram]
+unsafe extern "C" fn btdm_sleep_check_duration(half_slots: i32) -> i32 {
+    let half_slots = half_slots as *mut i32;
+    unsafe {
+        if half_slots.read() < MIN_SLEEP_HALF_SLOTS {
+            return 0;
+        }
+        half_slots.write(half_slots.read() - WAKE_UP_DELAY_HALF_SLOTS);
+    }
+    1
+}
+
+unsafe extern "C" fn btdm_sleep_enter_phase1(_lpcycles: i32) {}
+
+#[cfg(esp32s3)]
+mod modem_sleep {
+    use portable_atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+    const SIGNAL_WAKE_UP: i32 = 0;
+    const SOURCE_HCI: usize = 0;
+
+    static PHY_ON: AtomicBool = AtomicBool::new(true);
+    static AWAKE: AtomicUsize = AtomicUsize::new(0);
+    pub static SLEEPS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" {
+        fn btdm_controller_enable_sleep(enable: bool);
+        fn btdm_power_state_active() -> bool;
+        fn btdm_wakeup_request();
+        fn btdm_in_wakeup_requesting_set(requesting: bool);
+        fn btdm_sleep_clock_sync() -> bool;
+        fn btdm_vnd_offload_task_register(
+            signal: i32,
+            handler: unsafe extern "C" fn(usize),
+        ) -> i32;
+        fn r_btdm_vnd_offload_post(signal: i32, parameter: usize) -> i32;
+    }
+
+    pub fn enable() {
+        let awake = unsafe { crate::common_adapter::semphr_create(1, 0) };
+        AWAKE.store(awake as usize, Ordering::Release);
+        unsafe {
+            btdm_vnd_offload_task_register(SIGNAL_WAKE_UP, wake_up);
+            btdm_controller_enable_sleep(true);
+        }
+    }
+
+    unsafe extern "C" fn wake_up(source: usize) {
+        if source == SOURCE_HCI {
+            unsafe {
+                btdm_wakeup_request();
+                crate::common_adapter::semphr_give(AWAKE.load(Ordering::Acquire) as *mut _);
+            }
+        }
+    }
+
+    pub fn request_wake_up() {
+        unsafe {
+            btdm_in_wakeup_requesting_set(true);
+            if !btdm_power_state_active() {
+                r_btdm_vnd_offload_post(SIGNAL_WAKE_UP, SOURCE_HCI);
+                crate::common_adapter::semphr_take(
+                    AWAKE.load(Ordering::Acquire) as *mut _,
+                    crate::compat::common::OSI_FUNCS_TIME_BLOCKING,
+                );
+            }
+        }
+    }
+
+    pub fn allow_sleep() {
+        unsafe { btdm_in_wakeup_requesting_set(false) };
+    }
+
+    pub fn enter() {
+        if PHY_ON.swap(false, Ordering::AcqRel) {
+            SLEEPS.fetch_add(1, Ordering::Relaxed);
+            unsafe { crate::common_adapter::chip_specific::phy_disable() };
+        }
+    }
+
+    pub fn exit() {
+        if !PHY_ON.swap(true, Ordering::AcqRel) {
+            unsafe { crate::common_adapter::chip_specific::phy_enable() };
+        }
+        while unsafe { btdm_sleep_clock_sync() } {}
+    }
+}
+
+#[cfg(esp32s3)]
+pub fn modem_sleeps() -> u32 {
+    modem_sleep::SLEEPS.load(Ordering::Relaxed)
 }
 
 unsafe extern "C" fn btdm_sleep_enter_phase2() {
-    todo!();
+    #[cfg(esp32s3)]
+    modem_sleep::enter();
 }
 
-unsafe extern "C" fn btdm_sleep_exit_phase1() {
-    todo!();
-}
+unsafe extern "C" fn btdm_sleep_exit_phase1() {}
 
-unsafe extern "C" fn btdm_sleep_exit_phase2() {
-    todo!();
-}
+unsafe extern "C" fn btdm_sleep_exit_phase2() {}
 
 unsafe extern "C" fn btdm_sleep_exit_phase3() {
-    todo!();
+    #[cfg(esp32s3)]
+    modem_sleep::exit();
 }
 
 unsafe extern "C" fn coex_schm_status_bit_set(_typ: i32, status: i32) {
@@ -486,6 +577,9 @@ pub(crate) fn ble_init() {
         #[cfg(coex)]
         coex_enable();
 
+        #[cfg(esp32s3)]
+        modem_sleep::enable();
+
         btdm_controller_enable(esp_bt_mode_t_ESP_BT_MODE_BLE);
         espcrypt_ble_step(7);
 
@@ -528,7 +622,13 @@ pub fn send_hci(data: &[u8]) {
                     ble_os_adapter_chip_specific::BTDM_ASYNC_WAKEUP_REQ_HCI,
                 );
 
+                #[cfg(esp32s3)]
+                modem_sleep::request_wake_up();
+
                 API_vhci_host_send_packet(packet.as_ptr(), packet.len() as u16);
+
+                #[cfg(esp32s3)]
+                modem_sleep::allow_sleep();
 
                 #[cfg(all(esp32, coex))]
                 ble_os_adapter_chip_specific::async_wakeup_request_end(
