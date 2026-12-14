@@ -52,6 +52,11 @@ pub struct PersistentStore<T: Platform> {
 impl<T: Platform> VaultStorage for PersistentStore<T> {
     #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     async fn accelerated_key(&mut self, pin: &[u8], salt: &[u8; 16]) -> Option<[u8; 32]> {
+        const TRIAL_ROUNDS: u32 = 200;
+        let trial = crate::sha_hw::derive_key(pin, salt, TRIAL_ROUNDS).await?;
+        if trial != espcrypt_vault_core::derive_key_rounds_async(pin, salt, TRIAL_ROUNDS).await {
+            return None;
+        }
         crate::sha_hw::derive_key(pin, salt, espcrypt_vault_core::PBKDF2_ROUNDS).await
     }
 

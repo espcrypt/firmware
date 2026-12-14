@@ -197,7 +197,7 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
         }
         // Passwords type without a clock; one-time codes need the time the app
         // sets over USB.
-        let generated = shared.lock().await.totp_for_trigger(count, last_hold_ms, now());
+        let generated = crate::commands::lock_shared(shared).await.totp_for_trigger(count, last_hold_ms, now());
         match generated {
             Ok(code) => {
                 note_trigger(count, last_hold_ms, TRIGGER_TYPED);

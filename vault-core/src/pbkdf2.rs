@@ -10,6 +10,10 @@ pub const PBKDF2_ROUNDS: u32 = 200_000;
 const YIELD_EVERY: u32 = 128;
 
 pub async fn derive_key_async(pin: &[u8], salt: &[u8; 16]) -> [u8; 32] {
+    derive_key_rounds_async(pin, salt, PBKDF2_ROUNDS).await
+}
+
+pub async fn derive_key_rounds_async(pin: &[u8], salt: &[u8; 16], rounds: u32) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if pin.len() > key_block.len() {
         key_block[..32].copy_from_slice(&Sha256::digest(pin));
@@ -34,7 +38,7 @@ pub async fn derive_key_async(pin: &[u8], salt: &[u8; 16]) -> [u8; 32] {
     let mut u = hmac_from_bases(&inner_base, &outer_base, &first);
     let mut result = u;
 
-    for round in 1..PBKDF2_ROUNDS {
+    for round in 1..rounds {
         u = hmac_from_bases(&inner_base, &outer_base, &u);
         for i in 0..32 {
             result[i] ^= u[i];

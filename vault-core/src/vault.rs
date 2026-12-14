@@ -67,6 +67,29 @@ impl From<ContainerError> for VaultError {
     }
 }
 
+async fn unlock_key<S: VaultStorage>(
+    store: &mut S,
+    blob: &[u8],
+    pin: &[u8],
+    salt: &[u8; SALT_BYTES],
+) -> [u8; 32] {
+    let Some(mut first) = store.accelerated_key(pin, salt).await else {
+        return derive_key_async(pin, salt).await;
+    };
+    if let Ok(mut plaintext) = open_container(blob, &first) {
+        plaintext.zeroize();
+        return first;
+    }
+    let mut second = store.accelerated_key(pin, salt).await;
+    let repeated = second == Some(first);
+    second.zeroize();
+    if repeated {
+        return first;
+    }
+    first.zeroize();
+    derive_key_async(pin, salt).await
+}
+
 pub struct Vault {
     key: [u8; 32],
     salt: [u8; SALT_BYTES],
@@ -177,19 +200,7 @@ impl Vault {
         }
         let mut salt = [0u8; SALT_BYTES];
         salt.copy_from_slice(&blob[..SALT_BYTES]);
-        let mut accelerated = store.accelerated_key(pin, &salt).await;
-        let usable = accelerated.is_some_and(|key| match open_container(&blob, &key) {
-            Ok(mut plaintext) => {
-                plaintext.zeroize();
-                true
-            }
-            Err(_) => false,
-        });
-        let mut key = match accelerated {
-            Some(key) if usable => key,
-            _ => derive_key_async(pin, &salt).await,
-        };
-        accelerated.zeroize();
+        let mut key = unlock_key(store, &blob, pin, &salt).await;
         let opened = open_container(&blob, &key);
         let plaintext = match opened {
             Ok(value) => value,

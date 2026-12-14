@@ -3,7 +3,7 @@ use core::{convert::Infallible, fmt::Write as _};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use embassy_time::Timer;
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::{Mutex, MutexGuard}};
 use embedded_storage::{ReadStorage, Storage as FlashWrite};
 use esp_bootloader_esp_idf::{ota_updater::OtaUpdater, partitions::PARTITION_TABLE_MAX_LEN};
 use esp_hal::gpio::Input;
@@ -109,6 +109,20 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
 }
 
 pub type SharedDeviceCommands<T> = Mutex<CriticalSectionRawMutex, DeviceCommands<T>>;
+
+const LOCK_RETRY_MILLIS: u64 = 5;
+const MAX_OBJECTS: usize = 32;
+
+pub async fn lock_shared<T: esp_nvs::platform::Platform>(
+    shared: &SharedDeviceCommands<T>,
+) -> MutexGuard<'_, CriticalSectionRawMutex, DeviceCommands<T>> {
+    loop {
+        if let Ok(guard) = shared.try_lock() {
+            return guard;
+        }
+        Timer::after_millis(LOCK_RETRY_MILLIS).await;
+    }
+}
 
 pub struct SharedDeviceHandler<'a, T: esp_nvs::platform::Platform> {
     shared: &'a SharedDeviceCommands<T>,
@@ -2006,7 +2020,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "partitionBytes": crate::storage::nvs_size(),
             "containerBytes": container_bytes,
             "maxContainerBytes": espcrypt_vault_core::MAX_CONTAINER_BYTES,
-            "maxObjects": 16,
+            "maxObjects": MAX_OBJECTS,
             "maxObjectBytes": 4096,
             "objects": self.vault.objects_json().map(espcrypt_vault_core::count_objects).unwrap_or(0)
         });
@@ -2145,10 +2159,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some(rows) = objects.as_array_mut() else {
             return (false, Some("locked"), Value::Null);
         };
-        if rows.len() >= 16 {
+        if rows.len() >= MAX_OBJECTS {
             return (
                 false,
-                Some("maximum number of keyfiles reached"),
+                Some("all storage places are in use; delete an item first"),
                 Value::Null,
             );
         }
@@ -2260,7 +2274,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some(rows) = objects.as_array_mut() else {
             return (false, Some("locked"), Value::Null);
         };
-        if rows.len() >= 16 {
+        if rows.len() >= MAX_OBJECTS {
             return (false, Some("maximum number of keys reached"), Value::Null);
         }
         let mut used = [false; 256];
@@ -3137,12 +3151,12 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             }
             _ => {}
         }
-        let needs_entropy = !matches!(request.command(), Some(Command::Status | Command::OtaWrite));
-        if needs_entropy {
-            crate::wifi::wake_radio().await;
+        let working = request.command() != Some(Command::Status);
+        if working {
+            crate::wifi::wake_radio(request.command() != Some(Command::OtaWrite)).await;
         }
         let (ok, error, result) = self.dispatch(request).await;
-        if needs_entropy {
+        if working {
             crate::wifi::rest_radio();
         }
         if self.ota_active {
@@ -3171,7 +3185,7 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for SharedDeviceHa
     type Error = Infallible;
 
     async fn handle(&mut self, request: &[u8]) -> Result<FixedVec<u8, 12_288>, Self::Error> {
-        self.shared.lock().await.handle(request).await
+        lock_shared(self.shared).await.handle(request).await
     }
 
     fn too_large(&mut self) -> Result<FixedVec<u8, 12_288>, Self::Error> {
@@ -3179,7 +3193,7 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for SharedDeviceHa
     }
 
     async fn after_response(&mut self) {
-        self.shared.lock().await.after_response().await;
+        lock_shared(self.shared).await.after_response().await;
     }
 }
 
@@ -3197,8 +3211,8 @@ impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for SharedDevic
     }
 
     async fn ctap(&mut self, request: &[u8]) -> Vec<u8> {
-        let mut commands = self.shared.lock().await;
-        crate::wifi::wake_radio().await;
+        let mut commands = lock_shared(self.shared).await;
+        crate::wifi::wake_radio(true).await;
         let response = commands.ctap(request).await;
         crate::wifi::rest_radio();
         response

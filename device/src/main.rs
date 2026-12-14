@@ -234,7 +234,7 @@ async fn radio_task(
     );
     esp_println::println!("ESPCRYPT_BOOT:wifi-{}", if started { "on" } else { "failed" });
     embassy_time::Timer::after_secs(60).await;
-    shared_commands.lock().await.reset_wifi_boots();
+    commands::lock_shared(shared_commands).await.reset_wifi_boots();
     crash::stop_radio_log();
     crash::stage(crash::Stage::Stable);
 }
@@ -246,6 +246,10 @@ async fn main(spawner: Spawner) {
     let peripherals =
         esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     esp_println::println!("ESPCRYPT_BOOT:hal");
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+    esp_hal::peripherals::SYSTEM::regs()
+        .cpu_per_conf()
+        .modify(|_, w| w.cpu_wait_mode_force_on().clear_bit());
     let rng = Rng::new(peripherals.RNG);
     #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     core::mem::forget(esp_hal::sha::Sha::new(peripherals.SHA));

@@ -31,9 +31,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRAFFIC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 const MAX_TX_POWER: i8 = 34;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_millis(1500);
+const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_millis(300);
+const LINK_CHECK: Duration = Duration::from_secs(5);
 static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
-static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
+static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
 
 pub struct Settings {
     pub ssid: String,
@@ -60,11 +61,13 @@ pub fn address() -> String {
 
 static COMMAND_RUNNING: AtomicBool = AtomicBool::new(false);
 
-pub async fn wake_radio() {
+pub async fn wake_radio(settle: bool) {
     COMMAND_RUNNING.store(true, Ordering::Relaxed);
     if active() {
         TRAFFIC.signal(());
-        Timer::after_millis(20).await;
+        if settle {
+            Timer::after_millis(20).await;
+        }
     }
 }
 
@@ -117,20 +120,6 @@ pub fn start(
     spawned
 }
 
-struct Traffic<R>(R);
-
-impl<R: embedded_io_async::Read> embedded_io_async::ErrorType for Traffic<R> {
-    type Error = R::Error;
-}
-
-impl<R: embedded_io_async::Read> embedded_io_async::Read for Traffic<R> {
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Self::Error> {
-        let count = self.0.read(buffer).await?;
-        TRAFFIC.signal(());
-        Ok(count)
-    }
-}
-
 #[embassy_executor::task]
 async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password: String) {
     let auth_method = if password.is_empty() {
@@ -152,19 +141,24 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
     let mut backoff = 2u64;
     loop {
         if esp_wifi::wifi::sta_state() == WifiState::StaConnected {
+            let _ = wifi.set_power_saving(PowerSaveMode::Minimum);
+            let mut awake = false;
             while esp_wifi::wifi::sta_state() == WifiState::StaConnected {
                 let next = select3(
                     wifi.wait_for_event(WifiEvent::StaDisconnected),
                     TRAFFIC.wait(),
-                    Timer::after(AWAKE_AFTER_TRAFFIC),
+                    Timer::after(if awake { AWAKE_AFTER_TRAFFIC } else { LINK_CHECK }),
                 )
                 .await;
-                let _ = match next {
-                    Either3::First(()) => Ok(()),
-                    Either3::Second(()) => wifi.set_power_saving(PowerSaveMode::None),
-                    Either3::Third(()) if COMMAND_RUNNING.load(Ordering::Relaxed) => Ok(()),
-                    Either3::Third(()) => wifi.set_power_saving(PowerSaveMode::Minimum),
-                };
+                match next {
+                    Either3::Second(()) if !awake => {
+                        awake = wifi.set_power_saving(PowerSaveMode::None).is_ok();
+                    }
+                    Either3::Third(()) if awake && !COMMAND_RUNNING.load(Ordering::Relaxed) => {
+                        awake = wifi.set_power_saving(PowerSaveMode::Minimum).is_err();
+                    }
+                    _ => {}
+                }
             }
             CONNECTED.store(false, Ordering::Relaxed);
             Timer::after_secs(1).await;
@@ -192,6 +186,7 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 Timer::after_secs(1).await;
             }
             Err(_) => {
+                let _ = wifi.stop_async().await;
                 Timer::after_secs(backoff).await;
                 backoff = (backoff * 2).min(30);
             }
@@ -284,14 +279,14 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
     }
 }
 
-// Two sessions at once: the app and the TUI can both use the board, and a
-// session the other side left without closing (the app was killed, the
-// computer slept) never keeps a new one out while it times out.
-const SESSIONS: usize = 2;
+// Several sessions at once: apps and TUIs on more than one computer can use
+// the board, and a session the other side left without closing (the app was
+// killed, the computer slept) never keeps a new one out while it times out.
+const SESSIONS: usize = 4;
 
 #[embassy_executor::task(pool_size = SESSIONS)]
 async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
-    let mut rx = [0u8; 4096];
+    let mut rx = [0u8; 2048];
     let mut tx = [0u8; 4096];
     loop {
         config_up(stack).await;
@@ -306,8 +301,7 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
         }
         TRAFFIC.signal(());
         {
-            let (reader, mut writer) = socket.split();
-            let mut reader = Traffic(reader);
+            let (mut reader, mut writer) = socket.split();
             alloc::boxed::Box::pin(crate::remote::serve(
                 shared,
                 &mut reader,

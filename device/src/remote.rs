@@ -5,7 +5,7 @@ use embedded_io_async::{Read, Write};
 use espcrypt_protocol::{AsyncLineHandler, VaultSession};
 use zeroize::Zeroize;
 
-use crate::commands::{SharedDeviceCommands, SharedDeviceHandler};
+use crate::commands::{SharedDeviceCommands, SharedDeviceHandler, lock_shared};
 
 const REQUEST_CAP: usize = 20_480;
 
@@ -39,7 +39,7 @@ impl SessionHandler {
                         return error_vec(VaultSession::wire_error(error).unwrap_or("bad hello"));
                     }
                 };
-                let material = self.shared.lock().await.session_material(&kid);
+                let material = lock_shared(self.shared).await.session_material(&kid);
                 let Some((mut key, device_id, secret, nonce)) = material else {
                     return error_vec("unknown client");
                 };
@@ -84,7 +84,7 @@ impl SessionHandler {
     }
 
     async fn new(shared: &'static Shared) -> Self {
-        let passkey_ready = shared.lock().await.passkey_ready();
+        let passkey_ready = lock_shared(shared).await.passkey_ready();
         Self {
             shared,
             inner: SharedDeviceHandler::new(shared, passkey_ready),
