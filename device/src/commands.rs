@@ -1967,7 +1967,22 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let mut revision = self.vault.revision();
         let mut container_hash = String::new();
         let mut entry_counts = (0u32, 0u32, 0u32);
+        // Change counters of what is kept outside the container, so a mirror
+        // sees that passkeys or slots changed, also while this is locked.
+        let mut passkey_revision = 0u32;
+        let mut slot_revision = 0u32;
         if let Some(store) = self.store.as_mut() {
+            let rev_key = esp_nvs::Key::from_str("rev");
+            passkey_revision = store
+                .read_u32(&crate::storage::PASSKEY_NAMESPACE, &rev_key)
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            slot_revision = store
+                .read_u32(&crate::storage::SLOT_NAMESPACE, &rev_key)
+                .ok()
+                .flatten()
+                .unwrap_or(0);
             entry_counts = store.entry_counts().unwrap_or_default();
             revision = store
                 .read_u32(
@@ -2051,6 +2066,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "flashEncrypted": false,
             "storageReady": storage_ready,
             "rev": revision,
+            "passkeyRev": passkey_revision,
+            "slotRev": slot_revision,
             "containerHash": container_hash,
             "version": crate::ESP_APP_DESC.version(),
             "built": alloc::format!("{} {}", crate::ESP_APP_DESC.date(), crate::ESP_APP_DESC.time()),
@@ -2421,7 +2438,17 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
         };
         slots.iter_mut().for_each(wipe_value);
-        result
+        result?;
+        let rev_key = esp_nvs::Key::from_str("rev");
+        let revision = store
+            .read_u32(&crate::storage::SLOT_NAMESPACE, &rev_key)
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        store
+            .write_u32(&crate::storage::SLOT_NAMESPACE, &rev_key, revision)
+            .map_err(|_| ())
     }
 
     // Managing slots needs the passphrase, so the secrets cannot be read out
