@@ -30,7 +30,11 @@ static ADDRESS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRAFFIC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 const MAX_TX_POWER: i8 = 34;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+// After a restart the router often still has the old connection and refuses the
+// first attempts: these follow each other quickly, only later ones wait longer.
+const QUICK_ATTEMPTS: u32 = 6;
+const ADDRESS_WAIT: Duration = Duration::from_secs(10);
 const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_millis(300);
 const LINK_CHECK: Duration = Duration::from_secs(5);
 static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
@@ -95,9 +99,14 @@ pub fn start(
         return false;
     };
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
+    // A lost request for an address is repeated after 2 and 1 seconds, not
+    // after the default 10 and 5.
+    let mut dhcp = embassy_net::DhcpConfig::default();
+    dhcp.retry_config.discover_timeout = dhcp.retry_config.discover_timeout / 5;
+    dhcp.retry_config.initial_request_timeout = dhcp.retry_config.initial_request_timeout / 5;
     let (stack, runner) = embassy_net::new(
         interfaces.sta,
-        embassy_net::Config::dhcpv4(Default::default()),
+        embassy_net::Config::dhcpv4(dhcp),
         RESOURCES.init(StackResources::new()),
         seed,
     );
@@ -138,9 +147,19 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
         return;
     }
     drop(configuration);
-    let mut backoff = 2u64;
+    let mut failed = 0u32;
     loop {
         if esp_wifi::wifi::sta_state() == WifiState::StaConnected {
+            failed = 0;
+            // The radio sleeps only once there is an address: asleep it can
+            // miss the router's answer.
+            let waiting = embassy_time::Instant::now();
+            while !connected()
+                && waiting.elapsed() < ADDRESS_WAIT
+                && esp_wifi::wifi::sta_state() == WifiState::StaConnected
+            {
+                Timer::after_millis(100).await;
+            }
             let _ = wifi.set_power_saving(PowerSaveMode::Minimum);
             let mut awake = false;
             while esp_wifi::wifi::sta_state() == WifiState::StaConnected {
@@ -165,32 +184,32 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
         }
         if !matches!(wifi.is_started(), Ok(true)) {
             if wifi.start_async().await.is_err() {
-                Timer::after_secs(backoff).await;
+                failed += 1;
+                Timer::after_secs(retry_after(failed)).await;
                 continue;
             }
-            let _ = wifi.set_power_saving(PowerSaveMode::Minimum);
             let _ = wifi.set_max_tx_power(MAX_TX_POWER);
         }
-        let connected = embassy_time::with_timeout(CONNECT_TIMEOUT, wifi.connect_async()).await;
-        let Ok(connected) = connected else {
-            let _ = wifi.stop_async().await;
-            Timer::after_secs(backoff).await;
-            continue;
-        };
-        match connected {
+        let _ = wifi.set_power_saving(PowerSaveMode::None);
+        match embassy_time::with_timeout(CONNECT_TIMEOUT, wifi.connect_async()).await {
             // The connected state can lag behind: without a pause this loop
             // would spin and starve every other task until the watchdog
             // resets the espvault.
-            Ok(()) => {
-                backoff = 2;
-                Timer::after_secs(1).await;
-            }
-            Err(_) => {
+            Ok(Ok(())) => Timer::after_millis(250).await,
+            _ => {
+                failed += 1;
                 let _ = wifi.stop_async().await;
-                Timer::after_secs(backoff).await;
-                backoff = (backoff * 2).min(30);
+                Timer::after_secs(retry_after(failed)).await;
             }
         }
+    }
+}
+
+/// Seconds to wait after this many failed attempts in a row.
+fn retry_after(failed: u32) -> u64 {
+    match failed.saturating_sub(QUICK_ATTEMPTS) {
+        0 => 1,
+        more => (1u64 << more.min(4)).min(15),
     }
 }
 

@@ -211,7 +211,7 @@ async fn radio_task(
     wifi_settings: (alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String),
     shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
 ) {
-    embassy_time::Timer::after_secs(3).await;
+    embassy_time::Timer::after_secs(1).await;
     crash::stage(crash::Stage::RadioInit);
     crash::start_radio_log();
     let Some(radio) = wifi::init_radio(TimerGroup::new(timer_group).timer0, rng) else {
