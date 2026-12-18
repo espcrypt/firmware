@@ -84,7 +84,16 @@ jobs:
         run: |
           . $IDF_PATH/export.sh >/dev/null
           mkdir -p out
-          python bootloader/build.py
+          # On failure, the end of the log as an annotation: readable without signing in.
+          if ! python bootloader/build.py > bootloader-build.log 2>&1; then
+            tail -n 120 bootloader-build.log
+            echo "::error title=Bootloader build::$(tail -n 45 bootloader-build.log | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1
+          fi
+          tail -n 15 bootloader-build.log
+          for f in out/*-secure-bootloader.bin; do
+            echo "::notice title=Secure bootloader::$(basename "$f") $(stat -c %s "$f") bytes (limit 32768)"
+          done
       - name: Build and package Embassy firmware
         shell: bash
         env:
