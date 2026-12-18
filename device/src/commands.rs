@@ -814,6 +814,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::RsaImport => self.rsa_import(request.label.as_deref(), request.data.as_deref()).await,
             Command::RsaGenerate => self.rsa_generate(request.label.as_deref(), request.size).await,
             Command::RsaSign => self.rsa_sign(request.object_id, request.data.as_deref()),
+            Command::RsaExport => self.rsa_export(request.object_id).await,
             Command::HardenCheck => (true, None, self.harden_status()),
             Command::ChipKeyBurn => self.chip_key_burn().await,
             Command::SecureBootBegin => self.secure_boot_begin(request.size),
@@ -2187,6 +2188,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "passkey": passkey_enabled,
             "ssh": cfg!(feature = "ssh"),
             "rsaKeys": true,
+            "rsaExport": true,
             "hardening": cfg!(feature = "chip-s3"),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
@@ -2602,9 +2604,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     /// PKCS#1 v1.5 signature of a SHA-256/384/512 digest (base64) with key `object_id`.
-    fn rsa_sign(&self, object_id: Option<i64>, digest_b64: Option<&str>) -> (bool, Option<&'static str>, Value) {
+    /// The stored private key (PKCS#8 DER, base64) of RSA key `object_id`.
+    fn rsa_private_text(&self, object_id: Option<i64>) -> Result<String, &'static str> {
         let Some(mut objects) = self.rsa_rows() else {
-            return (false, Some("locked"), Value::Null);
+            return Err("locked");
         };
         let id = object_id.unwrap_or(0);
         let private = objects.as_array().and_then(|rows| {
@@ -2613,12 +2616,35 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 .map(|item| item.get("priv").and_then(Value::as_str).unwrap_or("").into())
         });
         wipe_value(&mut objects);
-        let Some(mut private_text): Option<String> = private else {
-            return (false, Some("RSA key not found"), Value::Null);
+        let Some(private_text): Option<String> = private else {
+            return Err("RSA key not found");
         };
         if private_text.is_empty() {
-            return (false, Some("only the public part of this key is stored"), Value::Null);
+            return Err("only the public part of this key is stored");
         }
+        Ok(private_text)
+    }
+
+    /// Hands out a private key, only after a BOOT press on the board: no
+    /// program on the computer can take it unnoticed.
+    async fn rsa_export(&mut self, object_id: Option<i64>) -> (bool, Option<&'static str>, Value) {
+        if let Err(error) = self.rsa_private_text(object_id).map(|mut text| text.zeroize()) {
+            return (false, Some(error), Value::Null);
+        }
+        if !self.confirm_boot(30).await {
+            return (false, Some("not confirmed: press BOOT within 30 seconds"), Value::Null);
+        }
+        match self.rsa_private_text(object_id) {
+            Ok(text) => (true, None, serde_json::json!({ "priv": text })),
+            Err(error) => (false, Some(error), Value::Null),
+        }
+    }
+
+    fn rsa_sign(&self, object_id: Option<i64>, digest_b64: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        let mut private_text = match self.rsa_private_text(object_id) {
+            Ok(text) => text,
+            Err(error) => return (false, Some(error), Value::Null),
+        };
         let mut der = Vec::new();
         let decoded = STANDARD.decode_vec(private_text.as_bytes(), &mut der);
         private_text.zeroize();
