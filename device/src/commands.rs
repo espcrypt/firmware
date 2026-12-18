@@ -714,6 +714,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
             Command::List => self.list_keyfiles(),
             Command::Random => self.random_bytes(request.size),
+            // Read-only: a test message, fingerprints of the results only.
+            Command::ChipKeyTest => (
+                true,
+                None,
+                serde_json::json!({ "runs": crate::devkey::self_test(request.size.is_some_and(|size| size >= 1.0)) }),
+            ),
             Command::Create => {
                 self.create_keyfile(
                     request.label.as_deref(),
