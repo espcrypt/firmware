@@ -47,6 +47,7 @@ mod fido_crypto;
     any(feature = "chip-s2", feature = "chip-s3")
 ))]
 mod resident;
+mod devkey;
 mod storage;
 #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 mod sha_hw;
@@ -253,6 +254,8 @@ async fn main(spawner: Spawner) {
     let rng = Rng::new(peripherals.RNG);
     #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     core::mem::forget(esp_hal::sha::Sha::new(peripherals.SHA));
+    // Before anything else uses SHA: the HMAC peripheral computes with it.
+    let chip_key = devkey::derive();
     let timers = TimerGroup::new(peripherals.TIMG0);
 
     #[cfg(feature = "chip-s2")]
@@ -293,7 +296,7 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "chip-s3")]
     let flash_capacity = embedded_storage::ReadStorage::capacity(&flash);
     let (nvs_offset, nvs_size) = storage::nvs_region(&mut flash);
-    let store = storage::PersistentStore::open(flash, nvs_offset, nvs_size).ok();
+    let store = storage::PersistentStore::open(flash, nvs_offset, nvs_size, chip_key).ok();
     esp_println::println!("ESPCRYPT_BOOT:storage");
     use esp_hal::gpio::{Input, InputConfig, Pull};
     #[cfg(feature = "chip-s3")]

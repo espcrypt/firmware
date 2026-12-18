@@ -46,6 +46,15 @@ const OTA_SIGNING_KEY_HASH: [u8; 32] = [
     0x21, 0x2f, 0xa0, 0x2e, 0x5b, 0x38, 0xbb, 0x04, 0x55, 0x89, 0x83, 0xba, 0xa0, 0x1f, 0x4e, 0x56,
 ];
 
+/// In every firmware that keeps data sealed with the chip key. A board whose
+/// data is sealed takes no update without it: older firmware could not read
+/// that data and would start over beside it.
+static CHIP_KEY_MARKER: [u8; 24] = *b"espcrypt:chip-key-v1:ok!";
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+}
+
 fn ota_crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for byte in bytes {
@@ -818,7 +827,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         OtaUpdater::new(flash, partition_table).map_err(|_| ())
     }
 
-    fn ota_signature_check(image_size: usize) -> Result<(), &'static str> {
+    fn ota_signature_check(image_size: usize, need_marker: bool) -> Result<(), &'static str> {
         if image_size < OTA_SIGNATURE_SECTOR * 2 {
             return Err("firmware image is too small to contain a signed app");
         }
@@ -836,13 +845,31 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let mut hasher = Sha256::new();
         let mut chunk = [0u8; 1024];
         let mut offset = 0usize;
+        let marker: &[u8] = core::hint::black_box(&CHIP_KEY_MARKER[..]);
+        let mut found_marker = !need_marker;
+        let mut tail = [0u8; 24];
+        let mut tail_len = 0usize;
         while offset < body_size {
             let count = (body_size - offset).min(chunk.len());
             if partition.read(offset as u32, &mut chunk[..count]).is_err() {
                 return Err("could not read firmware image from flash");
             }
             hasher.update(&chunk[..count]);
+            if !found_marker {
+                // Across the edge with the chunk before, then in this one.
+                let head = count.min(marker.len() - 1);
+                let mut joint = [0u8; 48];
+                joint[..tail_len].copy_from_slice(&tail[..tail_len]);
+                joint[tail_len..tail_len + head].copy_from_slice(&chunk[..head]);
+                found_marker = contains(&joint[..tail_len + head], marker)
+                    || contains(&chunk[..count], marker);
+                tail_len = count.min(marker.len() - 1);
+                tail[..tail_len].copy_from_slice(&chunk[count - tail_len..count]);
+            }
             offset += count;
+        }
+        if !found_marker {
+            return Err("this firmware is too old for this espvault: its data is sealed with its chip");
         }
         let image_digest: [u8; 32] = hasher.finalize().into();
         let mut sector = [0u8; OTA_SIGNATURE_SECTOR];
@@ -1013,7 +1040,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             self.ota_abort();
             return (false, Some("firmware image header is invalid"), Value::Null);
         }
-        if let Err(reason) = Self::ota_signature_check(self.ota_expected) {
+        let need_marker = crate::devkey::key_block().is_some()
+            || self.store.as_ref().is_some_and(|store| store.chip_protected());
+        if let Err(reason) = Self::ota_signature_check(self.ota_expected, need_marker) {
             self.ota_abort();
             return (false, Some(reason), Value::Null);
         }
@@ -2056,14 +2085,31 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let trigger = Value::Null;
         let heap_free = esp_alloc::HEAP.free();
         crate::note_heap(heap_free);
+        let fuses = crate::devkey::fuses();
+        let chip_key = match self.store.as_ref().map(|store| store.chip_key_status()) {
+            Some(key) => serde_json::json!({
+                "state": key.state,
+                "note": key.note,
+                "plain": key.plain,
+                "block": crate::devkey::key_block(),
+            }),
+            None => serde_json::json!({
+                "state": "unknown",
+                "block": crate::devkey::key_block(),
+            }),
+        };
         serde_json::json!({
             "chip": chip_name(),
             "initialized": initialized,
             "unlocked": self.vault.is_unlocked(),
             "serial": serial,
             "deviceId": device_id,
-            "secureBoot": false,
-            "flashEncrypted": false,
+            "secureBoot": fuses.secure_boot,
+            "flashEncrypted": fuses.flash_encrypted,
+            "secureDownload": fuses.secure_download,
+            "downloadDisabled": fuses.download_disabled,
+            "jtagDisabled": fuses.jtag_disabled,
+            "chipKey": chip_key,
             "storageReady": storage_ready,
             "rev": revision,
             "passkeyRev": passkey_revision,
@@ -2708,6 +2754,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (
                 false,
                 Some("this ESP Crypt has no passphrase-protected container yet"),
+                Value::Null,
+            );
+        }
+        // Sealed with the chip, the container is only safe on this board: a
+        // copy taken while locked could be guessed at elsewhere without limit.
+        if store.chip_protected() && !self.vault.is_unlocked() {
+            blob.fill(0);
+            return (
+                false,
+                Some("unlock this espvault first: its data is sealed with its chip and only leaves it unlocked"),
                 Value::Null,
             );
         }

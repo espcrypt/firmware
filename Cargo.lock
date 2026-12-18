@@ -1265,6 +1265,7 @@ name = "espcrypt"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aes-gcm",
  "base64",
  "critical-section",
  "embassy-executor",

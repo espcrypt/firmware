@@ -1,6 +1,15 @@
-
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{AeadInPlace, KeyInit},
+};
+use alloc::vec::Vec;
 use esp_nvs::{Key, Nvs, error::Error, platform::Platform};
 use espcrypt_vault_core::{StoreError, VaultStorage};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use zeroize::Zeroize;
+
+use crate::devkey::DeviceKey;
 
 pub const NVS_PARTITION_OFFSET: usize = 0x9000;
 pub const NVS_PARTITION_SIZE: usize = 0x30000;
@@ -43,10 +52,104 @@ pub const SLOT_KEY: Key = Key::from_str("list");
 const SEALED_KEY: Key = Key::from_str("sealed");
 const REVISION_KEY: Key = Key::from_str("rev");
 const PIN_FAILURES_KEY: Key = Key::from_str("pin_fail");
+/// Where the check value of the chip key is kept.
+const CHIP_KEY_NAMESPACE: Key = Key::from_str("chipkey");
+const CHIP_KEY_CHECK: Key = Key::from_str("check");
+
+/// Entries sealed with the chip key once the chip has one: they are kept
+/// under the same name with `~` in front. Everything else stays as it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Blob,
+    Text,
+}
+
+fn secret_entries() -> Vec<(Key, Key, Kind)> {
+    let mut entries = alloc::vec![
+        (VAULT_NAMESPACE, SEALED_KEY, Kind::Blob),
+        (PASSKEY_NAMESPACE, Key::from_str("master"), Kind::Blob),
+        (PASSKEY_NAMESPACE, Key::from_str("pin"), Kind::Blob),
+        (SLOT_NAMESPACE, SLOT_KEY, Kind::Blob),
+        (RADIO_NAMESPACE, Key::from_str("wpass"), Kind::Text),
+    ];
+    for slot in 0..50 {
+        entries.push((PASSKEY_NAMESPACE, resident_key(slot), Kind::Blob));
+    }
+    for slot in 0..8u8 {
+        entries.push((RADIO_NAMESPACE, Key::from_slice(&[b'c', b'0' + slot]), Kind::Blob));
+    }
+    entries
+}
+
+fn key_len(key: &Key) -> usize {
+    key.as_bytes().iter().position(|byte| *byte == 0).unwrap_or(15)
+}
+
+fn is_secret(namespace: &Key, key: &Key) -> bool {
+    let name = &key.as_bytes()[..key_len(key)];
+    if *namespace == VAULT_NAMESPACE {
+        name == b"sealed"
+    } else if *namespace == PASSKEY_NAMESPACE {
+        name == b"master"
+            || name == b"pin"
+            || (name.len() == 4
+                && name.starts_with(b"rk")
+                && name[2].is_ascii_digit()
+                && name[3].is_ascii_digit()
+                && (name[2] - b'0') * 10 + (name[3] - b'0') < 50)
+    } else if *namespace == SLOT_NAMESPACE {
+        name == b"list"
+    } else if *namespace == RADIO_NAMESPACE {
+        name == b"wpass" || (name.len() == 2 && name[0] == b'c' && (b'0'..b'8').contains(&name[1]))
+    } else {
+        false
+    }
+}
+
+fn sealed_name(key: &Key) -> Key {
+    let len = key_len(key).min(14);
+    let mut name = [0u8; 15];
+    name[0] = b'~';
+    name[1..=len].copy_from_slice(&key.as_bytes()[..len]);
+    Key::from_slice(&name[..=len])
+}
+
+const SEAL_VERSION: u8 = 1;
+const SEAL_HEADER: usize = 1 + 12;
+const SEAL_TAG: usize = 16;
+
+fn derive(key: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(label);
+    mac.finalize().into_bytes().into()
+}
+
+/// How the entries of `secret_entries` are kept.
+enum Guard {
+    /// The chip has no key: everything is kept as before.
+    Off,
+    /// Sealed with keys made from the chip key.
+    On { seal: [u8; 32], nonce: [u8; 32] },
+    /// The chip key cannot be used, or does not match what is stored:
+    /// sealed entries are not read and secret entries are not written, so
+    /// nothing is lost or replaced.
+    Fault,
+}
+
+/// What the app is told about the chip key.
+pub struct ChipKeyStatus {
+    pub state: &'static str,
+    pub note: Option<&'static str>,
+    /// Secret entries still kept without the chip key.
+    pub plain: u32,
+}
 
 pub struct PersistentStore<T: Platform> {
     nvs: Nvs<T>,
     resident_sequence: u32,
+    guard: Guard,
+    note: Option<&'static str>,
+    plain: u32,
 }
 
 impl<T: Platform> VaultStorage for PersistentStore<T> {
@@ -97,23 +200,335 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
 }
 
 impl<T: Platform> PersistentStore<T> {
-    pub fn open(flash: T, offset: usize, size: usize) -> Result<Self, Error> {
-        let mut nvs = Nvs::new(offset, size, flash)?;
+    pub fn open(flash: T, offset: usize, size: usize, chip_key: DeviceKey) -> Result<Self, Error> {
+        let nvs = Nvs::new(offset, size, flash)?;
+        let mut store = Self {
+            nvs,
+            resident_sequence: 0,
+            guard: Guard::Off,
+            note: None,
+            plain: 0,
+        };
+        store.start_guard(chip_key);
+        if matches!(store.guard, Guard::On { .. }) {
+            // A delete only marks an entry; without this its bytes stay in
+            // flash until the page is reused. Zero them, as ESP-IDF's purge
+            // mode does: old plain copies must not be readable from the chip.
+            store.nvs.set_purge_mode(true);
+            store.migrate();
+            store.purge_secrets();
+            store.plain = store.count_plain();
+        }
         let mut resident_sequence = 0;
         for slot in 0..50 {
             let key = resident_key(slot);
-            if let Ok(blob) = nvs.get::<alloc::vec::Vec<u8>>(&PASSKEY_NAMESPACE, &key)
-                && blob.len() == 396
-            {
-                resident_sequence = resident_sequence.max(u32::from_le_bytes([
-                    blob[392], blob[393], blob[394], blob[395],
-                ]));
+            if let Ok(Some(mut blob)) = store.read_blob(&PASSKEY_NAMESPACE, &key) {
+                if blob.len() == 396 {
+                    resident_sequence = resident_sequence.max(u32::from_le_bytes([
+                        blob[392], blob[393], blob[394], blob[395],
+                    ]));
+                }
+                blob.zeroize();
             }
         }
-        Ok(Self {
-            nvs,
-            resident_sequence,
-        })
+        store.resident_sequence = resident_sequence;
+        Ok(store)
+    }
+
+    /// Whether what is kept here is sealed with the chip key: then the
+    /// passphrase container only leaves this board while it is unlocked.
+    pub fn chip_protected(&self) -> bool {
+        !matches!(self.guard, Guard::Off)
+    }
+
+    pub fn chip_key_status(&self) -> ChipKeyStatus {
+        ChipKeyStatus {
+            state: match self.guard {
+                Guard::Off => "absent",
+                Guard::On { .. } if self.plain == 0 => "on",
+                Guard::On { .. } => "partial",
+                Guard::Fault => "fault",
+            },
+            note: self.note,
+            plain: self.plain,
+        }
+    }
+
+    fn any_sealed_entry(&mut self) -> Result<bool, Error> {
+        for entry in self.nvs.keys() {
+            let (_, key) = entry?;
+            if key.as_bytes()[0] == b'~' {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn start_guard(&mut self, chip_key: DeviceKey) {
+        let sealed = self.any_sealed_entry();
+        self.guard = match chip_key {
+            DeviceKey::Absent => match sealed {
+                Ok(false) => Guard::Off,
+                Ok(true) => {
+                    self.note = Some("data here is sealed with a chip key that this chip does not offer");
+                    Guard::Fault
+                }
+                Err(_) => {
+                    self.note = Some("storage could not be checked");
+                    Guard::Fault
+                }
+            },
+            DeviceKey::Fault(reason) => {
+                self.note = Some(reason);
+                if matches!(sealed, Ok(false)) { Guard::Off } else { Guard::Fault }
+            }
+            DeviceKey::Ready(mut chip) => {
+                let mut seal = derive(&chip, b"espcrypt seal v1");
+                let mut nonce = derive(&chip, b"espcrypt nonce v1");
+                let mut check_full = derive(&chip, b"espcrypt check v1");
+                chip.zeroize();
+                let mut check = [0u8; 16];
+                check.copy_from_slice(&check_full[..16]);
+                check_full.zeroize();
+                let stored: Result<Vec<u8>, Error> = self.nvs.get(&CHIP_KEY_NAMESPACE, &CHIP_KEY_CHECK);
+                let guard = match (stored, sealed) {
+                    (Ok(value), _) if value.as_slice() == check.as_slice() => Guard::On { seal, nonce },
+                    (Ok(_), _) => {
+                        self.note = Some("the chip key does not match the data on this board");
+                        Guard::Fault
+                    }
+                    (Err(Error::KeyNotFound | Error::NamespaceNotFound), Ok(false)) => {
+                        let written = self
+                            .nvs
+                            .set(&CHIP_KEY_NAMESPACE, &CHIP_KEY_CHECK, check.as_slice())
+                            .and_then(|()| self.nvs.get::<Vec<u8>>(&CHIP_KEY_NAMESPACE, &CHIP_KEY_CHECK));
+                        match written {
+                            Ok(value) if value.as_slice() == check.as_slice() => Guard::On { seal, nonce },
+                            _ => {
+                                self.note = Some("could not start using the chip key");
+                                let _ = self.nvs.delete(&CHIP_KEY_NAMESPACE, &CHIP_KEY_CHECK);
+                                Guard::Off
+                            }
+                        }
+                    }
+                    (Err(Error::KeyNotFound | Error::NamespaceNotFound), _) => {
+                        self.note = Some("data here is sealed, but its chip key check is missing");
+                        Guard::Fault
+                    }
+                    (Err(_), _) => {
+                        self.note = Some("storage could not be checked");
+                        Guard::Fault
+                    }
+                };
+                // The guard holds its own copy.
+                seal.zeroize();
+                nonce.zeroize();
+                guard
+            }
+        };
+    }
+
+    fn aad(namespace: &Key, key: &Key) -> [u8; 40] {
+        let mut aad = [0u8; 40];
+        aad[..8].copy_from_slice(b"espcrypt");
+        aad[8..24].copy_from_slice(namespace.as_bytes());
+        aad[24..].copy_from_slice(key.as_bytes());
+        aad
+    }
+
+    /// Seals `plain` for entry `key`. The nonce is made from the content,
+    /// so it never repeats for different data, whatever the random source.
+    fn seal(&self, namespace: &Key, key: &Key, plain: &[u8]) -> Result<Vec<u8>, Error> {
+        let Guard::On { seal, nonce } = &self.guard else {
+            return Err(Error::CorruptedData);
+        };
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(nonce).map_err(|_| Error::CorruptedData)?;
+        mac.update(namespace.as_bytes());
+        mac.update(key.as_bytes());
+        mac.update(plain);
+        let mut digest: [u8; 32] = mac.finalize().into_bytes().into();
+        let mut out = Vec::with_capacity(SEAL_HEADER + plain.len() + SEAL_TAG);
+        out.push(SEAL_VERSION);
+        out.extend_from_slice(&digest[..12]);
+        digest.zeroize();
+        out.extend_from_slice(plain);
+        let cipher = Aes256Gcm::new_from_slice(seal).map_err(|_| Error::CorruptedData)?;
+        let (header, body) = out.split_at_mut(SEAL_HEADER);
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&header[1..]), &Self::aad(namespace, key), body)
+            .map_err(|_| {
+                body.zeroize();
+                Error::CorruptedData
+            })?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    fn open_sealed(&self, namespace: &Key, key: &Key, mut blob: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let Guard::On { seal, .. } = &self.guard else {
+            blob.zeroize();
+            return Err(Error::CorruptedData);
+        };
+        if blob.len() < SEAL_HEADER + SEAL_TAG || blob[0] != SEAL_VERSION {
+            blob.zeroize();
+            return Err(Error::CorruptedData);
+        }
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&blob[1..SEAL_HEADER]);
+        blob.drain(..SEAL_HEADER);
+        let cipher = Aes256Gcm::new_from_slice(seal).map_err(|_| Error::CorruptedData)?;
+        match cipher.decrypt_in_place(Nonce::from_slice(&nonce), &Self::aad(namespace, key), &mut blob) {
+            Ok(()) => Ok(blob),
+            Err(_) => {
+                blob.zeroize();
+                Err(Error::CorruptedData)
+            }
+        }
+    }
+
+    fn read_plain(&mut self, namespace: &Key, key: &Key, kind: Kind) -> Result<Option<Vec<u8>>, Error> {
+        let found = match kind {
+            Kind::Blob => self.nvs.get::<Vec<u8>>(namespace, key),
+            Kind::Text => self
+                .nvs
+                .get::<alloc::string::String>(namespace, key)
+                .map(alloc::string::String::into_bytes),
+        };
+        match found {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::KeyNotFound | Error::NamespaceNotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_raw_blob(&mut self, namespace: &Key, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        match self.nvs.get::<Vec<u8>>(namespace, key) {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::KeyNotFound | Error::NamespaceNotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The content of a secret entry, whichever way it is kept. A sealed
+    /// copy wins over a plain one: the plain one is what a sync cut short or
+    /// older firmware left.
+    fn read_secret(&mut self, namespace: &Key, key: &Key, kind: Kind) -> Result<Option<Vec<u8>>, Error> {
+        match self.guard {
+            Guard::Off => self.read_plain(namespace, key, kind),
+            Guard::Fault => {
+                if self.read_raw_blob(namespace, &sealed_name(key))?.is_some() {
+                    return Err(Error::CorruptedData);
+                }
+                self.read_plain(namespace, key, kind)
+            }
+            Guard::On { .. } => match self.read_raw_blob(namespace, &sealed_name(key))? {
+                Some(blob) => self.open_sealed(namespace, key, blob).map(Some),
+                None => self.read_plain(namespace, key, kind),
+            },
+        }
+    }
+
+    fn write_secret(&mut self, namespace: &Key, key: &Key, kind: Kind, value: &[u8]) -> Result<(), Error> {
+        match self.guard {
+            Guard::Off => match kind {
+                Kind::Blob => self.nvs.set(namespace, key, value),
+                Kind::Text => {
+                    let text = core::str::from_utf8(value).map_err(|_| Error::CorruptedData)?;
+                    self.nvs.set(namespace, key, text)
+                }
+            },
+            Guard::Fault => Err(Error::CorruptedData),
+            Guard::On { .. } => {
+                let mut sealed = self.seal(namespace, key, value)?;
+                let name = sealed_name(key);
+                let written = self.nvs.set(namespace, &name, sealed.as_slice());
+                sealed.zeroize();
+                written?;
+                // Read it back before the plain copy goes.
+                let back = self.read_raw_blob(namespace, &name)?.ok_or(Error::CorruptedData)?;
+                let mut opened = self.open_sealed(namespace, key, back)?;
+                let same = opened.as_slice() == value;
+                opened.zeroize();
+                if !same {
+                    return Err(Error::CorruptedData);
+                }
+                self.nvs.delete(namespace, key)
+            }
+        }
+    }
+
+    /// Seals what is still kept plain. Each entry is written sealed, read
+    /// back and compared before its plain copy is deleted, so a cut in the
+    /// power or a full storage leaves it plain, never lost.
+    fn migrate(&mut self) {
+        for (namespace, key, kind) in secret_entries() {
+            if self.migrate_one(&namespace, &key, kind).is_err() {
+                self.note = Some("some data could not be sealed with the chip key yet; it stays as it was");
+            }
+        }
+    }
+
+    fn migrate_one(&mut self, namespace: &Key, key: &Key, kind: Kind) -> Result<(), Error> {
+        let Some(mut plain) = self.read_plain(namespace, key, kind)? else {
+            return Ok(());
+        };
+        let name = sealed_name(key);
+        if let Some(existing) = self.read_raw_blob(namespace, &name)? {
+            if let Ok(mut opened) = self.open_sealed(namespace, key, existing) {
+                // Already sealed; the plain copy is left over.
+                opened.zeroize();
+                plain.zeroize();
+                return self.nvs.delete(namespace, key);
+            }
+        }
+        let result = self.seal(namespace, key, &plain).and_then(|mut sealed| {
+            let written = self.nvs.set(namespace, &name, sealed.as_slice());
+            sealed.zeroize();
+            written
+        });
+        if let Err(error) = result {
+            plain.zeroize();
+            return Err(error);
+        }
+        let back = self.read_raw_blob(namespace, &name);
+        let same = match back {
+            Ok(Some(blob)) => match self.open_sealed(namespace, key, blob) {
+                Ok(mut opened) => {
+                    let same = opened == plain;
+                    opened.zeroize();
+                    same
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        plain.zeroize();
+        if !same {
+            let _ = self.nvs.delete(namespace, &name);
+            return Err(Error::CorruptedData);
+        }
+        self.nvs.delete(namespace, key)
+    }
+
+    /// Zeroes what is left in flash of deleted or replaced values in the
+    /// namespaces that hold secrets.
+    fn purge_secrets(&mut self) {
+        for namespace in [VAULT_NAMESPACE, PASSKEY_NAMESPACE, SLOT_NAMESPACE, RADIO_NAMESPACE] {
+            if self.nvs.purge_all(&namespace).is_err() {
+                self.note = Some("old copies of some data could not be wiped from flash");
+            }
+        }
+    }
+
+    fn count_plain(&mut self) -> u32 {
+        let mut count = 0;
+        for (namespace, key, kind) in secret_entries() {
+            if let Ok(Some(mut value)) = self.read_plain(&namespace, &key, kind) {
+                value.zeroize();
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn next_resident_sequence(&mut self) -> u32 {
@@ -130,14 +545,16 @@ impl<T: Platform> PersistentStore<T> {
         namespace: &Key,
         key: &Key,
     ) -> Result<Option<alloc::vec::Vec<u8>>, Error> {
-        match self.nvs.get(namespace, key) {
-            Ok(value) => Ok(Some(value)),
-            Err(Error::KeyNotFound | Error::NamespaceNotFound) => Ok(None),
-            Err(error) => Err(error),
+        if is_secret(namespace, key) {
+            return self.read_secret(namespace, key, Kind::Blob);
         }
+        self.read_raw_blob(namespace, key)
     }
 
     pub fn write_blob(&mut self, namespace: &Key, key: &Key, value: &[u8]) -> Result<(), Error> {
+        if is_secret(namespace, key) {
+            return self.write_secret(namespace, key, Kind::Blob, value);
+        }
         self.nvs.set(namespace, key, value)
     }
 
@@ -170,6 +587,18 @@ impl<T: Platform> PersistentStore<T> {
         namespace: &Key,
         key: &Key,
     ) -> Result<Option<alloc::string::String>, Error> {
+        if is_secret(namespace, key) {
+            return match self.read_secret(namespace, key, Kind::Text)? {
+                Some(bytes) => alloc::string::String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|error| {
+                        let mut bytes = error.into_bytes();
+                        bytes.zeroize();
+                        Error::CorruptedData
+                    }),
+                None => Ok(None),
+            };
+        }
         match self.nvs.get(namespace, key) {
             Ok(value) => Ok(Some(value)),
             Err(Error::KeyNotFound | Error::NamespaceNotFound) => Ok(None),
@@ -178,10 +607,19 @@ impl<T: Platform> PersistentStore<T> {
     }
 
     pub fn write_string(&mut self, namespace: &Key, key: &Key, value: &str) -> Result<(), Error> {
+        if is_secret(namespace, key) {
+            return self.write_secret(namespace, key, Kind::Text, value.as_bytes());
+        }
         self.nvs.set(namespace, key, value)
     }
 
     pub fn delete(&mut self, namespace: &Key, key: &Key) -> Result<(), Error> {
+        if is_secret(namespace, key) {
+            if matches!(self.guard, Guard::Fault) {
+                return Err(Error::CorruptedData);
+            }
+            self.nvs.delete(namespace, &sealed_name(key))?;
+        }
         self.nvs.delete(namespace, key)
     }
 
