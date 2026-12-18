@@ -64,7 +64,9 @@ impl SessionHandler {
                 let Ok(mut plain) = session.decrypt(request) else {
                     return error_vec("authentication failed");
                 };
+                crate::harden::remote_request_started();
                 let response = self.inner.handle(&plain).await;
+                crate::harden::remote_request_finished();
                 plain.zeroize();
                 let Ok(mut response) = response;
                 let sealed = session.encrypt(&response);

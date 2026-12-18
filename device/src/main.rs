@@ -48,6 +48,8 @@ mod fido_crypto;
 ))]
 mod resident;
 mod devkey;
+mod harden;
+mod rsa_hw;
 mod storage;
 #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 mod sha_hw;
@@ -254,6 +256,7 @@ async fn main(spawner: Spawner) {
     let rng = Rng::new(peripherals.RNG);
     #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     core::mem::forget(esp_hal::sha::Sha::new(peripherals.SHA));
+    rsa_hw::install(peripherals.RSA);
     // Before anything else uses SHA: the HMAC peripheral computes with it.
     let chip_key = devkey::derive();
     let timers = TimerGroup::new(peripherals.TIMG0);
