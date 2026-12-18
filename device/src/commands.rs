@@ -715,11 +715,17 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::List => self.list_keyfiles(),
             Command::Random => self.random_bytes(request.size),
             // Read-only: a test message, fingerprints of the results only.
-            Command::ChipKeyTest => (
-                true,
-                None,
-                serde_json::json!({ "runs": crate::devkey::self_test(request.size.is_some_and(|size| size >= 1.0)) }),
-            ),
+            Command::ChipKeyTest => {
+                #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+                let sha = Some(crate::devkey::sha_check().await);
+                #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
+                let sha: Option<bool> = None;
+                (
+                    true,
+                    None,
+                    serde_json::json!({ "runs": crate::devkey::self_test(), "shaHardwareMatches": sha }),
+                )
+            }
             Command::Create => {
                 self.create_keyfile(
                     request.label.as_deref(),

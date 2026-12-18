@@ -4,15 +4,16 @@
 //! this key only opens on this chip, and only with firmware that secure boot
 //! lets run.
 //!
-//! The steps follow ESP-IDF's `esp_hmac_calculate` (v5.4) for a message that
-//! fits in one block, with a bounded wait everywhere: a peripheral that does
-//! not answer gives a fault, never a board that hangs at start.
+//! The HMAC is made by the chip's own ROM routine `ets_hmac_calculate_message`.
+//! A register-level driver written after ESP-IDF's `esp_hmac_calculate` gave
+//! a different result after its first run on real hardware; the ROM routine
+//! gave the same result every time, before and after anything else.
 
 /// What the chip offers. Not `Copy`: the key is moved once, into storage.
 pub enum DeviceKey {
     /// No eFuse key block has the HMAC_UP purpose: nothing changes.
     Absent,
-    /// The key, derived twice with the same result.
+    /// The key, derived three times with the same result.
     Ready([u8; 32]),
     /// A key block has the purpose but cannot be used safely.
     Fault(&'static str),
@@ -98,12 +99,47 @@ pub fn fuses() -> Fuses {
     }
 }
 
-const SEALING_ENABLED: bool = false;
+/// Derives the chip's key: three times through the ROM, all three the same.
+/// Call once at start, before anything else uses the SHA accelerator.
+pub fn derive() -> DeviceKey {
+    let Some(block) = key_block() else {
+        return DeviceKey::Absent;
+    };
+    if !key_read_protected(block) {
+        return DeviceKey::Fault("the eFuse key can be read, so it is not used");
+    }
+    #[cfg(feature = "chip-s3")]
+    {
+        use zeroize::Zeroize;
+        const MESSAGE: &[u8] = b"espcrypt storage key v1";
+        let mut runs = [[0u8; 32]; 3];
+        for run in runs.iter_mut() {
+            match s3::hmac_rom(block, MESSAGE) {
+                Ok(result) => *run = result,
+                Err(_) => {
+                    runs.zeroize();
+                    return DeviceKey::Fault("the chip did not make its key");
+                }
+            }
+        }
+        let same = runs[0] == runs[1] && runs[1] == runs[2];
+        let blank = runs[0] == [0; 32] || runs[0] == [0xff; 32];
+        let key = runs[0];
+        runs.zeroize();
+        if !same || blank {
+            return DeviceKey::Fault("the chip made different keys");
+        }
+        DeviceKey::Ready(key)
+    }
+    #[cfg(not(feature = "chip-s3"))]
+    {
+        DeviceKey::Fault("this chip is not supported")
+    }
+}
 
-/// Self-test of the HMAC peripheral with a message that is not used for any
-/// key: for each way of asking it, a few runs with a short fingerprint of the
-/// result (never the result itself) and how long each step was busy.
-pub fn self_test(rom: bool) -> alloc::vec::Vec<alloc::string::String> {
+/// Self-test with a message that is not used for any key: a short
+/// fingerprint of each result (never the result itself).
+pub fn self_test() -> alloc::vec::Vec<alloc::string::String> {
     #[cfg(feature = "chip-s3")]
     {
         let mut out = alloc::vec::Vec::new();
@@ -112,27 +148,46 @@ pub fn self_test(rom: bool) -> alloc::vec::Vec<alloc::string::String> {
             return out;
         };
         out.push(alloc::format!("block {} read-protected {}", block, key_read_protected(block)));
-        const TEST: &[u8] = b"espcrypt hmac self-test";
-        for (name, fenced) in [("A", false), ("B", true)] {
-            for run in 0..4 {
-                let mut trace = s3::Trace::default();
-                let result = s3::hmac_traced(block, TEST, fenced, &mut trace);
-                out.push(alloc::format!("{}{} {} polls {:?} err {} stable {}", name, run, describe(&result), trace.polls, trace.error, trace.stable));
-            }
-        }
-        if rom {
-            for run in 0..4 {
-                let result = s3::hmac_rom(block, TEST);
-                out.push(alloc::format!("R{} {}", run, describe(&result)));
-            }
+        for run in 0..3 {
+            let result = s3::hmac_rom(block, b"espcrypt hmac self-test");
+            out.push(alloc::format!("R{} {}", run, describe(&result)));
         }
         out
     }
     #[cfg(not(feature = "chip-s3"))]
     {
-        let _ = rom;
         alloc::vec![alloc::string::String::from("not supported on this chip")]
     }
+}
+
+/// The PIN key derivation in hardware (`sha_hw`) still gives what software
+/// gives: after the HMAC the SHA accelerator must be usable as before.
+#[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+pub async fn sha_check() -> bool {
+    use hmac::Mac;
+    const PIN: &[u8] = b"espcrypt sha check";
+    const SALT: [u8; 16] = [7; 16];
+    const ROUNDS: u32 = 3;
+    let Some(hardware) = crate::sha_hw::derive_key(PIN, &SALT, ROUNDS).await else {
+        return false;
+    };
+    let prf = |data: &[u8]| -> [u8; 32] {
+        let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(PIN).unwrap();
+        mac.update(data);
+        mac.finalize().into_bytes().into()
+    };
+    let mut first = [0u8; 20];
+    first[..16].copy_from_slice(&SALT);
+    first[19] = 1;
+    let mut u = prf(&first);
+    let mut software = u;
+    for _ in 1..ROUNDS {
+        u = prf(&u);
+        for (total, byte) in software.iter_mut().zip(u) {
+            *total ^= byte;
+        }
+    }
+    hardware == software
 }
 
 #[cfg(feature = "chip-s3")]
@@ -149,77 +204,10 @@ fn describe(result: &Result<[u8; 32], &'static str>) -> alloc::string::String {
     }
 }
 
-/// Derives the chip's key. Call once at start, before anything else uses the
-/// SHA accelerator: the HMAC peripheral computes with it.
-pub fn derive() -> DeviceKey {
-    let Some(block) = key_block() else {
-        return DeviceKey::Absent;
-    };
-    if !key_read_protected(block) {
-        return DeviceKey::Fault("the eFuse key can be read, so it is not used");
-    }
-    // Switched off until the self-test shows which way of asking the HMAC
-    // peripheral gives the same key every time: a key that differs between
-    // starts would lock data away.
-    if !SEALING_ENABLED {
-        return DeviceKey::Fault("the chip key is not used by this firmware yet");
-    }
-    #[cfg(feature = "chip-s3")]
-    {
-        const MESSAGE: &[u8] = b"espcrypt storage key v1";
-        let Some(first) = s3::hmac(block, MESSAGE) else {
-            return DeviceKey::Fault("the chip did not make its key");
-        };
-        let Some(second) = s3::hmac(block, MESSAGE) else {
-            return DeviceKey::Fault("the chip did not make its key");
-        };
-        if first != second || first == [0; 32] || first == [0xff; 32] {
-            return DeviceKey::Fault("the chip made two different keys");
-        }
-        DeviceKey::Ready(first)
-    }
-    #[cfg(not(feature = "chip-s3"))]
-    {
-        DeviceKey::Fault("this chip is not supported")
-    }
-}
-
 #[cfg(feature = "chip-s3")]
 mod s3 {
-    const BASE: usize = 0x6003_E000;
-    const SET_START: usize = BASE + 0x40;
-    const SET_PARA_PURPOSE: usize = BASE + 0x44;
-    const SET_PARA_KEY: usize = BASE + 0x48;
-    const SET_PARA_FINISH: usize = BASE + 0x4c;
-    const SET_MESSAGE_ONE: usize = BASE + 0x50;
-    const SET_RESULT_FINISH: usize = BASE + 0x5c;
-    const QUERY_ERROR: usize = BASE + 0x68;
-    const QUERY_BUSY: usize = BASE + 0x6c;
-    const WR_MESSAGE: usize = BASE + 0x80;
-    const RD_RESULT: usize = BASE + 0xc0;
-    const ONE_BLOCK: usize = BASE + 0xf4;
-    const PURPOSE_UP: u32 = 8;
-
-    fn write(address: usize, value: u32) {
-        unsafe { (address as *mut u32).write_volatile(value) }
-    }
-
-    fn read(address: usize) -> u32 {
-        unsafe { (address as *const u32).read_volatile() }
-    }
-
-    fn wait_idle() -> bool {
-        for _ in 0..2_000_000 {
-            if read(QUERY_BUSY) == 0 {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Clocks on and resets released for HMAC, SHA and DS, as ESP-IDF does:
-    /// DS otherwise holds SHA in reset. SHA stays on afterwards: the PIN key
-    /// derivation uses it.
+    /// Clocks on and resets released for HMAC, SHA and DS, as ESP-IDF does
+    /// before an HMAC: DS otherwise holds SHA in reset.
     fn enable() {
         let system = esp_hal::peripherals::SYSTEM::regs();
         system.perip_clk_en1().modify(|_, w| {
@@ -239,132 +227,22 @@ mod s3 {
         });
     }
 
-    fn disable_hmac() {
+    /// Afterwards: SHA (and DS, which would hold it in reset) clocked and out
+    /// of reset, whatever the ROM left; the PIN key derivation uses SHA.
+    fn restore_sha() {
         let system = esp_hal::peripherals::SYSTEM::regs();
-        system
-            .perip_clk_en1()
-            .modify(|_, w| w.crypto_hmac_clk_en().clear_bit());
+        system.perip_clk_en1().modify(|_, w| {
+            w.crypto_sha_clk_en().set_bit();
+            w.crypto_ds_clk_en().set_bit()
+        });
+        system.perip_rst_en1().modify(|_, w| {
+            w.crypto_hmac_rst().clear_bit();
+            w.crypto_sha_rst().clear_bit();
+            w.crypto_ds_rst().clear_bit()
+        });
     }
 
-    /// HMAC-SHA-256(eFuse key `block`, `message`), `message` at most 55 bytes.
-    pub fn hmac(block: u8, message: &[u8]) -> Option<[u8; 32]> {
-        if message.len() > 55 || block > 5 {
-            return None;
-        }
-        let mut padded = [0u8; 64];
-        padded[..message.len()].copy_from_slice(message);
-        padded[message.len()] = 0x80;
-        // The length counts the 64-byte key block that HMAC hashes first.
-        let bits = (message.len() as u64) * 8 + 512;
-        padded[56..].copy_from_slice(&bits.to_be_bytes());
-
-        enable();
-        let result = calculate(block, &padded);
-        padded.fill(0);
-        disable_hmac();
-        result
-    }
-
-    #[derive(Default)]
-    pub struct Trace {
-        /// Polls until idle at: start, configure, message, one block, result.
-        pub polls: [u32; 5],
-        pub error: u32,
-        /// The result read twice, with a pause between, was the same.
-        pub stable: bool,
-    }
-
-    fn settle(fenced: bool) {
-        if fenced {
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            let _ = read(QUERY_BUSY);
-            for _ in 0..256 {
-                core::hint::spin_loop();
-            }
-        }
-    }
-
-    fn wait_counted(slot: &mut u32) -> bool {
-        for count in 0..2_000_000u32 {
-            if read(QUERY_BUSY) == 0 {
-                *slot = count;
-                return true;
-            }
-        }
-        *slot = u32::MAX;
-        false
-    }
-
-    fn pad(message: &[u8]) -> [u8; 64] {
-        let mut padded = [0u8; 64];
-        padded[..message.len()].copy_from_slice(message);
-        padded[message.len()] = 0x80;
-        let bits = (message.len() as u64) * 8 + 512;
-        padded[56..].copy_from_slice(&bits.to_be_bytes());
-        padded
-    }
-
-    pub fn hmac_traced(block: u8, message: &[u8], fenced: bool, trace: &mut Trace) -> Result<[u8; 32], &'static str> {
-        if message.len() > 55 || block > 5 {
-            return Err("bad input");
-        }
-        let padded = pad(message);
-        enable();
-        settle(fenced);
-        let result = (|| {
-            if !wait_counted(&mut trace.polls[0]) {
-                return Err("busy before start");
-            }
-            write(SET_START, 1);
-            settle(fenced);
-            if !wait_counted(&mut trace.polls[1]) {
-                return Err("busy after start");
-            }
-            write(SET_PARA_PURPOSE, PURPOSE_UP);
-            write(SET_PARA_KEY, u32::from(block));
-            write(SET_PARA_FINISH, 1);
-            settle(fenced);
-            if !wait_counted(&mut trace.polls[2]) {
-                return Err("busy after configure");
-            }
-            trace.error = read(QUERY_ERROR);
-            if trace.error != 0 {
-                write(SET_RESULT_FINISH, 2);
-                return Err("configure error");
-            }
-            for (index, chunk) in padded.chunks_exact(4).enumerate() {
-                write(WR_MESSAGE + index * 4, u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
-            write(SET_MESSAGE_ONE, 1);
-            settle(fenced);
-            if !wait_counted(&mut trace.polls[3]) {
-                return Err("busy after message");
-            }
-            write(ONE_BLOCK, 1);
-            settle(fenced);
-            if !wait_counted(&mut trace.polls[4]) {
-                return Err("busy after one block");
-            }
-            let mut first = [0u8; 32];
-            for index in 0..8 {
-                first[index * 4..index * 4 + 4].copy_from_slice(&read(RD_RESULT + index * 4).to_le_bytes());
-            }
-            for _ in 0..4096 {
-                core::hint::spin_loop();
-            }
-            let mut again = [0u8; 32];
-            for index in 0..8 {
-                again[index * 4..index * 4 + 4].copy_from_slice(&read(RD_RESULT + index * 4).to_le_bytes());
-            }
-            trace.stable = first == again;
-            write(SET_RESULT_FINISH, 2);
-            Ok(first)
-        })();
-        disable_hmac();
-        result
-    }
-
-    /// The same through the chip's ROM (`ets_hmac_calculate_message`).
+    /// HMAC-SHA-256(eFuse key `block`, `message`) by the ROM.
     pub fn hmac_rom(block: u8, message: &[u8]) -> Result<[u8; 32], &'static str> {
         type Plain = unsafe extern "C" fn();
         type Calculate = unsafe extern "C" fn(u32, *const u8, usize, *mut u8) -> i32;
@@ -388,47 +266,12 @@ mod s3 {
             rom_disable();
             status
         };
+        restore_sha();
         if status != 0 {
-            return Err("rom returned an error");
+            use zeroize::Zeroize;
+            out.zeroize();
+            return Err("the ROM refused");
         }
         Ok(out)
-    }
-
-    fn calculate(block: u8, padded: &[u8; 64]) -> Option<[u8; 32]> {
-        if !wait_idle() {
-            return None;
-        }
-        write(SET_START, 1);
-        if !wait_idle() {
-            return None;
-        }
-        write(SET_PARA_PURPOSE, PURPOSE_UP);
-        write(SET_PARA_KEY, u32::from(block));
-        write(SET_PARA_FINISH, 1);
-        if !wait_idle() {
-            return None;
-        }
-        if read(QUERY_ERROR) != 0 {
-            write(SET_RESULT_FINISH, 2);
-            return None;
-        }
-        for (index, chunk) in padded.chunks_exact(4).enumerate() {
-            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            write(WR_MESSAGE + index * 4, word);
-        }
-        write(SET_MESSAGE_ONE, 1);
-        if !wait_idle() {
-            return None;
-        }
-        write(ONE_BLOCK, 1);
-        if !wait_idle() {
-            return None;
-        }
-        let mut out = [0u8; 32];
-        for index in 0..8 {
-            out[index * 4..index * 4 + 4].copy_from_slice(&read(RD_RESULT + index * 4).to_le_bytes());
-        }
-        write(SET_RESULT_FINISH, 2);
-        Some(out)
     }
 }
