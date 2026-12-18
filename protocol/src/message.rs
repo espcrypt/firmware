@@ -128,6 +128,10 @@ pub enum Command {
     SlotDelete,
     SlotExport,
     SlotImport,
+    PwRead,
+    PwWriteBegin,
+    PwWrite,
+    PwWriteEnd,
 }
 
 impl Command {
@@ -198,6 +202,10 @@ impl Command {
             "slot_delete" => Self::SlotDelete,
             "slot_export" => Self::SlotExport,
             "slot_import" => Self::SlotImport,
+            "pw_read" => Self::PwRead,
+            "pw_write_begin" => Self::PwWriteBegin,
+            "pw_write" => Self::PwWrite,
+            "pw_write_end" => Self::PwWriteEnd,
             _ => return None,
         })
     }

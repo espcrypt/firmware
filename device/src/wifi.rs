@@ -321,7 +321,7 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
         TRAFFIC.signal(());
         {
             let (mut reader, mut writer) = socket.split();
-            alloc::boxed::Box::pin(crate::remote::serve(
+            alloc::boxed::Box::pin(crate::ws::serve(
                 shared,
                 &mut reader,
                 &mut writer,

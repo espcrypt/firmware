@@ -152,6 +152,8 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     rng: DeviceRng,
     import_buffer: Option<Vec<u8>>,
     import_received: usize,
+    pw_buffer: Option<Vec<u8>>,
+    pw_received: usize,
     import_revision: u32,
     // Size and hash of the sealed container for status, so a status poll does
     // not read the whole container from flash every time. Cleared by every
@@ -186,6 +188,17 @@ pub type SharedDeviceCommands<T> = Mutex<CriticalSectionRawMutex, DeviceCommands
 
 const LOCK_RETRY_MILLIS: u64 = 5;
 const MAX_OBJECTS: usize = 32;
+const PW_KIND: &str = "pwdb";
+const PW_MAX_BYTES: usize = 56 * 1024;
+const PW_CHUNK: usize = 6144;
+
+fn is_pw_row(item: &Value) -> bool {
+    item.get("kind").and_then(Value::as_str) == Some(PW_KIND)
+}
+
+fn object_count(rows: &[Value]) -> usize {
+    rows.iter().filter(|item| !is_pw_row(item)).count()
+}
 
 pub async fn lock_shared<T: esp_nvs::platform::Platform>(
     shared: &SharedDeviceCommands<T>,
@@ -245,6 +258,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             rng,
             import_buffer: None,
             import_received: 0,
+            pw_buffer: None,
+            pw_received: 0,
             import_revision: 0,
             status_container: None,
             restart_after_response: false,
@@ -837,6 +852,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
             }
             Command::Lock => {
+                if let Some(mut pending) = self.pw_buffer.take() {
+                    pending.fill(0);
+                }
+                self.pw_received = 0;
                 self.vault.lock();
                 (true, None, Value::Null)
             }
@@ -900,6 +919,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.rename_object(request.object_id, request.label.as_deref())
                     .await
             }
+            Command::PwRead => self.pw_read(request.offset, request.peek == Some(true)),
+            Command::PwWriteBegin => self.pw_write_begin(request.size),
+            Command::PwWrite => self.pw_write(request.offset, request.data.as_deref()),
+            Command::PwWriteEnd => self.pw_write_end().await,
             Command::BackupExport => self.backup_export(request.offset),
             Command::BackupImportBegin => self.backup_import_begin(request.size, request.rev),
             Command::BackupImportWrite => {
@@ -2377,7 +2400,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa" | "key")))
+            .filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa" | "key" | PW_KIND)))
             .map(|item| {
                 let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
                 let data = item.get("data").and_then(Value::as_str).unwrap_or("");
@@ -2434,7 +2457,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some(rows) = objects.as_array_mut() else {
             return (false, Some("locked"), Value::Null);
         };
-        if rows.len() >= MAX_OBJECTS {
+        if object_count(rows) >= MAX_OBJECTS {
             return (
                 false,
                 Some("all storage places are in use; delete an item first"),
@@ -2505,7 +2528,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 .cloned()
         });
         let Some(item) =
-            item.filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa" | "key")))
+            item.filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa" | "key" | PW_KIND)))
         else {
             return (false, Some("keyfile not found"), Value::Null);
         };
@@ -2712,7 +2735,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some(rows) = objects.as_array_mut() else {
             return (false, Some("locked"), Value::Null);
         };
-        if rows.len() >= MAX_OBJECTS {
+        if object_count(rows) >= MAX_OBJECTS {
             wipe_value(&mut objects);
             return (false, Some("all storage places are in use; delete an item first"), Value::Null);
         }
@@ -2992,7 +3015,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some(rows) = objects.as_array_mut() else {
             return (false, Some("locked"), Value::Null);
         };
-        if rows.len() >= MAX_OBJECTS {
+        if object_count(rows) >= MAX_OBJECTS {
             return (false, Some("maximum number of keys reached"), Value::Null);
         }
         let mut used = [false; 256];
@@ -3310,7 +3333,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         };
         let Some(index) = rows
             .iter()
-            .position(|item| item.get("id").and_then(Value::as_i64) == Some(id))
+            .position(|item| !is_pw_row(item) && item.get("id").and_then(Value::as_i64) == Some(id))
         else {
             return (false, Some("keyfile not found"), Value::Null);
         };
@@ -3341,7 +3364,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         };
         let Some(item) = objects.as_array_mut().and_then(|rows| {
             rows.iter_mut()
-                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id))
+                .find(|item| !is_pw_row(item) && item.get("id").and_then(Value::as_i64) == Some(id))
         }) else {
             return (
                 false,
@@ -3384,6 +3407,125 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         serialized.fill(0);
         wipe_value(objects);
         result
+    }
+
+    fn pw_read(&mut self, offset: Option<i64>, _peek: bool) -> (bool, Option<&'static str>, Value) {
+        if !self.vault.is_unlocked() {
+            return (false, Some("locked"), Value::Null);
+        }
+        let encoded = self.objects().and_then(|objects| {
+            objects
+                .as_array()?
+                .iter()
+                .find(|item| is_pw_row(item))
+                .and_then(|item| item.get("data").and_then(Value::as_str).map(String::from))
+        });
+        let mut blob = Vec::new();
+        if let Some(mut encoded) = encoded {
+            let ok = STANDARD.decode_vec(encoded.as_bytes(), &mut blob).is_ok();
+            encoded.zeroize();
+            if !ok {
+                blob.fill(0);
+                return (false, Some("the password store is damaged"), Value::Null);
+            }
+        }
+        let total = blob.len();
+        let offset = offset.filter(|value| *value > 0).unwrap_or(0) as usize;
+        if offset > total {
+            blob.fill(0);
+            return (false, Some("invalid offset"), Value::Null);
+        }
+        let count = (total - offset).min(PW_CHUNK);
+        let data = STANDARD.encode(&blob[offset..offset + count]);
+        blob.fill(0);
+        (
+            true,
+            None,
+            serde_json::json!({ "data": data, "offset": offset, "total": total, "rev": self.vault.revision() }),
+        )
+    }
+
+    fn pw_write_begin(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
+        if !self.vault.is_unlocked() {
+            return (false, Some("locked"), Value::Null);
+        }
+        if let Some(mut old) = self.pw_buffer.take() {
+            old.fill(0);
+        }
+        self.pw_received = 0;
+        let size = size.filter(|size| *size >= 0.0).unwrap_or(0.0) as usize;
+        if size > PW_MAX_BYTES {
+            return (false, Some("the password store is too large for the encrypted storage"), Value::Null);
+        }
+        if !fits_in_heap(size, 6) {
+            return (false, Some("not enough memory on this board for the password store"), Value::Null);
+        }
+        self.pw_buffer = Some(alloc::vec![0; size]);
+        (true, None, serde_json::json!({ "max": PW_MAX_BYTES }))
+    }
+
+    fn pw_write(&mut self, offset: Option<i64>, encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        let Some(buffer) = self.pw_buffer.as_mut() else {
+            return (false, Some("chunk out of order"), Value::Null);
+        };
+        let Some(offset) = offset
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|offset| *offset == self.pw_received)
+        else {
+            return (false, Some("chunk out of order"), Value::Null);
+        };
+        let mut decoded = Vec::new();
+        if STANDARD.decode_vec(encoded.unwrap_or(""), &mut decoded).is_err() {
+            decoded.fill(0);
+            return (false, Some("invalid chunk"), Value::Null);
+        }
+        if decoded.is_empty() || offset.saturating_add(decoded.len()) > buffer.len() {
+            decoded.fill(0);
+            return (false, Some("chunk out of order"), Value::Null);
+        }
+        let end = offset + decoded.len();
+        buffer[offset..end].copy_from_slice(&decoded);
+        decoded.fill(0);
+        self.pw_received = end;
+        (true, None, Value::Null)
+    }
+
+    async fn pw_write_end(&mut self) -> (bool, Option<&'static str>, Value) {
+        if !self.vault.is_unlocked() {
+            return (false, Some("locked"), Value::Null);
+        }
+        let Some(mut blob) = self.pw_buffer.take() else {
+            return (false, Some("chunk out of order"), Value::Null);
+        };
+        let received = self.pw_received;
+        self.pw_received = 0;
+        if received != blob.len() {
+            blob.fill(0);
+            return (false, Some("the password store is incomplete"), Value::Null);
+        }
+        let Some(mut objects) = self.objects() else {
+            blob.fill(0);
+            return (false, Some("locked"), Value::Null);
+        };
+        let Some(rows) = objects.as_array_mut() else {
+            blob.fill(0);
+            return (false, Some("locked"), Value::Null);
+        };
+        if let Some(index) = rows.iter().position(is_pw_row) {
+            let mut removed = rows.remove(index);
+            wipe_value(&mut removed);
+        }
+        let total = blob.len();
+        if total > 0 {
+            let mut encoded = STANDARD.encode(&blob);
+            rows.push(serde_json::json!({ "id": 0, "kind": PW_KIND, "label": "passwords", "app": "PWDB", "data": encoded }));
+            encoded.zeroize();
+        }
+        blob.fill(0);
+        match self.persist_objects(&mut objects).await {
+            Ok(()) => (true, None, serde_json::json!({ "total": total, "rev": self.vault.revision() })),
+            Err(()) => (false, Some("encrypted storage is full"), Value::Null),
+        }
     }
 
     fn backup_export(&mut self, offset: Option<i64>) -> (bool, Option<&'static str>, Value) {

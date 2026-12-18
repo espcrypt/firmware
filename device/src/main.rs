@@ -90,6 +90,7 @@ mod usb_cdc;
 mod wifi;
 mod mdns;
 mod remote;
+mod ws;
 #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
 
 /// How much of the stack was never used, for `status`. The stack is shared by
