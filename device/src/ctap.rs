@@ -16,6 +16,12 @@ use crate::{
 const CTAP_OK: u8 = 0x00;
 const CTAP_INVALID_COMMAND: u8 = 0x01;
 const CTAP_INVALID_PARAMETER: u8 = 0x02;
+const CTAP_INVALID_LENGTH: u8 = 0x03;
+const CTAP_INVALID_SEQ: u8 = 0x04;
+const CTAP_INVALID_OPTION: u8 = 0x2c;
+const CTAP_NO_CREDENTIALS: u8 = 0x2e;
+const CTAP_LARGE_BLOB_STORAGE_FULL: u8 = 0x3b;
+const CTAP_INTEGRITY_FAILURE: u8 = 0x3c;
 const CTAP_CREDENTIAL_EXCLUDED: u8 = 0x19;
 const CTAP_UNSUPPORTED_ALGORITHM: u8 = 0x26;
 const CTAP_KEY_STORE_FULL: u8 = 0x28;
@@ -34,6 +40,14 @@ const CTAP_PIN_POLICY: u8 = 0x37;
 const CTAP_REQUEST_TOO_LARGE: u8 = 0x39;
 const CTAP_OTHER: u8 = 0x7f;
 const MAX_MESSAGE: usize = 2048;
+/// Largest serialized large-blob array kept (CTAP asks at least 1024 bytes).
+const LARGE_BLOB_MAX: usize = 2048;
+const LARGE_BLOB_FRAGMENT: usize = MAX_MESSAGE - 64;
+const LARGE_BLOB_KEY: esp_nvs::Key = esp_nvs::Key::from_str("lblob");
+/// An empty CBOR array followed by the first 16 bytes of its SHA-256.
+const LARGE_BLOB_EMPTY: [u8; 17] = [
+    0x80, 0x76, 0xbe, 0x8b, 0x52, 0x8d, 0x00, 0x75, 0xf7, 0xaa, 0xe9, 0x8d, 0x6f, 0xa5, 0x7a, 0x6d, 0x3c,
+];
 const AAGUID: [u8; 16] = [
     0x7a, 0x4e, 0x2c, 0x91, 0x5b, 0x63, 0x4f, 0x0d, 0x9e, 0x21, 0xc4, 0x86, 0x3f, 0xb5, 0x10, 0x58,
 ];
@@ -54,6 +68,7 @@ impl Drop for HmacSecret {
 
 struct NextAssertion {
     hmac: Option<HmacSecret>,
+    large_blob_key: bool,
     slots: [u8; 50],
     count: usize,
     next: usize,
@@ -70,6 +85,10 @@ pub struct Ctap {
     failures_since_boot: u8,
     started_at: embassy_time::Instant,
     next_assertion: Option<NextAssertion>,
+    /// A large-blob array being written in fragments.
+    large_blob: Option<(Vec<u8>, usize)>,
+    /// The passkey of the last assertion, for the usage log.
+    pub used: Option<[u8; 33]>,
 }
 
 impl Ctap {
@@ -81,6 +100,8 @@ impl Ctap {
             failures_since_boot: 0,
             started_at: embassy_time::Instant::now(),
             next_assertion: None,
+            large_blob: None,
+            used: None,
         };
         result.forget_session(rng);
         result.new_key_agreement(rng);
@@ -147,6 +168,7 @@ impl Ctap {
                     .await
             }
             0x08 => self.get_next_assertion(&mut writer, store),
+            0x0c => self.large_blobs(&request[1..], &mut writer, store),
             _ => CTAP_INVALID_COMMAND,
         };
         if status != CTAP_OK {
@@ -162,17 +184,19 @@ impl Ctap {
     }
 
     fn get_info<T: Platform>(&self, writer: &mut Writer, store: &mut PersistentStore<T>) -> u8 {
-        writer.map(6);
+        writer.map(7);
         writer.int(1);
         writer.array(1);
         writer.text("FIDO_2_0");
         writer.int(2);
-        writer.array(1);
+        writer.array(3);
+        writer.text("credProtect");
         writer.text("hmac-secret");
+        writer.text("largeBlobKey");
         writer.int(3);
         writer.bytes(&AAGUID);
         writer.int(4);
-        writer.map(4);
+        writer.map(5);
         writer.text("rk");
         writer.boolean(true);
         writer.text("up");
@@ -181,11 +205,15 @@ impl Ctap {
         writer.boolean(false);
         writer.text("clientPin");
         writer.boolean(pin_is_set(store));
+        writer.text("largeBlobs");
+        writer.boolean(true);
         writer.int(5);
         writer.uint(MAX_MESSAGE as u64);
         writer.int(6);
         writer.array(1);
         writer.uint(1);
+        writer.int(0x0b);
+        writer.uint(LARGE_BLOB_MAX as u64);
         CTAP_OK
     }
 
@@ -214,6 +242,8 @@ impl Ctap {
         let mut pin_protocol = 0i64;
         let mut exclude_items: Option<&[u8]> = None;
         let mut hmac_secret = false;
+        let mut cred_protect: Option<u8> = None;
+        let mut large_blob_key = false;
 
         for _ in 0..pairs {
             let Some(key) = reader.int() else {
@@ -343,6 +373,19 @@ impl Ctap {
                                 return CTAP_INVALID_CBOR;
                             };
                             hmac_secret = value;
+                        } else if name == b"credProtect" {
+                            let Some(level) = reader.int().filter(|level| (1..=3).contains(level)) else {
+                                return CTAP_INVALID_PARAMETER;
+                            };
+                            cred_protect = Some(level as u8);
+                        } else if name == b"largeBlobKey" {
+                            let Some(value) = reader.boolean() else {
+                                return CTAP_INVALID_CBOR;
+                            };
+                            if !value {
+                                return CTAP_INVALID_OPTION;
+                            }
+                            large_blob_key = true;
                         } else if !reader.skip() {
                             return CTAP_INVALID_CBOR;
                         }
@@ -403,6 +446,10 @@ impl Ctap {
         }
         if !has_es256 {
             return CTAP_UNSUPPORTED_ALGORITHM;
+        }
+        // largeBlobKey is only for passkeys stored on the board.
+        if large_blob_key && !resident_key_requested {
+            return CTAP_INVALID_OPTION;
         }
         let mut flags = 0x01 | 0x40;
         if let Some(auth) = pin_auth {
@@ -473,11 +520,15 @@ impl Ctap {
         };
         let mut nonce = [0u8; 16];
         rng.fill_random(&mut nonce);
-        let tag = fido_crypto::hmac_sha256(&master, &[b"tag", &rp_hash, &nonce]);
+        // The first byte is the credProtect level (1 = none, as before), and
+        // levels 2 and 3 are covered by the tag so nobody can lower them.
+        let level = cred_protect.unwrap_or(1);
+        let tag = credential_tag(&master, &rp_hash, &nonce, level);
         let mut credential_id = [0u8; 33];
-        credential_id[0] = 1;
+        credential_id[0] = level;
         credential_id[1..17].copy_from_slice(&nonce);
         credential_id[17..].copy_from_slice(&tag[..16]);
+        let blob_key = large_blob_key.then(|| fido_crypto::hmac_sha256(&master, &[b"largeBlobKey", &rp_hash, &nonce]));
         let mut seed = fido_crypto::hmac_sha256(&master, &[b"key", &rp_hash, &nonce]);
         master.zeroize();
         let private_result = fido_crypto::private_from_seed(&seed);
@@ -495,7 +546,7 @@ impl Ctap {
             return CTAP_KEY_STORE_FULL;
         }
 
-        if hmac_secret {
+        if hmac_secret || cred_protect.is_some() {
             flags |= 0x80;
         }
         let counter = resident::next_counter(store);
@@ -509,13 +560,19 @@ impl Ctap {
         let mut cose = Writer::new(128);
         put_cose_public(&mut cose, &public, -7);
         auth_data.extend_from_slice(cose.as_slice());
-        if hmac_secret {
-            // The secret itself is derived from the credential when it is
+        if hmac_secret || cred_protect.is_some() {
+            // The hmac secret itself is derived from the credential when it is
             // used, so it works for stored and not-stored passkeys alike.
-            let mut extensions = Writer::new(32);
-            extensions.map(1);
-            extensions.text("hmac-secret");
-            extensions.boolean(true);
+            let mut extensions = Writer::new(48);
+            extensions.map(usize::from(hmac_secret) + usize::from(cred_protect.is_some()));
+            if let Some(level) = cred_protect {
+                extensions.text("credProtect");
+                extensions.uint(u64::from(level));
+            }
+            if hmac_secret {
+                extensions.text("hmac-secret");
+                extensions.boolean(true);
+            }
             auth_data.extend_from_slice(extensions.as_slice());
         }
         let digest = hash_parts(&auth_data, client_data_hash);
@@ -525,7 +582,7 @@ impl Ctap {
         };
         private.zeroize();
 
-        writer.map(3);
+        writer.map(if blob_key.is_some() { 4 } else { 3 });
         writer.int(1);
         writer.text("packed");
         writer.int(2);
@@ -536,6 +593,11 @@ impl Ctap {
         writer.int(-7);
         writer.text("sig");
         writer.bytes(&signature);
+        if let Some(mut key) = blob_key {
+            writer.int(5);
+            writer.bytes(&key);
+            key.zeroize();
+        }
         CTAP_OK
     }
 
@@ -558,6 +620,7 @@ impl Ctap {
         let mut pin_auth = None;
         let mut pin_protocol = 0i64;
         let mut hmac_request: Option<([u8; 64], &[u8], &[u8], i64)> = None;
+        let mut large_blob_key = false;
         for _ in 0..pairs {
             let Some(key) = reader.int() else {
                 return CTAP_INVALID_CBOR;
@@ -571,6 +634,16 @@ impl Ctap {
                         let Some(name) = reader.text() else {
                             return CTAP_INVALID_CBOR;
                         };
+                        if name == b"largeBlobKey" {
+                            let Some(value) = reader.boolean() else {
+                                return CTAP_INVALID_CBOR;
+                            };
+                            if !value {
+                                return CTAP_INVALID_OPTION;
+                            }
+                            large_blob_key = true;
+                            continue;
+                        }
                         if name != b"hmac-secret" {
                             if !reader.skip() {
                                 return CTAP_INVALID_CBOR;
@@ -734,7 +807,11 @@ impl Ctap {
                         let Some(id) = allow.bytes() else {
                             return CTAP_INVALID_CBOR;
                         };
-                        if !selected && credential_id_valid(store, id, &rp_id_hash) {
+                        // credProtect 3: only with the PIN.
+                        if !selected
+                            && credential_id_valid(store, id, &rp_id_hash)
+                            && (id[0] < 3 || flags & 0x04 != 0)
+                        {
                             credential_id.copy_from_slice(id);
                             selected = true;
                         }
@@ -744,16 +821,18 @@ impl Ctap {
                 }
             }
             if !selected {
-                return 0x2e;
+                return CTAP_NO_CREDENTIALS;
             }
             count = 0;
             total = 1;
         } else {
             let mut found = 0;
             for slot in 0..resident::RECORDS_MAX {
-                if resident::get(store, slot)
-                    .is_some_and(|record| record.rp_id_hash() == rp_id_hash)
-                {
+                // credProtect 2 and 3: not found without the PIN.
+                if resident::get(store, slot).is_some_and(|record| {
+                    record.rp_id_hash() == rp_id_hash
+                        && (record.credential_id()[0] < 2 || flags & 0x04 != 0)
+                }) {
                     let mut index = found;
                     while index > 0 {
                         let previous = resident::get(store, slots[index - 1] as usize)
@@ -771,7 +850,7 @@ impl Ctap {
                 }
             }
             if found == 0 {
-                return 0x2e;
+                return CTAP_NO_CREDENTIALS;
             }
             count = found;
             total = found;
@@ -798,10 +877,15 @@ impl Ctap {
             user.as_ref(),
             total,
             hmac.as_ref(),
+            large_blob_key,
             store,
         );
+        if status == CTAP_OK {
+            self.used = Some(credential_id);
+        }
         if status == CTAP_OK && allow_list.is_none() && total > 1 {
             self.next_assertion = Some(NextAssertion {
+                large_blob_key,
                 hmac,
                 slots,
                 count,
@@ -842,8 +926,12 @@ impl Ctap {
             Some(&record),
             1,
             state.hmac.as_ref(),
+            state.large_blob_key,
             store,
         );
+        if status == CTAP_OK {
+            self.used = record.credential_id().try_into().ok();
+        }
         if state_done {
             self.next_assertion = None;
         }
@@ -859,11 +947,15 @@ impl Ctap {
         user: Option<&Resident>,
         total: usize,
         hmac: Option<&HmacSecret>,
+        large_blob_key: bool,
         store: &mut PersistentStore<T>,
     ) -> u8 {
         let Some(mut master) = resident::master_key(store) else {
             return CTAP_OTHER;
         };
+        // Only passkeys stored on the board have a large-blob key.
+        let blob_key = (large_blob_key && user.is_some())
+            .then(|| fido_crypto::hmac_sha256(&master, &[b"largeBlobKey", rp_id_hash, &credential_id[1..17]]));
         let mut seed =
             fido_crypto::hmac_sha256(&master, &[b"key", rp_id_hash, &credential_id[1..17]]);
         // hmac-secret: CredRandom is derived from the credential (a separate
@@ -911,7 +1003,10 @@ impl Ctap {
         };
         private.zeroize();
 
-        let mut fields = 3 + if user.is_some() { 1 } else { 0 } + if total > 1 { 1 } else { 0 };
+        let mut fields = 3
+            + if user.is_some() { 1 } else { 0 }
+            + if total > 1 { 1 } else { 0 }
+            + if blob_key.is_some() { 1 } else { 0 };
         writer.map(fields);
         writer.int(1);
         writer.map(2);
@@ -951,7 +1046,137 @@ impl Ctap {
             writer.int(5);
             writer.uint(total as u64);
         }
+        if let Some(mut key) = blob_key {
+            writer.int(7);
+            writer.bytes(&key);
+            key.zeroize();
+        }
         CTAP_OK
+    }
+
+    /// authenticatorLargeBlobs: one serialized array (CBOR array plus a
+    /// 16-byte SHA-256 check) that sites keep encrypted data in, read and
+    /// written in fragments. Writing needs the PIN when one is set.
+    fn large_blobs<T: Platform>(
+        &mut self,
+        encoded: &[u8],
+        writer: &mut Writer,
+        store: &mut PersistentStore<T>,
+    ) -> u8 {
+        let mut reader = Reader::new(encoded);
+        let Some(pairs) = reader.map() else {
+            return CTAP_INVALID_CBOR;
+        };
+        let (mut get, mut set, mut offset, mut length) = (None, None, None, None);
+        let (mut pin_auth, mut pin_protocol) = (None, None);
+        for _ in 0..pairs {
+            let ok = match reader.int() {
+                Some(1) => reader.int().map(|v| get = Some(v)).is_some(),
+                Some(2) => reader.bytes().map(|v| set = Some(v)).is_some(),
+                Some(3) => reader.int().map(|v| offset = Some(v)).is_some(),
+                Some(4) => reader.int().map(|v| length = Some(v)).is_some(),
+                Some(5) => reader.bytes().map(|v| pin_auth = Some(v)).is_some(),
+                Some(6) => reader.int().map(|v| pin_protocol = Some(v)).is_some(),
+                Some(_) => reader.skip(),
+                None => false,
+            };
+            if !ok {
+                return CTAP_INVALID_CBOR;
+            }
+        }
+        let Some(offset) = offset.filter(|offset| *offset >= 0).map(|offset| offset as usize) else {
+            return CTAP_MISSING_PARAMETER;
+        };
+        match (get, set) {
+            (Some(_), Some(_)) | (None, None) => CTAP_INVALID_PARAMETER,
+            (Some(count), None) => {
+                if length.is_some() {
+                    return CTAP_INVALID_PARAMETER;
+                }
+                if count < 0 || count as usize > LARGE_BLOB_FRAGMENT {
+                    return CTAP_INVALID_LENGTH;
+                }
+                let stored = store
+                    .read_blob(&PASSKEY_NAMESPACE, &LARGE_BLOB_KEY)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| LARGE_BLOB_EMPTY.to_vec());
+                if offset > stored.len() {
+                    return CTAP_INVALID_PARAMETER;
+                }
+                let end = (offset + count as usize).min(stored.len());
+                writer.map(1);
+                writer.int(1);
+                writer.bytes(&stored[offset..end]);
+                CTAP_OK
+            }
+            (None, Some(fragment)) => {
+                if fragment.len() > LARGE_BLOB_FRAGMENT {
+                    return CTAP_INVALID_LENGTH;
+                }
+                if offset == 0 {
+                    let Some(total) = length else {
+                        return CTAP_INVALID_PARAMETER;
+                    };
+                    if total > LARGE_BLOB_MAX as i64 {
+                        return CTAP_LARGE_BLOB_STORAGE_FULL;
+                    }
+                    if total < 17 {
+                        return CTAP_INVALID_PARAMETER;
+                    }
+                    self.large_blob = Some((Vec::with_capacity(total as usize), total as usize));
+                } else if length.is_some() {
+                    return CTAP_INVALID_PARAMETER;
+                }
+                let Some((buffer, total)) = self.large_blob.as_ref() else {
+                    return CTAP_INVALID_SEQ;
+                };
+                if offset != buffer.len() {
+                    return CTAP_INVALID_SEQ;
+                }
+                if pin_is_set(store) {
+                    let Some(auth) = pin_auth else {
+                        return CTAP_PIN_REQUIRED;
+                    };
+                    if pin_protocol != Some(1) {
+                        return CTAP_INVALID_PARAMETER;
+                    }
+                    let digest: [u8; 32] = Sha256::digest(fragment).into();
+                    let mut message = [0xffu8; 32 + 2 + 4 + 32];
+                    message[32] = 0x0c;
+                    message[33] = 0x00;
+                    message[34..38].copy_from_slice(&(offset as u32).to_le_bytes());
+                    message[38..].copy_from_slice(&digest);
+                    let expected = fido_crypto::hmac_sha256(&self.pin_token, &[&message]);
+                    if auth.len() != 16 || !constant_time_equal(&expected[..16], auth) {
+                        return CTAP_PIN_AUTH_INVALID;
+                    }
+                }
+                if offset + fragment.len() > *total {
+                    return CTAP_INVALID_PARAMETER;
+                }
+                let total = *total;
+                let Some((buffer, _)) = self.large_blob.as_mut() else {
+                    return CTAP_INVALID_SEQ;
+                };
+                buffer.extend_from_slice(fragment);
+                if buffer.len() < total {
+                    return CTAP_OK;
+                }
+                let Some((buffer, _)) = self.large_blob.take() else {
+                    return CTAP_OTHER;
+                };
+                let (array, check) = buffer.split_at(buffer.len() - 16);
+                let digest = Sha256::digest(array);
+                if !constant_time_equal(&digest[..16], check) {
+                    return CTAP_INTEGRITY_FAILURE;
+                }
+                if store.write_blob(&PASSKEY_NAMESPACE, &LARGE_BLOB_KEY, &buffer).is_err() {
+                    return CTAP_OTHER;
+                }
+                CTAP_OK
+            }
+        }
     }
 
     fn client_pin<T: Platform>(
@@ -1324,18 +1549,28 @@ fn put_cose_public(writer: &mut Writer, public: &[u8; 64], algorithm: i64) {
     writer.bytes(&public[32..]);
 }
 
+/// The check part of a credential ID. Level 1 (no credProtect) keeps the
+/// original form, so passkeys made before stay valid.
+fn credential_tag(master: &[u8; 32], rp_id_hash: &[u8], nonce: &[u8], level: u8) -> [u8; 32] {
+    if level <= 1 {
+        fido_crypto::hmac_sha256(master, &[b"tag", rp_id_hash, nonce])
+    } else {
+        fido_crypto::hmac_sha256(master, &[b"tag", rp_id_hash, nonce, &[level]])
+    }
+}
+
 fn credential_id_valid<T: Platform>(
     store: &mut PersistentStore<T>,
     credential_id: &[u8],
     rp_id_hash: &[u8; 32],
 ) -> bool {
-    if credential_id.len() != 33 || credential_id[0] != 1 {
+    if credential_id.len() != 33 || !(1..=3).contains(&credential_id[0]) {
         return false;
     }
     let Some(mut master) = resident::master_key(store) else {
         return false;
     };
-    let tag = fido_crypto::hmac_sha256(&master, &[b"tag", rp_id_hash, &credential_id[1..17]]);
+    let tag = credential_tag(&master, rp_id_hash, &credential_id[1..17], credential_id[0]);
     master.zeroize();
     constant_time_equal(&tag[..16], &credential_id[17..])
 }

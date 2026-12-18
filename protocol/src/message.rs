@@ -27,6 +27,9 @@ pub struct Request<'a> {
     /// and the app asks for `status` every few seconds, which over Bluetooth
     /// is slow; only diagnostics need it.
     pub log: Option<bool>,
+    /// `read`: only looking (the app showing a list), not a use; the usage
+    /// log does not count it.
+    pub peek: Option<bool>,
 }
 
 impl<'a> Request<'a> {
@@ -103,6 +106,7 @@ pub enum Command {
     PasskeyWink,
     PasskeyExport,
     PasskeyImport,
+    PasskeyRename,
     RadioGet,
     RadioSet,
     RadioPair,
@@ -171,6 +175,7 @@ impl Command {
             "passkey_wink" => Self::PasskeyWink,
             "passkey_export" => Self::PasskeyExport,
             "passkey_import" => Self::PasskeyImport,
+            "passkey_rename" => Self::PasskeyRename,
             "radio_get" => Self::RadioGet,
             "radio_set" => Self::RadioSet,
             "radio_pair" => Self::RadioPair,

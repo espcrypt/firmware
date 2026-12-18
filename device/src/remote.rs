@@ -89,7 +89,7 @@ impl SessionHandler {
         let passkey_ready = lock_shared(shared).await.passkey_ready();
         Self {
             shared,
-            inner: SharedDeviceHandler::new(shared, passkey_ready),
+            inner: SharedDeviceHandler::new(shared, passkey_ready).over(crate::usage::VIA_WIFI),
             phase: Phase::Hello,
         }
     }

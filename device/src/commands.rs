@@ -177,6 +177,9 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
         any(feature = "chip-s2", feature = "chip-s3")
     ))]
     ctap: crate::ctap::Ctap,
+    usage: crate::usage::Usage,
+    /// The connection of the request being handled (crate::usage::VIA_*).
+    via: u8,
 }
 
 pub type SharedDeviceCommands<T> = Mutex<CriticalSectionRawMutex, DeviceCommands<T>>;
@@ -197,13 +200,20 @@ pub async fn lock_shared<T: esp_nvs::platform::Platform>(
 
 pub struct SharedDeviceHandler<'a, T: esp_nvs::platform::Platform> {
     shared: &'a SharedDeviceCommands<T>,
+    via: u8,
     #[cfg_attr(not(feature = "passkey-store"), allow(dead_code))]
     passkey_ready: bool,
 }
 
 impl<'a, T: esp_nvs::platform::Platform> SharedDeviceHandler<'a, T> {
     pub fn new(shared: &'a SharedDeviceCommands<T>, passkey_ready: bool) -> Self {
-        Self { shared, passkey_ready }
+        Self { shared, passkey_ready, via: crate::usage::VIA_USB }
+    }
+
+    /// The connection this handler serves, for the usage log and status.
+    pub fn over(mut self, via: u8) -> Self {
+        self.via = via;
+        self
     }
 }
 
@@ -257,6 +267,57 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 any(feature = "chip-s2", feature = "chip-s3")
             ))]
             ctap,
+            usage: crate::usage::Usage::new(),
+            via: crate::usage::VIA_USB,
+        }
+    }
+
+    /// Notes a use of an item in the usage log, and keeps the log right
+    /// when items are deleted or replaced.
+    fn note_usage(&mut self, command: Command, object_id: Option<i64>, passkey: Option<[u8; 33]>) {
+        use crate::usage::{OBJECTS, PASSKEYS, object_key, passkey_key};
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        match command {
+            Command::Read | Command::RsaSign | Command::RsaExport | Command::SshSign => {
+                if let Some(id) = object_id {
+                    self.usage.record(store, OBJECTS, object_key(id), self.via);
+                }
+            }
+            Command::Delete => {
+                if let Some(id) = object_id {
+                    self.usage.forget(store, OBJECTS, object_key(id));
+                }
+            }
+            Command::BackupImportEnd => self.usage.forget_all(store, OBJECTS),
+            Command::PasskeyDelete => {
+                if let Some(id) = passkey {
+                    self.usage.forget(store, PASSKEYS, passkey_key(&id));
+                }
+            }
+            Command::PasskeyReset => self.usage.forget_all(store, PASSKEYS),
+            _ => {}
+        }
+    }
+
+    /// Adds uses, last use and connection to a list row.
+    fn add_usage(&mut self, row: &mut Value, namespace: esp_nvs::Key, key: esp_nvs::Key) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let record = self.usage.get(store, namespace, key).json();
+        if let (Some(row), Some(record)) = (row.as_object_mut(), record.as_object()) {
+            for (name, value) in record {
+                row.insert(name.clone(), value.clone());
+            }
+        }
+    }
+
+    fn add_object_usage(&mut self, rows: &mut [Value]) {
+        for row in rows {
+            let id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
+            self.add_usage(row, crate::usage::OBJECTS, crate::usage::object_key(id));
         }
     }
 
@@ -660,6 +721,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     | Command::PasskeyWink
                     | Command::PasskeyExport
                     | Command::PasskeyImport
+                    | Command::PasskeyRename
             )
         {
             return (false, Some("unknown command"), Value::Null);
@@ -892,6 +954,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
             Command::PasskeyExport => self.passkey_export(),
             Command::PasskeyImport => self.passkey_import(request.data.as_deref()),
+            Command::PasskeyRename => self.passkey_rename(request.data.as_deref(), request.label.as_deref()),
             Command::RadioGet => (true, None, self.radio_status()),
             Command::RadioSet => self.set_radio(request.data.as_deref()).await,
             Command::RadioPair => self.pair_radio(request.label.as_deref()).await,
@@ -916,6 +979,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::OtaEnd => self.ota_end(),
             Command::SetTime => match request.time {
                 Some(unix) if unix > 1_600_000_000 => {
+                    crate::usage::set_time(unix);
                     #[cfg(all(
                         feature = "passkey-store",
                         any(feature = "chip-s2", feature = "chip-s3")
@@ -1206,6 +1270,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "maxCredentials": 50,
             "credentialBytes": 396,
             "touch": if touch == 1 { "auto" } else { "button" },
+            "rename": true,
+            "usage": true,
+            "extensions": ["credProtect", "hmac-secret", "largeBlobKey"],
             "storage": {
                 "usedEntries": stats.0,
                 "freeEntries": stats.1,
@@ -1236,10 +1303,18 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     "rpId": resident.rp_id,
                     "userName": resident.user_name,
                     "displayName": resident.display_name,
-                    "created": resident.created
+                    "created": resident.created,
+                    "protect": resident.credential_id[0],
+                    "slot": slot
                 }));
             }
             raw.fill(0);
+        }
+        for row in credentials.iter_mut() {
+            let id = row.get("id").and_then(Value::as_str).and_then(decode_credential_id);
+            if let Some(id) = id {
+                self.add_usage(row, crate::usage::PASSKEYS, crate::usage::passkey_key(&id));
+            }
         }
         (
             true,
@@ -1283,6 +1358,44 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         bump_passkey_revision(store);
         (true, None, Value::Null)
+    }
+
+    /// Changes the name shown for a passkey (its display name), in place.
+    fn passkey_rename(&mut self, encoded_id: Option<&str>, name: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        let Some(id) = encoded_id.and_then(decode_credential_id) else {
+            return (false, Some("invalid passkey id"), Value::Null);
+        };
+        let name = name.unwrap_or("").trim();
+        if name.is_empty() || name.len() > 64 {
+            return (false, Some("give the passkey a name (at most 64 bytes)"), Value::Null);
+        }
+        let Some(store) = self.store.as_mut() else {
+            return (false, Some("storage is not ready"), Value::Null);
+        };
+        for slot in 0..50 {
+            let key = resident_key(slot);
+            let Some(mut raw) = store
+                .read_blob(&crate::storage::PASSKEY_NAMESPACE, &key)
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            if raw.len() != 396 || raw.get(..33) != Some(id.as_slice()) {
+                raw.fill(0);
+                continue;
+            }
+            raw[324..389].fill(0);
+            raw[324..324 + name.len()].copy_from_slice(name.as_bytes());
+            let result = store.write_blob(&crate::storage::PASSKEY_NAMESPACE, &key, &raw);
+            raw.fill(0);
+            if result.is_err() {
+                return (false, Some("could not save the passkey"), Value::Null);
+            }
+            bump_passkey_revision(store);
+            return (true, None, Value::Null);
+        }
+        (false, Some("passkey not found"), Value::Null)
     }
 
     fn passkey_set_touch(&mut self, mode: Option<&str>) -> (bool, Option<&'static str>, Value) {
@@ -2204,13 +2317,13 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "containerHash": container_hash,
             "version": crate::ESP_APP_DESC.version(),
             "built": alloc::format!("{} {}", crate::ESP_APP_DESC.date(), crate::ESP_APP_DESC.time()),
-            "via": "usb",
+            "via": crate::usage::via_name(self.via),
             "heapFree": heap_free,
             "heapMin": crate::HEAP_MIN.load(core::sync::atomic::Ordering::Relaxed),
             "stackFree": crate::stack::free(),
             "kdf": "cpu",
             "uptime": embassy_time::Instant::now().as_secs(),
-            "clockSet": cfg!(all(
+            "clockSet": crate::usage::now().is_some() || cfg!(all(
                 feature = "passkey-store",
                 any(feature = "chip-s2", feature = "chip-s3")
             )) && {
@@ -2241,6 +2354,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "keyTypes": ["rsa", "ed25519", "p256", "p384"],
             "certificates": true,
             "dangerConfirm": true,
+            "usage": true,
+            "passkeyRename": true,
             "hardening": cfg!(feature = "chip-s3"),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
@@ -2249,7 +2364,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         })
     }
 
-    fn list_keyfiles(&self) -> (bool, Option<&'static str>, Value) {
+    fn list_keyfiles(&mut self) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
@@ -2282,6 +2397,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 })
             })
             .collect();
+        let mut rows = rows;
+        self.add_object_usage(&mut rows);
         (true, None, serde_json::json!({ "objects": rows }))
     }
 
@@ -2548,7 +2665,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// Keys in the encrypted storage (RSA, Ed25519, ECDSA P-256 and P-384):
     /// name, type, size, public key (SPKI DER, base64), a certificate if one
     /// is attached and whether the private key is kept.
-    fn rsa_list(&self) -> (bool, Option<&'static str>, Value) {
+    fn rsa_list(&mut self) -> (bool, Option<&'static str>, Value) {
         let Some(mut objects) = self.rsa_rows() else {
             return (false, Some("locked"), Value::Null);
         };
@@ -2571,6 +2688,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             })
             .collect();
         wipe_value(&mut objects);
+        let mut keys = keys;
+        self.add_object_usage(&mut keys);
         (true, None, serde_json::json!({ "keys": keys }))
     }
 
@@ -2795,7 +2914,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
-    fn list_ssh_keys(&self) -> (bool, Option<&'static str>, Value) {
+    fn list_ssh_keys(&mut self) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
@@ -2815,6 +2934,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 })
             })
             .collect();
+        let mut keys = keys;
+        self.add_object_usage(&mut keys);
         (true, None, serde_json::json!({ "keys": keys }))
     }
 
@@ -3431,9 +3552,11 @@ impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for DeviceComma
             return alloc::vec![0x7f];
         };
         let button = self.passkey_button.as_ref().unwrap_or(&self.boot_button);
-        self.ctap
-            .handle(request, store, &mut self.rng, button)
-            .await
+        let response = self.ctap.handle(request, store, &mut self.rng, button).await;
+        if let Some(id) = self.ctap.used.take() {
+            self.usage.record(store, crate::usage::PASSKEYS, crate::usage::passkey_key(&id), crate::usage::VIA_USB);
+        }
+        response
     }
 }
 
@@ -3732,7 +3855,18 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         if working {
             crate::wifi::wake_radio(request.command() != Some(Command::OtaWrite)).await;
         }
+        let command = request.command().filter(|_| request.peek != Some(true));
+        let object_id = request.object_id;
+        let passkey = (command == Some(Command::PasskeyDelete))
+            .then(|| request.data.as_deref().and_then(decode_credential_id))
+            .flatten();
         let (ok, error, result) = self.dispatch(request).await;
+        if let (true, Some(command)) = (ok, command) {
+            self.note_usage(command, object_id, passkey);
+        }
+        if let Some(store) = self.store.as_mut() {
+            self.usage.flush(store, false);
+        }
         if working {
             crate::wifi::rest_radio();
         }
@@ -3762,7 +3896,9 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for SharedDeviceHa
     type Error = Infallible;
 
     async fn handle(&mut self, request: &[u8]) -> Result<FixedVec<u8, 12_288>, Self::Error> {
-        lock_shared(self.shared).await.handle(request).await
+        let mut commands = lock_shared(self.shared).await;
+        commands.via = self.via;
+        commands.handle(request).await
     }
 
     fn too_large(&mut self) -> Result<FixedVec<u8, 12_288>, Self::Error> {

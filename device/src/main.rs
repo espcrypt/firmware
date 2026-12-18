@@ -52,6 +52,7 @@ mod devkey;
 mod harden;
 mod rsa_hw;
 mod storage;
+mod usage;
 #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 mod sha_hw;
 #[cfg(all(
