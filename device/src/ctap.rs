@@ -38,7 +38,22 @@ const AAGUID: [u8; 16] = [
     0x7a, 0x4e, 0x2c, 0x91, 0x5b, 0x63, 0x4f, 0x0d, 0x9e, 0x21, 0xc4, 0x86, 0x3f, 0xb5, 0x10, 0x58,
 ];
 
+/// The hmac-secret extension of one getAssertion: the shared secret with the
+/// platform and the one or two decrypted salts.
+struct HmacSecret {
+    shared: [u8; 32],
+    salts: Vec<u8>,
+}
+
+impl Drop for HmacSecret {
+    fn drop(&mut self) {
+        self.shared.zeroize();
+        self.salts.zeroize();
+    }
+}
+
 struct NextAssertion {
+    hmac: Option<HmacSecret>,
     slots: [u8; 50],
     count: usize,
     next: usize,
@@ -147,10 +162,13 @@ impl Ctap {
     }
 
     fn get_info<T: Platform>(&self, writer: &mut Writer, store: &mut PersistentStore<T>) -> u8 {
-        writer.map(5);
+        writer.map(6);
         writer.int(1);
         writer.array(1);
         writer.text("FIDO_2_0");
+        writer.int(2);
+        writer.array(1);
+        writer.text("hmac-secret");
         writer.int(3);
         writer.bytes(&AAGUID);
         writer.int(4);
@@ -195,6 +213,7 @@ impl Ctap {
         let mut pin_auth: Option<&[u8]> = None;
         let mut pin_protocol = 0i64;
         let mut exclude_items: Option<&[u8]> = None;
+        let mut hmac_secret = false;
 
         for _ in 0..pairs {
             let Some(key) = reader.int() else {
@@ -309,6 +328,24 @@ impl Ctap {
                     exclude_items = reader.item();
                     if exclude_items.is_none() {
                         return CTAP_INVALID_CBOR;
+                    }
+                }
+                6 => {
+                    let Some(fields) = reader.map() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    for _ in 0..fields {
+                        let Some(name) = reader.text() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        if name == b"hmac-secret" {
+                            let Some(value) = reader.boolean() else {
+                                return CTAP_INVALID_CBOR;
+                            };
+                            hmac_secret = value;
+                        } else if !reader.skip() {
+                            return CTAP_INVALID_CBOR;
+                        }
                     }
                 }
                 7 => {
@@ -458,6 +495,9 @@ impl Ctap {
             return CTAP_KEY_STORE_FULL;
         }
 
+        if hmac_secret {
+            flags |= 0x80;
+        }
         let counter = resident::next_counter(store);
         let mut auth_data = Vec::with_capacity(256);
         auth_data.extend_from_slice(&rp_hash);
@@ -469,6 +509,15 @@ impl Ctap {
         let mut cose = Writer::new(128);
         put_cose_public(&mut cose, &public, -7);
         auth_data.extend_from_slice(cose.as_slice());
+        if hmac_secret {
+            // The secret itself is derived from the credential when it is
+            // used, so it works for stored and not-stored passkeys alike.
+            let mut extensions = Writer::new(32);
+            extensions.map(1);
+            extensions.text("hmac-secret");
+            extensions.boolean(true);
+            auth_data.extend_from_slice(extensions.as_slice());
+        }
         let digest = hash_parts(&auth_data, client_data_hash);
         let Some(signature) = fido_crypto::sign_digest_der(&private, &digest) else {
             private.zeroize();
@@ -508,11 +557,49 @@ impl Ctap {
         let mut uv = false;
         let mut pin_auth = None;
         let mut pin_protocol = 0i64;
+        let mut hmac_request: Option<([u8; 64], &[u8], &[u8], i64)> = None;
         for _ in 0..pairs {
             let Some(key) = reader.int() else {
                 return CTAP_INVALID_CBOR;
             };
             match key {
+                4 => {
+                    let Some(fields) = reader.map() else {
+                        return CTAP_INVALID_CBOR;
+                    };
+                    for _ in 0..fields {
+                        let Some(name) = reader.text() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        if name != b"hmac-secret" {
+                            if !reader.skip() {
+                                return CTAP_INVALID_CBOR;
+                            }
+                            continue;
+                        }
+                        let Some(inputs) = reader.map() else {
+                            return CTAP_INVALID_CBOR;
+                        };
+                        let (mut platform, mut salt_enc, mut salt_auth, mut protocol) = (None, None, None, 1i64);
+                        for _ in 0..inputs {
+                            let ok = match reader.int() {
+                                Some(1) => read_cose_public(&mut reader).map(|v| platform = Some(v)).is_some(),
+                                Some(2) => reader.bytes().map(|v| salt_enc = Some(v)).is_some(),
+                                Some(3) => reader.bytes().map(|v| salt_auth = Some(v)).is_some(),
+                                Some(4) => reader.int().map(|v| protocol = v).is_some(),
+                                Some(_) => reader.skip(),
+                                None => false,
+                            };
+                            if !ok {
+                                return CTAP_INVALID_CBOR;
+                            }
+                        }
+                        let (Some(platform), Some(salt_enc), Some(salt_auth)) = (platform, salt_enc, salt_auth) else {
+                            return CTAP_MISSING_PARAMETER;
+                        };
+                        hmac_request = Some((platform, salt_enc, salt_auth, protocol));
+                    }
+                }
                 1 => {
                     let Some(rp_id) = reader.text().filter(|rp_id| !rp_id.is_empty()) else {
                         return CTAP_INVALID_CBOR;
@@ -597,6 +684,33 @@ impl Ctap {
             return CTAP_UNSUPPORTED_OPTION;
         }
 
+        // hmac-secret: agree on a key with the platform (the same key
+        // agreement as for the PIN), check the salts are from it, decrypt them.
+        let mut hmac = None;
+        if let Some((platform, salt_enc, salt_auth, protocol)) = hmac_request {
+            if protocol != 1 {
+                return CTAP_INVALID_PARAMETER;
+            }
+            if !matches!(salt_enc.len(), 32 | 64) || salt_auth.len() != 16 {
+                return CTAP_INVALID_PARAMETER;
+            }
+            let Some(mut ecdh) = fido_crypto::ecdh(&self.ka_private, &platform) else {
+                return CTAP_INVALID_PARAMETER;
+            };
+            let shared: [u8; 32] = Sha256::digest(ecdh).into();
+            ecdh.zeroize();
+            let mut secret = HmacSecret { shared, salts: Vec::new() };
+            let expected = fido_crypto::hmac_sha256(&secret.shared, &[salt_enc]);
+            if !constant_time_equal(&expected[..16], salt_auth) {
+                return CTAP_PIN_AUTH_INVALID; // CTAP 2.1: saltAuth wrong
+            }
+            let Some(salts) = fido_crypto::aes256_cbc(false, &secret.shared, salt_enc) else {
+                return CTAP_INVALID_PARAMETER;
+            };
+            secret.salts = salts;
+            hmac = Some(secret);
+        }
+
         self.next_assertion = None;
         let mut slots = [0u8; 50];
         let count;
@@ -675,8 +789,20 @@ impl Ctap {
             flags |= 0x01;
         }
         let user = resident::find(store, &credential_id).map(|(_, record)| record);
-        if allow_list.is_none() && total > 1 {
+        let status = Self::write_assertion(
+            writer,
+            &credential_id,
+            &rp_id_hash,
+            &client_data_hash,
+            flags,
+            user.as_ref(),
+            total,
+            hmac.as_ref(),
+            store,
+        );
+        if status == CTAP_OK && allow_list.is_none() && total > 1 {
             self.next_assertion = Some(NextAssertion {
+                hmac,
                 slots,
                 count,
                 next: 1,
@@ -686,16 +812,7 @@ impl Ctap {
                 at: embassy_time::Instant::now(),
             });
         }
-        Self::write_assertion(
-            writer,
-            &credential_id,
-            &rp_id_hash,
-            &client_data_hash,
-            flags,
-            user.as_ref(),
-            total,
-            store,
-        )
+        status
     }
 
     fn get_next_assertion<T: Platform>(
@@ -724,6 +841,7 @@ impl Ctap {
             state.flags,
             Some(&record),
             1,
+            state.hmac.as_ref(),
             store,
         );
         if state_done {
@@ -740,6 +858,7 @@ impl Ctap {
         flags: u8,
         user: Option<&Resident>,
         total: usize,
+        hmac: Option<&HmacSecret>,
         store: &mut PersistentStore<T>,
     ) -> u8 {
         let Some(mut master) = resident::master_key(store) else {
@@ -747,16 +866,44 @@ impl Ctap {
         };
         let mut seed =
             fido_crypto::hmac_sha256(&master, &[b"key", rp_id_hash, &credential_id[1..17]]);
+        // hmac-secret: CredRandom is derived from the credential (a separate
+        // one with and without the PIN, as CTAP asks), then HMAC of each salt.
+        let mut extensions = None;
+        if let Some(hmac) = hmac {
+            let uv: &[u8] = if flags & 0x04 != 0 { b"uv" } else { b"up" };
+            let mut cred_random =
+                fido_crypto::hmac_sha256(&master, &[b"hmac-secret", rp_id_hash, &credential_id[1..17], uv]);
+            let mut output = Vec::with_capacity(hmac.salts.len());
+            for salt in hmac.salts.chunks_exact(32) {
+                output.extend_from_slice(&fido_crypto::hmac_sha256(&cred_random, &[salt]));
+            }
+            cred_random.zeroize();
+            let encrypted = fido_crypto::aes256_cbc(true, &hmac.shared, &output);
+            output.zeroize();
+            let Some(encrypted) = encrypted else {
+                master.zeroize();
+                seed.zeroize();
+                return CTAP_OTHER;
+            };
+            let mut ext = Writer::new(96);
+            ext.map(1);
+            ext.text("hmac-secret");
+            ext.bytes(&encrypted);
+            extensions = Some(ext);
+        }
         master.zeroize();
         let private_result = fido_crypto::private_from_seed(&seed);
         seed.zeroize();
         let Some(mut private) = private_result else {
             return CTAP_OTHER;
         };
-        let mut auth_data = [0u8; 37];
-        auth_data[..32].copy_from_slice(rp_id_hash);
-        auth_data[32] = flags;
-        auth_data[33..].copy_from_slice(&resident::next_counter(store).to_be_bytes());
+        let mut auth_data = Vec::with_capacity(37 + 96);
+        auth_data.extend_from_slice(rp_id_hash);
+        auth_data.push(flags | if extensions.is_some() { 0x80 } else { 0 });
+        auth_data.extend_from_slice(&resident::next_counter(store).to_be_bytes());
+        if let Some(ext) = &extensions {
+            auth_data.extend_from_slice(ext.as_slice());
+        }
         let digest = hash_parts(&auth_data, client_data_hash);
         let Some(signature) = fido_crypto::sign_digest_der(&private, &digest) else {
             private.zeroize();
