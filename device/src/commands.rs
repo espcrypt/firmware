@@ -917,6 +917,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
             }
             Command::KeySetCert => self.key_set_cert(request.object_id, request.data.as_deref()).await,
+            Command::KeySetSsh => self.key_set_ssh(request.object_id, request.label.as_deref()).await,
             Command::RsaSign => self.rsa_sign(request.object_id, request.data.as_deref()),
             Command::RsaExport => self.rsa_export(request.object_id).await,
             Command::HardenCheck => (true, None, self.harden_status()),
@@ -2356,6 +2357,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "dangerConfirm": true,
             "usage": true,
             "passkeyRename": true,
+            "sshKeyTypes": ["ed25519", "p256", "p384", "rsa"],
             "hardening": cfg!(feature = "chip-s3"),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
@@ -2684,6 +2686,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     "cert": item.get("cert").and_then(Value::as_str).unwrap_or(""),
                     "private": item.get("priv").and_then(Value::as_str).is_some_and(|text| !text.is_empty()),
                     "origin": item.get("origin").and_then(Value::as_str).unwrap_or(""),
+                    "ssh": item.get("ssh").and_then(Value::as_bool).unwrap_or(false),
                 })
             })
             .collect();
@@ -2906,6 +2909,43 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 object.remove("cert");
             } else {
                 object.insert("cert".into(), Value::from(STANDARD.encode(&der)));
+            }
+        }
+        match self.persist_objects(&mut objects).await {
+            Ok(()) => (true, None, Value::Null),
+            Err(()) => (false, Some("encrypted storage is full"), Value::Null),
+        }
+    }
+
+    /// Marks key `object_id` as an SSH key (`label` "on") or not ("off"):
+    /// the app's SSH agent then offers it, whatever its type.
+    async fn key_set_ssh(&mut self, object_id: Option<i64>, mode: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        let on = match mode {
+            Some("on") => true,
+            Some("off") => false,
+            _ => return (false, Some("expected on or off"), Value::Null),
+        };
+        let Some(mut objects) = self.rsa_rows() else {
+            return (false, Some("locked"), Value::Null);
+        };
+        let id = object_id.unwrap_or(0);
+        let Some(row) = objects.as_array_mut().and_then(|rows| {
+            rows.iter_mut()
+                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id) && Self::is_key_object(item))
+        }) else {
+            wipe_value(&mut objects);
+            return (false, Some("key not found"), Value::Null);
+        };
+        let has_private = row.get("priv").and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+        if on && !has_private {
+            wipe_value(&mut objects);
+            return (false, Some("a public key alone cannot sign in"), Value::Null);
+        }
+        if let Some(object) = row.as_object_mut() {
+            if on {
+                object.insert("ssh".into(), Value::Bool(true));
+            } else {
+                object.remove("ssh");
             }
         }
         match self.persist_objects(&mut objects).await {
