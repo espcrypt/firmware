@@ -638,6 +638,12 @@ impl<T: Platform> PersistentStore<T> {
         Ok(())
     }
 
+    /// Pages taken into use since the partition was formatted (see
+    /// `Nvs::pages_used`): about the erases of each sector times the pages.
+    pub fn pages_used(&self) -> u32 {
+        self.nvs.pages_used()
+    }
+
     pub fn entry_counts(&mut self) -> Option<(u32, u32, u32)> {
         let stats = self.nvs.statistics().ok()?.entries_overall;
         let used = stats.written;

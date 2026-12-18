@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 #![feature(impl_trait_in_assoc_type)]
+#![recursion_limit = "256"]
 
 extern crate alloc;
 

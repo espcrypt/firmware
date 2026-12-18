@@ -271,6 +271,13 @@ impl<T: Platform> Nvs<T> {
         self.hal
     }
 
+    /// How many pages have been taken into use since the partition was
+    /// formatted (the next page sequence). Divided by the number of pages it
+    /// is about how often each flash sector was erased: a measure of wear.
+    pub fn pages_used(&self) -> u32 {
+        self.get_next_sequence()
+    }
+
     /// Returns detailed statistics about the NVS partition usage
     pub fn statistics(&mut self) -> Result<NvsStatistics, Error> {
         if self.faulted {

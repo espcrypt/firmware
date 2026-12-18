@@ -45,7 +45,9 @@ hmac = { version = "0.12", default-features = false }
 sha1 = { version = "0.10", default-features = false, optional = true }
 aes = { version = "0.8", default-features = false }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
-p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "alloc"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "alloc"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["pkcs8", "alloc", "zeroize"] }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 spin = { version = "0.9", default-features = false, features = ["once", "portable_atomic", "spin_mutex"] }
 esp-wifi = { version = "=0.15.1", default-features = false, features = ["builtin-scheduler"], optional = true }

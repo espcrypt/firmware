@@ -529,6 +529,40 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         false
     }
 
+    /// For dangerous actions: press BOOT once, then hold BOOT for two
+    /// seconds, all within `seconds`. The LED blinks white for the press,
+    /// then shows "busy" while it waits for the hold.
+    async fn confirm_danger(&mut self, seconds: u64) -> bool {
+        if !self.confirm_boot(seconds).await {
+            return false;
+        }
+        crate::led::set_state(crate::led::BUSY);
+        let mut elapsed_ms = 0u64;
+        // Released after the first press...
+        while self.boot_button.is_low() {
+            if elapsed_ms >= seconds * 1000 {
+                return false;
+            }
+            Timer::after_millis(10).await;
+            elapsed_ms += 10;
+        }
+        // ...then held down for 2 s in one go.
+        let mut held_ms = 0u64;
+        while elapsed_ms < seconds * 1000 {
+            if self.boot_button.is_low() {
+                held_ms += 10;
+                if held_ms >= 2000 {
+                    return true;
+                }
+            } else {
+                held_ms = 0;
+            }
+            Timer::after_millis(10).await;
+            elapsed_ms += 10;
+        }
+        false
+    }
+
     async fn confirm_passkey_presence(&mut self) -> bool {
         let auto = self
             .store
@@ -812,7 +846,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::BackupImportEnd => self.backup_import_end(),
             Command::RsaList => self.rsa_list(),
             Command::RsaImport => self.rsa_import(request.label.as_deref(), request.data.as_deref()).await,
-            Command::RsaGenerate => self.rsa_generate(request.label.as_deref(), request.size).await,
+            Command::RsaGenerate => self.rsa_generate(request.label.as_deref(), request.size, request.app.as_deref()).await,
+            Command::DangerConfirm => {
+                if self.confirm_danger(30).await {
+                    (true, None, Value::Null)
+                } else {
+                    (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null)
+                }
+            }
+            Command::KeySetCert => self.key_set_cert(request.object_id, request.data.as_deref()).await,
             Command::RsaSign => self.rsa_sign(request.object_id, request.data.as_deref()),
             Command::RsaExport => self.rsa_export(request.object_id).await,
             Command::HardenCheck => (true, None, self.harden_status()),
@@ -2034,6 +2076,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let mut revision = self.vault.revision();
         let mut container_hash = String::new();
         let mut entry_counts = (0u32, 0u32, 0u32);
+        let mut pages_used = 0u32;
         // Change counters of what is kept outside the container, so a mirror
         // sees that passkeys or slots changed, also while this is locked.
         let mut passkey_revision = 0u32;
@@ -2051,6 +2094,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 .flatten()
                 .unwrap_or(0);
             entry_counts = store.entry_counts().unwrap_or_default();
+            pages_used = store.pages_used();
             revision = store
                 .read_u32(
                     &crate::storage::VAULT_NAMESPACE,
@@ -2104,7 +2148,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "maxContainerBytes": espcrypt_vault_core::MAX_CONTAINER_BYTES,
             "maxObjects": MAX_OBJECTS,
             "maxObjectBytes": 4096,
-            "objects": self.vault.objects_json().map(espcrypt_vault_core::count_objects).unwrap_or(0)
+            "objects": self.vault.objects_json().map(espcrypt_vault_core::count_objects).unwrap_or(0),
+            // Flash wear: pages taken into use since the storage was made, and
+            // the erases each 4 KB sector stands (100,000 for this flash).
+            "pagesUsed": pages_used,
+            "pageBytes": 4096,
+            "eraseCycles": 100_000
         });
         let radio = self.radio_status();
         let passkey_enabled = cfg!(all(
@@ -2189,6 +2238,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "ssh": cfg!(feature = "ssh"),
             "rsaKeys": true,
             "rsaExport": true,
+            "keyTypes": ["rsa", "ed25519", "p256", "p384"],
+            "certificates": true,
+            "dangerConfirm": true,
             "hardening": cfg!(feature = "chip-s3"),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
@@ -2208,7 +2260,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa")))
+            .filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa" | "key")))
             .map(|item| {
                 let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
                 let data = item.get("data").and_then(Value::as_str).unwrap_or("");
@@ -2334,7 +2386,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 .cloned()
         });
         let Some(item) =
-            item.filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa")))
+            item.filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa" | "key")))
         else {
             return (false, Some("keyfile not found"), Value::Null);
         };
@@ -2376,8 +2428,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if let Err(reason) = crate::harden::chip_key_blockers(self.store.is_some()) {
             return (false, Some(reason), Value::Null);
         }
-        if !self.confirm_boot(30).await {
-            return (false, Some("not confirmed: press BOOT within 30 seconds"), Value::Null);
+        if !self.confirm_danger(30).await {
+            return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
         }
         // Checked again: the press took time.
         if let Err(reason) = crate::harden::chip_key_blockers(self.store.is_some()) {
@@ -2447,8 +2499,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         {
             return (false, Some(reason), Value::Null);
         }
-        if !self.confirm_boot(30).await {
-            return (false, Some("not confirmed: press BOOT within 30 seconds"), Value::Null);
+        if !self.confirm_danger(30).await {
+            return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
         }
         if let Err(reason) = crate::harden::secure_boot_blockers(self.chip_key_on(), self.ota_active) {
             return (false, Some(reason), Value::Null);
@@ -2480,8 +2532,22 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         (1..=255u64).find(|id| !used[*id as usize])
     }
 
-    /// RSA keys in the encrypted storage: name, size, public key (SPKI DER,
-    /// base64) and whether the private key is kept. Private keys never leave.
+    fn is_key_object(item: &Value) -> bool {
+        matches!(item.get("kind").and_then(Value::as_str), Some("rsa" | "key"))
+    }
+
+    /// "rsa", "ed25519", "p256" or "p384".
+    fn key_alg(item: &Value) -> &str {
+        if item.get("kind").and_then(Value::as_str) == Some("rsa") {
+            "rsa"
+        } else {
+            item.get("alg").and_then(Value::as_str).unwrap_or("")
+        }
+    }
+
+    /// Keys in the encrypted storage (RSA, Ed25519, ECDSA P-256 and P-384):
+    /// name, type, size, public key (SPKI DER, base64), a certificate if one
+    /// is attached and whether the private key is kept.
     fn rsa_list(&self) -> (bool, Option<&'static str>, Value) {
         let Some(mut objects) = self.rsa_rows() else {
             return (false, Some("locked"), Value::Null);
@@ -2490,13 +2556,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|item| item.get("kind").and_then(Value::as_str) == Some("rsa"))
+            .filter(|item| Self::is_key_object(item))
             .map(|item| {
                 serde_json::json!({
                     "id": item.get("id").and_then(Value::as_i64).unwrap_or(0),
                     "label": item.get("label").and_then(Value::as_str).unwrap_or(""),
+                    "alg": Self::key_alg(item),
                     "bits": item.get("bits").and_then(Value::as_u64).unwrap_or(0),
                     "pub": item.get("pub").and_then(Value::as_str).unwrap_or(""),
+                    "cert": item.get("cert").and_then(Value::as_str).unwrap_or(""),
                     "private": item.get("priv").and_then(Value::as_str).is_some_and(|text| !text.is_empty()),
                     "origin": item.get("origin").and_then(Value::as_str).unwrap_or(""),
                 })
@@ -2509,7 +2577,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     async fn rsa_store(
         &mut self,
         label: Option<&str>,
-        key: RsaKeyMaterial,
+        key: KeyMaterial,
         origin: &str,
     ) -> (bool, Option<&'static str>, Value) {
         let label = label.unwrap_or("").trim();
@@ -2532,30 +2600,37 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         };
         let public_b64 = STANDARD.encode(&key.public_der);
         let mut private_b64 = key.private_der.as_ref().map(|der| STANDARD.encode(der)).unwrap_or_default();
-        rows.push(serde_json::json!({
+        let mut row = serde_json::json!({
             "id": id,
-            "kind": "rsa",
+            "kind": if key.alg == "rsa" { "rsa" } else { "key" },
             "label": label,
             "bits": key.bits,
             "origin": origin,
             "priv": private_b64,
             "pub": public_b64,
-        }));
+        });
+        if key.alg != "rsa" {
+            if let Some(object) = row.as_object_mut() {
+                object.insert("alg".into(), Value::from(key.alg));
+            }
+        }
+        rows.push(row);
         private_b64.zeroize();
+        let alg = key.alg;
         drop(key);
         match self.persist_objects(&mut objects).await {
             Ok(()) => (
                 true,
                 None,
-                serde_json::json!({ "id": id, "pub": public_b64 }),
+                serde_json::json!({ "id": id, "pub": public_b64, "alg": alg }),
             ),
             Err(()) => (false, Some("encrypted storage is full"), Value::Null),
         }
     }
 
-    /// `data`: base64 DER of a private key (PKCS#8 or PKCS#1) or a public key
-    /// (SubjectPublicKeyInfo or PKCS#1). The app turns PEM, OpenSSH and other
-    /// formats into DER first.
+    /// `data`: base64 DER of a private key (PKCS#8, or PKCS#1 for RSA) or a
+    /// public key (SubjectPublicKeyInfo, or PKCS#1 for RSA). The app turns
+    /// PEM, OpenSSH and other formats into DER first.
     async fn rsa_import(&mut self, label: Option<&str>, data: Option<&str>) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
@@ -2563,9 +2638,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let mut der = Vec::new();
         if STANDARD.decode_vec(data.unwrap_or(""), &mut der).is_err() || der.is_empty() || der.len() > 6144 {
             der.zeroize();
-            return (false, Some("expected an RSA key"), Value::Null);
+            return (false, Some("expected a key"), Value::Null);
         }
-        let material = RsaKeyMaterial::from_der(&der);
+        let material = KeyMaterial::from_der(&der);
         der.zeroize();
         match material {
             Ok(material) => self.rsa_store(label, material, "imported").await,
@@ -2573,23 +2648,37 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
-    async fn rsa_generate(&mut self, label: Option<&str>, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
+    /// `alg`: "rsa" (with `size` bits, by the RSA accelerator), "ed25519",
+    /// "p256" or "p384".
+    async fn rsa_generate(
+        &mut self,
+        label: Option<&str>,
+        size: Option<f64>,
+        alg: Option<&str>,
+    ) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
         if label.unwrap_or("").trim().is_empty() {
             return (false, Some("give the key a name (at most 64 characters)"), Value::Null);
         }
-        let bits = size.unwrap_or(2048.0) as usize;
         let started = embassy_time::Instant::now();
-        let rng = &mut self.rng;
-        let mut random = |out: &mut [u8]| rng.fill_random(out);
-        let key = match crate::rsa_hw::generate(bits, &mut random).await {
-            Ok(key) => key,
-            Err(error) => return (false, Some(error), Value::Null),
+        let alg = alg.unwrap_or("rsa");
+        let material = if alg == "rsa" {
+            let bits = size.unwrap_or(2048.0) as usize;
+            let rng = &mut self.rng;
+            let mut random = |out: &mut [u8]| rng.fill_random(out);
+            let key = match crate::rsa_hw::generate(bits, &mut random).await {
+                Ok(key) => key,
+                Err(error) => return (false, Some(error), Value::Null),
+            };
+            let material = KeyMaterial::from_private(&key);
+            drop(key);
+            material
+        } else {
+            let rng = &mut self.rng;
+            KeyMaterial::generate(alg, &mut |out: &mut [u8]| rng.fill_random(out))
         };
-        let material = RsaKeyMaterial::from_private(&key);
-        drop(key);
         let millis = started.elapsed().as_millis();
         match material {
             Ok(material) => {
@@ -2603,67 +2692,106 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
-    /// PKCS#1 v1.5 signature of a SHA-256/384/512 digest (base64) with key `object_id`.
-    /// The stored private key (PKCS#8 DER, base64) of RSA key `object_id`.
-    fn rsa_private_text(&self, object_id: Option<i64>) -> Result<String, &'static str> {
+    /// The type and stored private key (PKCS#8 DER, base64) of key `object_id`.
+    fn key_private(&self, object_id: Option<i64>) -> Result<(&'static str, String), &'static str> {
         let Some(mut objects) = self.rsa_rows() else {
             return Err("locked");
         };
         let id = object_id.unwrap_or(0);
-        let private = objects.as_array().and_then(|rows| {
+        let found = objects.as_array().and_then(|rows| {
             rows.iter()
-                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id) && item.get("kind").and_then(Value::as_str) == Some("rsa"))
-                .map(|item| item.get("priv").and_then(Value::as_str).unwrap_or("").into())
+                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id) && Self::is_key_object(item))
+                .map(|item| {
+                    let alg = KeyMaterial::alg_name(Self::key_alg(item));
+                    let text: String = item.get("priv").and_then(Value::as_str).unwrap_or("").into();
+                    (alg, text)
+                })
         });
         wipe_value(&mut objects);
-        let Some(private_text): Option<String> = private else {
-            return Err("RSA key not found");
+        let Some((alg, private_text)) = found else {
+            return Err("key not found");
+        };
+        let Some(alg) = alg else {
+            return Err("unknown key type");
         };
         if private_text.is_empty() {
             return Err("only the public part of this key is stored");
         }
-        Ok(private_text)
+        Ok((alg, private_text))
     }
 
-    /// Hands out a private key, only after a BOOT press on the board: no
-    /// program on the computer can take it unnoticed.
+    /// Hands out a private key, only after a BOOT press and then BOOT held
+    /// for two seconds on the board: no program on the computer can take it
+    /// unnoticed.
     async fn rsa_export(&mut self, object_id: Option<i64>) -> (bool, Option<&'static str>, Value) {
-        if let Err(error) = self.rsa_private_text(object_id).map(|mut text| text.zeroize()) {
+        if let Err(error) = self.key_private(object_id).map(|(_, mut text)| text.zeroize()) {
             return (false, Some(error), Value::Null);
         }
-        if !self.confirm_boot(30).await {
-            return (false, Some("not confirmed: press BOOT within 30 seconds"), Value::Null);
+        if !self.confirm_danger(30).await {
+            return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
         }
-        match self.rsa_private_text(object_id) {
-            Ok(text) => (true, None, serde_json::json!({ "priv": text })),
+        match self.key_private(object_id) {
+            Ok((alg, text)) => (true, None, serde_json::json!({ "priv": text, "alg": alg })),
             Err(error) => (false, Some(error), Value::Null),
         }
     }
 
-    fn rsa_sign(&self, object_id: Option<i64>, digest_b64: Option<&str>) -> (bool, Option<&'static str>, Value) {
-        let mut private_text = match self.rsa_private_text(object_id) {
-            Ok(text) => text,
+    /// Signs with key `object_id`. `data` (base64): for RSA (PKCS#1 v1.5)
+    /// and ECDSA a SHA-256/384/512 digest, for Ed25519 the message itself.
+    /// The signature is checked before it is returned. ECDSA signatures are
+    /// DER, Ed25519 64 bytes.
+    fn rsa_sign(&self, object_id: Option<i64>, data_b64: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        let (alg, mut private_text) = match self.key_private(object_id) {
+            Ok(found) => found,
             Err(error) => return (false, Some(error), Value::Null),
         };
         let mut der = Vec::new();
         let decoded = STANDARD.decode_vec(private_text.as_bytes(), &mut der);
         private_text.zeroize();
-        let mut digest = Vec::new();
-        if STANDARD.decode_vec(digest_b64.unwrap_or(""), &mut digest).is_err() {
+        let mut data = Vec::new();
+        if decoded.is_err() || STANDARD.decode_vec(data_b64.unwrap_or(""), &mut data).is_err() || data.is_empty() {
             der.zeroize();
-            return (false, Some("expected a SHA-256, SHA-384 or SHA-512 digest"), Value::Null);
+            return (false, Some("nothing to sign"), Value::Null);
         }
-        let key = decoded.ok().and_then(|()| {
-            use rsa::pkcs8::DecodePrivateKey;
-            rsa::RsaPrivateKey::from_pkcs8_der(&der).ok()
-        });
+        let signed = KeyMaterial::sign(alg, &der, &data);
         der.zeroize();
-        let Some(key) = key else {
-            return (false, Some("signing failed"), Value::Null);
-        };
-        match crate::rsa_hw::sign(&key, &digest) {
+        match signed {
             Ok(signature) => (true, None, serde_json::json!({ "signature": STANDARD.encode(signature) })),
             Err(error) => (false, Some(error), Value::Null),
+        }
+    }
+
+    /// Attaches a certificate (base64 DER, at most 4 KB) to key `object_id`,
+    /// or removes it when `data` is empty. The app checks that it belongs.
+    async fn key_set_cert(&mut self, object_id: Option<i64>, data: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        let mut der = Vec::new();
+        let data = data.unwrap_or("");
+        if !data.is_empty()
+            && (STANDARD.decode_vec(data, &mut der).is_err() || der.len() < 64 || der.len() > 4096 || der[0] != 0x30)
+        {
+            return (false, Some("expected a certificate"), Value::Null);
+        }
+        let Some(mut objects) = self.rsa_rows() else {
+            return (false, Some("locked"), Value::Null);
+        };
+        let id = object_id.unwrap_or(0);
+        let Some(row) = objects.as_array_mut().and_then(|rows| {
+            rows.iter_mut()
+                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id) && Self::is_key_object(item))
+        }) else {
+            wipe_value(&mut objects);
+            return (false, Some("key not found"), Value::Null);
+        };
+        if let Some(object) = row.as_object_mut() {
+            if der.is_empty() {
+                object.remove("cert");
+            } else {
+                object.insert("cert".into(), Value::from(STANDARD.encode(&der)));
+            }
+        }
+        match self.persist_objects(&mut objects).await {
+            Ok(()) => (true, None, Value::Null),
+            Err(()) => (false, Some("encrypted storage is full"), Value::Null),
         }
     }
 
@@ -3670,13 +3798,14 @@ impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for SharedDevic
 
 /// An RSA key as it is kept: private key as PKCS#8 DER (if any), public key
 /// as SubjectPublicKeyInfo DER.
-struct RsaKeyMaterial {
+struct KeyMaterial {
+    alg: &'static str,
     bits: usize,
     private_der: Option<Vec<u8>>,
     public_der: Vec<u8>,
 }
 
-impl Drop for RsaKeyMaterial {
+impl Drop for KeyMaterial {
     fn drop(&mut self) {
         if let Some(der) = self.private_der.as_mut() {
             der.zeroize();
@@ -3684,9 +3813,13 @@ impl Drop for RsaKeyMaterial {
     }
 }
 
-impl RsaKeyMaterial {
+impl KeyMaterial {
     const MIN_BITS: usize = 1024;
     const MAX_BITS: usize = 4096;
+
+    fn alg_name(alg: &str) -> Option<&'static str> {
+        ["rsa", "ed25519", "p256", "p384"].into_iter().find(|known| *known == alg)
+    }
 
     fn from_private(key: &rsa::RsaPrivateKey) -> Result<Self, &'static str> {
         use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
@@ -3702,7 +3835,54 @@ impl RsaKeyMaterial {
         crate::rsa_hw::self_check(key)?;
         let private_der = key.to_pkcs8_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
         let public_der = key.to_public_key().to_public_key_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
-        Ok(Self { bits, private_der: Some(private_der), public_der })
+        Ok(Self { alg: "rsa", bits, private_der: Some(private_der), public_der })
+    }
+
+    /// An Ed25519, P-256 or P-384 key from 32 or 48 random bytes, checked by
+    /// signing and verifying once.
+    fn generate(alg: &str, random: &mut dyn FnMut(&mut [u8])) -> Result<Self, &'static str> {
+        let mut seed = [0u8; 48];
+        for _ in 0..8 {
+            random(&mut seed);
+            let made = match alg {
+                "ed25519" => Some(Self::ed25519(ed25519_dalek::SigningKey::from_bytes(&seed[..32].try_into().unwrap()))),
+                "p256" => p256::SecretKey::from_slice(&seed[..32]).ok().map(Self::p256),
+                "p384" => p384::SecretKey::from_slice(&seed[..48]).ok().map(Self::p384),
+                _ => {
+                    seed.zeroize();
+                    return Err("unknown key type");
+                }
+            };
+            if let Some(made) = made {
+                seed.zeroize();
+                let made = made?;
+                Self::sign(made.alg, made.private_der.as_deref().unwrap_or(&[]), &[0x5a; 32])?;
+                return Ok(made);
+            }
+        }
+        seed.zeroize();
+        Err("the random generator failed")
+    }
+
+    fn ed25519(key: ed25519_dalek::SigningKey) -> Result<Self, &'static str> {
+        use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey};
+        let private_der = key.to_pkcs8_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
+        let public_der = key.verifying_key().to_public_key_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
+        Ok(Self { alg: "ed25519", bits: 256, private_der: Some(private_der), public_der })
+    }
+
+    fn p256(key: p256::SecretKey) -> Result<Self, &'static str> {
+        use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
+        let private_der = key.to_pkcs8_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
+        let public_der = key.public_key().to_public_key_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
+        Ok(Self { alg: "p256", bits: 256, private_der: Some(private_der), public_der })
+    }
+
+    fn p384(key: p384::SecretKey) -> Result<Self, &'static str> {
+        use p384::pkcs8::{EncodePrivateKey, EncodePublicKey};
+        let private_der = key.to_pkcs8_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
+        let public_der = key.public_key().to_public_key_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
+        Ok(Self { alg: "p384", bits: 384, private_der: Some(private_der), public_der })
     }
 
     fn from_der(der: &[u8]) -> Result<Self, &'static str> {
@@ -3712,14 +3892,75 @@ impl RsaKeyMaterial {
         if let Ok(key) = rsa::RsaPrivateKey::from_pkcs8_der(der).or_else(|_| rsa::RsaPrivateKey::from_pkcs1_der(der)) {
             return Self::from_private(&key);
         }
-        let public = RsaPublicKey::from_public_key_der(der)
-            .or_else(|_| RsaPublicKey::from_pkcs1_der(der))
-            .map_err(|_| "this is not an RSA key the board understands")?;
-        let bits = public.n().bits();
-        if !(Self::MIN_BITS..=Self::MAX_BITS).contains(&bits) {
-            return Err("RSA keys of 1024 to 4096 bits are supported");
+        if let Ok(key) = ed25519_dalek::SigningKey::from_pkcs8_der(der) {
+            return Self::ed25519(key);
         }
-        let public_der = public.to_public_key_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
-        Ok(Self { bits, private_der: None, public_der })
+        if let Ok(key) = p256::SecretKey::from_pkcs8_der(der) {
+            return Self::p256(key);
+        }
+        if let Ok(key) = p384::SecretKey::from_pkcs8_der(der) {
+            return Self::p384(key);
+        }
+        let public_only = |alg, bits, public_der: Vec<u8>| Self { alg, bits, private_der: None, public_der };
+        if let Ok(public) = RsaPublicKey::from_public_key_der(der).or_else(|_| RsaPublicKey::from_pkcs1_der(der)) {
+            let bits = public.n().bits();
+            if !(Self::MIN_BITS..=Self::MAX_BITS).contains(&bits) {
+                return Err("RSA keys of 1024 to 4096 bits are supported");
+            }
+            let public_der = public.to_public_key_der().map_err(|_| "could not store the key")?.as_bytes().to_vec();
+            return Ok(public_only("rsa", bits, public_der));
+        }
+        if ed25519_dalek::VerifyingKey::from_public_key_der(der).is_ok() {
+            return Ok(public_only("ed25519", 256, der.to_vec()));
+        }
+        if p256::PublicKey::from_public_key_der(der).is_ok() {
+            return Ok(public_only("p256", 256, der.to_vec()));
+        }
+        if p384::PublicKey::from_public_key_der(der).is_ok() {
+            return Ok(public_only("p384", 384, der.to_vec()));
+        }
+        Err("this is not a key the board understands (RSA, Ed25519, P-256 or P-384)")
+    }
+
+    /// Signs and checks the signature before it leaves.
+    fn sign(alg: &str, private_der: &[u8], data: &[u8]) -> Result<Vec<u8>, &'static str> {
+        use rsa::pkcs8::DecodePrivateKey;
+        match alg {
+            "rsa" => {
+                let key = rsa::RsaPrivateKey::from_pkcs8_der(private_der).map_err(|_| "signing failed")?;
+                crate::rsa_hw::sign(&key, data)
+            }
+            "ed25519" => {
+                use ed25519_dalek::Signer;
+                if data.len() > 8192 {
+                    return Err("the message is too long (at most 8 KB)");
+                }
+                let key = ed25519_dalek::SigningKey::from_pkcs8_der(private_der).map_err(|_| "signing failed")?;
+                let signature = key.sign(data);
+                key.verifying_key().verify_strict(data, &signature).map_err(|_| "signing failed")?;
+                Ok(signature.to_bytes().to_vec())
+            }
+            "p256" => {
+                use p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+                if !matches!(data.len(), 32 | 48 | 64) {
+                    return Err("expected a SHA-256, SHA-384 or SHA-512 digest");
+                }
+                let key = p256::ecdsa::SigningKey::from_pkcs8_der(private_der).map_err(|_| "signing failed")?;
+                let signature: p256::ecdsa::Signature = key.sign_prehash(data).map_err(|_| "signing failed")?;
+                key.verifying_key().verify_prehash(data, &signature).map_err(|_| "signing failed")?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+            "p384" => {
+                use p384::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+                if !matches!(data.len(), 32 | 48 | 64) {
+                    return Err("expected a SHA-256, SHA-384 or SHA-512 digest");
+                }
+                let key = p384::ecdsa::SigningKey::from_pkcs8_der(private_der).map_err(|_| "signing failed")?;
+                let signature: p384::ecdsa::Signature = key.sign_prehash(data).map_err(|_| "signing failed")?;
+                key.verifying_key().verify_prehash(data, &signature).map_err(|_| "signing failed")?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+            _ => Err("unknown key type"),
+        }
     }
 }
