@@ -3,6 +3,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 use embassy_time::{Instant, Timer};
+
+use crate::claim::boot_claimed;
 use hmac::{Hmac, Mac};
 use zeroize::Zeroize;
 
@@ -158,6 +160,15 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
         Timer::after_millis(u64::from(interval)).await;
         let elapsed = interval;
         let down = boot_down();
+        if boot_claimed() {
+            presses = 0;
+            held_ms = 0;
+            idle_ms = 0;
+            busy_ms = 0;
+            tainted = false;
+            was_down = down;
+            continue;
+        }
         if shared.try_lock().is_ok() {
             busy_ms = 0;
         } else {

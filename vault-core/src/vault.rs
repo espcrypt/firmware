@@ -252,6 +252,31 @@ impl Vault {
         rng: &mut R,
         objects_json: &[u8],
     ) -> Result<(), VaultError> {
+        self.replace_objects_owned(store, rng, objects_json.to_vec()).await
+    }
+
+    pub async fn replace_objects_owned<S: VaultStorage, R: RandomSource>(
+        &mut self,
+        store: &mut S,
+        rng: &mut R,
+        mut objects_json: Vec<u8>,
+    ) -> Result<(), VaultError> {
+        let result = self.replace_objects_inner(store, rng, &objects_json).await;
+        if result.is_ok() {
+            self.plaintext.zeroize();
+            self.plaintext = objects_json;
+        } else {
+            objects_json.zeroize();
+        }
+        result
+    }
+
+    async fn replace_objects_inner<S: VaultStorage, R: RandomSource>(
+        &mut self,
+        store: &mut S,
+        rng: &mut R,
+        objects_json: &[u8],
+    ) -> Result<(), VaultError> {
         if !self.unlocked {
             return Err(VaultError::NotUnlocked);
         }
@@ -267,8 +292,6 @@ impl Vault {
         let blob = reseal_container(&self.salt, &nonce, objects_json, &self.key)?;
         let revision = self.revision.wrapping_add(1);
         store.write_sealed_and_revision(&blob, revision)?;
-        self.plaintext.zeroize();
-        self.plaintext.extend_from_slice(objects_json);
         self.revision = revision;
         nonce.zeroize();
         Ok(())

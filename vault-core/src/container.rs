@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, AeadInPlace, KeyInit},
 };
 
 pub const MAX_CONTAINER_BYTES: usize = 96 * 1024;
@@ -83,10 +83,12 @@ fn seal_inner(
     blob.extend_from_slice(salt);
     blob.extend_from_slice(nonce);
     blob.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
+    let start = blob.len();
+    blob.extend_from_slice(plaintext);
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| ContainerError::Crypto)?;
-    let encrypted = cipher
-        .encrypt(Nonce::from_slice(nonce), plaintext)
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(nonce), &[], &mut blob[start..])
         .map_err(|_| ContainerError::Crypto)?;
-    blob.extend_from_slice(&encrypted);
+    blob.extend_from_slice(&tag);
     Ok(blob)
 }

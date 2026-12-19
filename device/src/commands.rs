@@ -583,6 +583,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     async fn confirm_boot(&mut self, seconds: u64) -> bool {
         // Every build (espcrypt and espcrypt lite) asks for a physical BOOT press;
         // the LED blinks white while it waits.
+        let _claim = crate::claim::BootClaim::new();
         crate::led::set_state(crate::led::BOOT_CONFIRM);
         let mut released = !self.boot_button.is_low();
         let mut elapsed_ms = 0;
@@ -603,6 +604,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// seconds, all within `seconds`. The LED blinks white for the press,
     /// then shows "busy" while it waits for the hold.
     async fn confirm_danger(&mut self, seconds: u64) -> bool {
+        let _claim = crate::claim::BootClaim::new();
         if !self.confirm_boot(seconds).await {
             return false;
         }
@@ -651,6 +653,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if auto {
             return true;
         }
+        let _claim = crate::claim::BootClaim::new();
         crate::led::set_state(crate::led::BOOT_CONFIRM);
         let button = self.passkey_button.as_ref().unwrap_or(&self.boot_button);
         let mut released = !button.is_low();
@@ -3390,24 +3393,22 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     async fn persist_objects(&mut self, objects: &mut Value) -> Result<(), ()> {
-        let mut serialized = match serde_json::to_vec(objects) {
-            Ok(serialized) => serialized,
-            Err(_) => {
-                wipe_value(objects);
-                return Err(());
-            }
+        let serialized = serde_json::to_vec(&*objects);
+        wipe_value(objects);
+        *objects = Value::Null;
+        let Ok(mut serialized) = serialized else {
+            return Err(());
         };
-        let result = if let Some(store) = self.store.as_mut() {
+        serialized.shrink_to_fit();
+        if let Some(store) = self.store.as_mut() {
             self.vault
-                .replace_objects(store, &mut self.rng, &serialized)
+                .replace_objects_owned(store, &mut self.rng, serialized)
                 .await
                 .map_err(|_| ())
         } else {
+            serialized.fill(0);
             Err(())
-        };
-        serialized.fill(0);
-        wipe_value(objects);
-        result
+        }
     }
 
     fn pw_clear(&mut self) {

@@ -60,6 +60,7 @@ mod sha_hw;
     any(feature = "chip-s2", feature = "chip-s3")
 ))]
 mod totp;
+mod claim;
 mod led_config {
     #[derive(Clone, Copy)]
     pub enum Pattern {

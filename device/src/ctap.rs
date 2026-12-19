@@ -1490,6 +1490,7 @@ async fn wait_presence<T: Platform>(
     if automatic {
         return true;
     }
+    let _claim = crate::claim::BootClaim::new();
     crate::led::wink();
     let mut released = !button.is_low();
     let mut elapsed = 0;
