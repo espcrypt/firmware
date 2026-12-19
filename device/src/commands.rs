@@ -189,6 +189,12 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
 pub type SharedDeviceCommands<T> = Mutex<CriticalSectionRawMutex, DeviceCommands<T>>;
 
 const LOCK_RETRY_MILLIS: u64 = 5;
+/// The passphrase of a board that is used without one: fixed and known, so
+/// backups of such a board open anywhere. The data is then protected by the
+/// chip key (where it is on) and by having the board, not by a secret.
+const NO_PASSPHRASE: &[u8] = b"espvault:no-passphrase:v1";
+const NO_PASSPHRASE_FLAG: &str = "nopass";
+const SKIP_CONFIRM_FLAG: &str = "noconfirm";
 const MAX_OBJECTS: usize = 32;
 const PW_CHUNK: usize = crate::pwstore::CHUNK;
 
@@ -580,6 +586,181 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
+    /// Whether the vault has been set up (a passphrase, or "no passphrase").
+    fn vault_initialized(&mut self) -> bool {
+        self.store.as_mut().is_some_and(|store| {
+            store
+                .read_blob(&crate::storage::VAULT_NAMESPACE, &esp_nvs::Key::from_str("sealed"))
+                .ok()
+                .flatten()
+                .is_some_and(|mut blob| {
+                    let initialized = blob.len() >= 48;
+                    blob.zeroize();
+                    initialized
+                })
+        })
+    }
+
+    fn board_flag(&mut self, name: &str) -> bool {
+        self.store.as_mut().is_some_and(|store| {
+            store
+                .read_u8(&crate::storage::VAULT_NAMESPACE, &esp_nvs::Key::from_str(name))
+                .ok()
+                .flatten()
+                == Some(1)
+        })
+    }
+
+    fn set_board_flag(&mut self, name: &str, on: bool) -> Result<(), ()> {
+        let Some(store) = self.store.as_mut() else {
+            return Err(());
+        };
+        let key = esp_nvs::Key::from_str(name);
+        if on {
+            store.write_u8(&crate::storage::VAULT_NAMESPACE, &key, 1).map_err(|_| ())
+        } else {
+            match store.delete(&crate::storage::VAULT_NAMESPACE, &key) {
+                Ok(()) => Ok(()),
+                Err(_) if !self.board_flag(name) => Ok(()),
+                Err(_) => Err(()),
+            }
+        }
+    }
+
+    /// The board is used without a passphrase: its vault is opened with a
+    /// fixed one, so it is protected by the chip key (where on) and the
+    /// board itself, not by something only the owner knows.
+    fn no_passphrase(&mut self) -> bool {
+        self.board_flag(NO_PASSPHRASE_FLAG)
+    }
+
+    /// The owner turned the BOOT confirmation for dangerous steps off.
+    fn skip_confirm(&mut self) -> bool {
+        self.board_flag(SKIP_CONFIRM_FLAG)
+    }
+
+    async fn auto_unlock(&mut self) {
+        if self.vault.is_unlocked() || !self.no_passphrase() {
+            return;
+        }
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let failures = store.pin_failures().unwrap_or(0);
+        if self.vault.unlock(store, NO_PASSPHRASE).await.is_err() {
+            // Not a guess by someone: keep the count as it was.
+            let _ = store.set_pin_failures(failures);
+        }
+    }
+
+    /// Changes the vault passphrase from `old` to `new`, password store
+    /// key included.
+    async fn rekey(&mut self, old: &[u8], new: &[u8]) -> Result<(), &'static str> {
+        let Some(store) = self.store.as_mut() else {
+            return Err("Vault storage is not initialized");
+        };
+        if self.vault.unlock(store, old).await.is_err() {
+            return Err("incorrect passphrase");
+        }
+        let mut password_key = crate::pwstore::unwrap_key(store, &self.vault);
+        let changed = self.vault.change_pin(store, &mut self.rng, new).await;
+        let mut rewrapped = Ok(());
+        if let (Ok(()), Some(key)) = (&changed, password_key.as_ref()) {
+            rewrapped = crate::pwstore::wrap_key(store, &self.vault, &mut self.rng, key);
+        }
+        if let Some(key) = password_key.as_mut() {
+            key.zeroize();
+        }
+        match (changed, rewrapped) {
+            (Ok(()), Ok(())) => Ok(()),
+            _ => Err("could not save encrypted storage"),
+        }
+    }
+
+    /// label "off": use the board without a passphrase (pin: the current
+    /// one, if it has one). label "on": set a passphrase again (new_pin).
+    /// Both need BOOT pressed and then held, whatever the confirm setting.
+    async fn passphrase_mode(&mut self, mode: Option<&str>, pin: &[u8], new_pin: &[u8]) -> (bool, Option<&'static str>, Value) {
+        if self.store.is_none() {
+            return (false, Some("Vault storage is not initialized"), Value::Null);
+        }
+        let initialized = self.vault_initialized();
+        let off = self.no_passphrase();
+        match mode {
+            Some("off") => {
+                if off {
+                    return (true, None, Value::Null);
+                }
+                if initialized && !(4..=64).contains(&pin.len()) {
+                    return (false, Some("give the current passphrase"), Value::Null);
+                }
+                if !self.confirm_danger_always(30).await {
+                    return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+                }
+                let done = if initialized {
+                    self.rekey(pin, NO_PASSPHRASE).await
+                } else {
+                    let store = self.store.as_mut().expect("checked");
+                    self.vault
+                        .setup(store, &mut self.rng, NO_PASSPHRASE)
+                        .await
+                        .map_err(|_| "could not initialize encrypted storage")
+                };
+                if let Err(error) = done {
+                    return (false, Some(error), Value::Null);
+                }
+                if self.set_board_flag(NO_PASSPHRASE_FLAG, true).is_err() {
+                    return (false, Some("could not save the setting"), Value::Null);
+                }
+                self.auto_unlock().await;
+                (true, None, Value::Null)
+            }
+            Some("on") => {
+                if !off {
+                    return (false, Some("the board already has a passphrase"), Value::Null);
+                }
+                if !(4..=64).contains(&new_pin.len()) || new_pin == NO_PASSPHRASE {
+                    return (false, Some("new Vault PIN or passphrase must be 4 to 64 bytes"), Value::Null);
+                }
+                if !self.confirm_danger_always(30).await {
+                    return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+                }
+                if let Err(error) = self.rekey(NO_PASSPHRASE, new_pin).await {
+                    return (false, Some(error), Value::Null);
+                }
+                if self.set_board_flag(NO_PASSPHRASE_FLAG, false).is_err() {
+                    return (false, Some("could not save the setting"), Value::Null);
+                }
+                (true, None, Value::Null)
+            }
+            _ => (false, Some("expected on or off"), Value::Null),
+        }
+    }
+
+    /// label "off": dangerous steps no longer ask for BOOT (needs one last
+    /// BOOT press and hold). label "on": they ask again.
+    async fn confirm_mode(&mut self, mode: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        match mode {
+            Some("on") => match self.set_board_flag(SKIP_CONFIRM_FLAG, false) {
+                Ok(()) => (true, None, Value::Null),
+                Err(()) => (false, Some("could not save the setting"), Value::Null),
+            },
+            Some("off") => {
+                if self.skip_confirm() {
+                    return (true, None, Value::Null);
+                }
+                if !self.confirm_danger_always(30).await {
+                    return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+                }
+                match self.set_board_flag(SKIP_CONFIRM_FLAG, true) {
+                    Ok(()) => (true, None, Value::Null),
+                    Err(()) => (false, Some("could not save the setting"), Value::Null),
+                }
+            }
+            _ => (false, Some("expected on or off"), Value::Null),
+        }
+    }
+
     async fn confirm_boot(&mut self, seconds: u64) -> bool {
         // Every build (espcrypt and espcrypt lite) asks for a physical BOOT press;
         // the LED blinks white while it waits.
@@ -604,6 +785,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// seconds, all within `seconds`. The LED blinks white for the press,
     /// then shows "busy" while it waits for the hold.
     async fn confirm_danger(&mut self, seconds: u64) -> bool {
+        if self.skip_confirm() {
+            return true;
+        }
+        self.confirm_danger_always(seconds).await
+    }
+
+    /// Like confirm_danger, also when the owner turned confirmation off:
+    /// for eFuse burns and for the board's own security settings.
+    async fn confirm_danger_always(&mut self, seconds: u64) -> bool {
         let _claim = crate::claim::BootClaim::new();
         if !self.confirm_boot(seconds).await {
             return false;
@@ -931,10 +1121,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::BackupImportWrite => {
                 self.backup_import_write(request.offset, request.data.as_deref())
             }
-            Command::BackupImportEnd => self.backup_import_end(),
+            Command::BackupImportEnd => self.backup_import_end().await,
             Command::RsaList => self.rsa_list(),
             Command::RsaImport => self.rsa_import(request.label.as_deref(), request.data.as_deref()).await,
             Command::RsaGenerate => self.rsa_generate(request.label.as_deref(), request.size, request.app.as_deref()).await,
+            Command::PassphraseMode => {
+                let pin = request.pin.as_deref().unwrap_or("").as_bytes();
+                let new_pin = request.new_pin.as_deref().unwrap_or("").as_bytes();
+                self.passphrase_mode(request.label.as_deref(), pin, new_pin).await
+            }
+            Command::ConfirmMode => self.confirm_mode(request.label.as_deref()).await,
             Command::DangerConfirm => {
                 if self.confirm_danger(30).await {
                     (true, None, Value::Null)
@@ -2313,6 +2509,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let heap_free = esp_alloc::HEAP.free();
         crate::note_heap(heap_free);
         let fuses = crate::devkey::fuses();
+        let no_passphrase = self.no_passphrase();
+        let skip_confirm = self.skip_confirm();
         let chip_key = match self.store.as_ref().map(|store| store.chip_key_status()) {
             Some(key) => serde_json::json!({
                 "state": key.state,
@@ -2382,6 +2580,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "keyTypes": ["rsa", "ed25519", "p256", "p384"],
             "certificates": true,
             "dangerConfirm": true,
+            "boardOptions": true,
+            "noPassphrase": no_passphrase,
+            "skipConfirm": skip_confirm,
             "usage": true,
             "passkeyRename": true,
             "sshKeyTypes": ["ed25519", "p256", "p384", "rsa"],
@@ -2548,7 +2749,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     /// What the app needs for the secure boot wizard: which step is next
     /// and, if a step cannot run, why.
-    fn harden_status(&self) -> Value {
+    fn harden_status(&mut self) -> Value {
+        let initialized = self.vault_initialized();
         let ready = crate::harden::readiness(self.store.is_some(), self.chip_key_on(), self.ota_active);
         let fuses = crate::devkey::fuses();
         let reason = |result: Result<(), &'static str>| match result {
@@ -2561,6 +2763,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "chipKeyOn": self.chip_key_on(),
             "secureBoot": fuses.secure_boot,
             "unlocked": self.vault.is_unlocked(),
+            "initialized": initialized,
             "chipKeyBlocked": reason(ready.chip_key_ready),
             "secureBootBlocked": reason(ready.secure_boot_ready),
             "bootloaderMax": crate::harden::BOOTLOADER_MAX,
@@ -2568,13 +2771,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     async fn chip_key_burn(&mut self) -> (bool, Option<&'static str>, Value) {
-        if !self.vault.is_unlocked() {
+        // A board that was never set up (no passphrase yet) may be hardened
+        // before it is handed over; one with data must be unlocked.
+        if !self.vault.is_unlocked() && self.vault_initialized() {
             return (false, Some("unlock the board first"), Value::Null);
         }
         if let Err(reason) = crate::harden::chip_key_blockers(self.store.is_some()) {
             return (false, Some(reason), Value::Null);
         }
-        if !self.confirm_danger(30).await {
+        if !self.confirm_danger_always(30).await {
             return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
         }
         // Checked again: the press took time.
@@ -2637,7 +2842,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if image.len() != expected {
             return (false, Some("the bootloader is incomplete"), Value::Null);
         }
-        if !self.vault.is_unlocked() {
+        if !self.vault.is_unlocked() && self.vault_initialized() {
             return (false, Some("unlock the board first"), Value::Null);
         }
         if let Err(reason) = crate::harden::secure_boot_blockers(self.chip_key_on(), self.ota_active)
@@ -2645,7 +2850,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         {
             return (false, Some(reason), Value::Null);
         }
-        if !self.confirm_danger(30).await {
+        if !self.confirm_danger_always(30).await {
             return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
         }
         if let Err(reason) = crate::harden::secure_boot_blockers(self.chip_key_on(), self.ota_active) {
@@ -3676,7 +3881,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         (true, None, Value::Null)
     }
 
-    fn backup_import_end(&mut self) -> (bool, Option<&'static str>, Value) {
+    async fn backup_import_end(&mut self) -> (bool, Option<&'static str>, Value) {
         let Some(mut blob) = self.import_buffer.take() else {
             return (false, Some("backup is incomplete"), Value::Null);
         };
@@ -3702,8 +3907,20 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Err(VaultError::Storage(espcrypt_vault_core::StoreError::Flash))
         };
         blob.fill(0);
+        // A backup of a board without a passphrase opens with the fixed one;
+        // one with a passphrase needs it. The setting follows the backup.
+        if result.is_ok() && !self.vault.is_unlocked() {
+            if let Some(store) = self.store.as_mut() {
+                let failures = store.pin_failures().unwrap_or(0);
+                let opens = self.vault.unlock(store, NO_PASSPHRASE).await.is_ok();
+                if !opens {
+                    let _ = store.set_pin_failures(failures);
+                }
+                let _ = self.set_board_flag(NO_PASSPHRASE_FLAG, opens);
+            }
+        }
         match result {
-            Ok(unlocked) => (true, None, serde_json::json!({ "unlocked": unlocked })),
+            Ok(unlocked) => (true, None, serde_json::json!({ "unlocked": unlocked || self.vault.is_unlocked() })),
             Err(_) => (false, Some("could not save the backup"), Value::Null),
         }
     }
@@ -4067,6 +4284,9 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         let passkey = (command == Some(Command::PasskeyDelete))
             .then(|| request.data.as_deref().and_then(decode_credential_id))
             .flatten();
+        if !matches!(request.command(), Some(Command::Lock | Command::PassphraseMode)) {
+            self.auto_unlock().await;
+        }
         let (ok, error, result) = self.dispatch(request).await;
         if let (true, Some(command)) = (ok, command) {
             self.note_usage(command, object_id, passkey);
