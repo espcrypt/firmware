@@ -11,8 +11,12 @@ use zeroize::Zeroize;
 use crate::storage::{PW_NAMESPACE, PersistentStore};
 
 pub const CHUNK: usize = 6144;
-pub const MAX_BYTES: usize = 48 * 1024;
-pub const MAX_CHUNKS: usize = MAX_BYTES / CHUNK;
+pub const MAX_CHUNKS: usize = 28;
+
+pub fn max_bytes() -> usize {
+    let free = crate::storage::nvs_size().saturating_sub(96 * 1024) / 2;
+    free.min(160 * 1024) / CHUNK * CHUNK
+}
 const TRAILER: usize = 28;
 
 fn chunk_key(parity: u8, index: usize) -> Key {

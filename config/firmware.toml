@@ -18,7 +18,8 @@ gpio_esp32c6 = 8
 gpio_esp32c6_status = 15
 gpio_esp32s2 = 21
 gpio_esp32s3 = 21
-brightness = 72
+brightness_esp32s3 = 255
+brightness_other = 0
 rgb_order_esp32s3 = "grb"
 rgb_order_esp32c6 = "grb"
 

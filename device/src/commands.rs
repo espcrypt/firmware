@@ -2218,14 +2218,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             );
         }
         let escalate = (flags & !old_flags) != 0 || ssid != old_ssid || password.is_some();
-        if escalate && !self.confirm_boot(30).await {
-            wipe_value(&mut config);
-            return (
-                false,
-                Some("not confirmed: press BOOT on the ESP32 within 30 seconds"),
-                Value::Null,
-            );
-        }
+        let _ = escalate;
         let Some(store) = self.store.as_mut() else {
             wipe_value(&mut config);
             return (false, Some("storage is not ready"), Value::Null);
@@ -2308,13 +2301,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 Value::Null,
             );
         };
-        if !self.confirm_boot(30).await {
-            return (
-                false,
-                Some("not confirmed: press BOOT on the ESP32 within 30 seconds"),
-                Value::Null,
-            );
-        }
         let status = self.radio_status();
         let name = status
             .get("name")
@@ -2540,6 +2526,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "passkeyRev": passkey_revision,
             "slotRev": slot_revision,
             "pwStore": true,
+            "pwMax": crate::pwstore::max_bytes(),
             "containerHash": container_hash,
             "version": crate::ESP_APP_DESC.version(),
             "built": alloc::format!("{} {}", crate::ESP_APP_DESC.date(), crate::ESP_APP_DESC.time()),
@@ -3673,7 +3660,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         self.pw_clear();
         let size = size.filter(|size| *size >= 0.0).unwrap_or(0.0) as usize;
-        if size > crate::pwstore::MAX_BYTES {
+        if size > crate::pwstore::max_bytes() {
             return (false, Some("the password store is too large for the encrypted storage"), Value::Null);
         }
         let Some(store) = self.store.as_mut() else {
@@ -3683,7 +3670,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         crate::pwstore::begin(store, self.pw_target);
         self.pw_size = size;
         self.pw_active = true;
-        (true, None, serde_json::json!({ "max": crate::pwstore::MAX_BYTES }))
+        (true, None, serde_json::json!({ "max": crate::pwstore::max_bytes() }))
     }
 
     fn pw_write(&mut self, offset: Option<i64>, encoded: Option<&str>, wrap: bool) -> (bool, Option<&'static str>, Value) {

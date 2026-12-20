@@ -14,7 +14,8 @@ fn main() {
     };
     println!("cargo:rustc-env=ESPCRYPT_FIRMWARE_NAME={firmware_name}");
     let enabled = get(&values, "led.enabled");
-    let brightness: u8 = get(&values, "led.brightness").parse().expect("led.brightness must be between 0 and 255");
+    let brightness_key = if env::var_os("CARGO_FEATURE_CHIP_S3").is_some() { "led.brightness_esp32s3" } else { "led.brightness_other" };
+    let brightness: u8 = get(&values, brightness_key).parse().expect("LED brightness must be between 0 and 255");
     let mut output = format!(
         "pub const ENABLED: bool = {enabled};\npub const BRIGHTNESS: u8 = {brightness};\n"
     );
