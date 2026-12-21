@@ -648,8 +648,11 @@ impl<T: Platform> PersistentStore<T> {
 
     pub fn entry_counts(&mut self) -> Option<(u32, u32, u32)> {
         let stats = self.nvs.statistics().ok()?.entries_overall;
+        // Erased entries are old values that the next cleanup gives back, so
+        // they count as free; leaving them out made the storage look fuller
+        // with every write, even when nothing new was kept.
         let used = stats.written;
-        let free = stats.empty;
+        let free = stats.empty + stats.erased;
         Some((used, free, used + free))
     }
 }
