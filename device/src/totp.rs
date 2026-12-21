@@ -16,7 +16,21 @@ pub type Code = heapless::Vec<u8, 72>;
 
 static CLOCK_BASE: AtomicU32 = AtomicU32::new(0);
 static CLOCK_SET: AtomicBool = AtomicBool::new(false);
-static TYPE_QUEUE: Channel<CriticalSectionRawMutex, Code, 1> = Channel::new();
+/// What the keyboard types: a slot's text, or the keystrokes that open a
+/// terminal and install the espcrypt app on a computer that does not have it.
+pub enum Typing {
+    Text(Code),
+    Install { mac: bool },
+}
+
+static TYPE_QUEUE: Channel<CriticalSectionRawMutex, Typing, 1> = Channel::new();
+// Set once the app has sent a command since power-up: then the computer has
+// espcrypt already and the install pattern does nothing.
+static APP_SEEN: AtomicBool = AtomicBool::new(false);
+
+pub fn note_app() {
+    APP_SEEN.store(true, Ordering::Relaxed);
+}
 // What happened to the last BOOT pattern, for the app: sequence number (bits
 // 16..32), result (bits 8..16) and press count (bits 0..8), plus the hold time.
 static LAST_TRIGGER: AtomicU32 = AtomicU32::new(0);
@@ -28,6 +42,9 @@ pub const TRIGGER_NO_SLOT: u8 = 3;
 pub const TRIGGER_NO_CLOCK: u8 = 4;
 pub const TRIGGER_INVALID: u8 = 5;
 pub const TRIGGER_BUSY: u8 = 6;
+pub const TRIGGER_INSTALL_WINDOWS: u8 = 7;
+pub const TRIGGER_INSTALL_MAC: u8 = 8;
+pub const TRIGGER_APP_PRESENT: u8 = 9;
 
 fn note_trigger(presses: u8, hold_ms: u32, result: u8) {
     let seq = (LAST_TRIGGER.load(Ordering::Relaxed) >> 16).wrapping_add(1) & 0xffff;
@@ -44,6 +61,9 @@ pub fn last_trigger() -> serde_json::Value {
         TRIGGER_NO_CLOCK => "no clock",
         TRIGGER_INVALID => "invalid slot",
         TRIGGER_BUSY => "busy",
+        TRIGGER_INSTALL_WINDOWS => "install windows",
+        TRIGGER_INSTALL_MAC => "install mac",
+        TRIGGER_APP_PRESENT => "app present",
         _ => "",
     };
     serde_json::json!({
@@ -69,6 +89,13 @@ fn boot_down() -> bool {
 const POLL_MS: u32 = 10;
 const IDLE_POLL_MS: u32 = 40;
 const SEQUENCE_GAP_MS: u32 = 450;
+// The install pattern: hold BOOT 3 s, let go for less than 1 s, then hold it
+// 2 s (Windows) or 4 s (macOS).
+const INSTALL_FIRST_MS: u32 = 2_500;
+const INSTALL_GAP_MS: u32 = 1_000;
+const INSTALL_WINDOWS_MS: u32 = 1_500;
+const INSTALL_MAC_MS: u32 = 3_200;
+const INSTALL_MAX_MS: u32 = 7_000;
 const BUSY_RESET_MS: u32 = 250;
 
 pub fn set_time(unix: u64) {
@@ -82,8 +109,20 @@ pub fn now() -> Option<u64> {
         .then(|| u64::from(CLOCK_BASE.load(Ordering::Relaxed)) + Instant::now().as_secs())
 }
 
-pub async fn next_code() -> Code {
+pub async fn next_typing() -> Typing {
     TYPE_QUEUE.receive().await
+}
+
+/// The install pattern, from the hold times of a two-press sequence.
+fn install_pattern(count: u8, first_ms: u32, last_ms: u32) -> Option<bool> {
+    if count != 2 || !(INSTALL_FIRST_MS..=INSTALL_MAX_MS).contains(&first_ms) {
+        return None;
+    }
+    match last_ms {
+        INSTALL_WINDOWS_MS..INSTALL_MAC_MS => Some(false),
+        INSTALL_MAC_MS..=INSTALL_MAX_MS => Some(true),
+        _ => None,
+    }
 }
 
 pub fn base32_decode(text: &str) -> Option<Vec<u8>> {
@@ -148,6 +187,7 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
     let mut presses = 0u8;
     let mut held_ms = 0u32;
     let mut last_hold_ms = 0u32;
+    let mut first_hold_ms = 0u32;
     let mut idle_ms = 0u32;
     let mut was_down = false;
     // Set when the device lock was held for a long time while BOOT was down:
@@ -190,6 +230,9 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
             was_down = false;
             presses = presses.saturating_add(1);
             last_hold_ms = held_ms;
+            if presses == 1 {
+                first_hold_ms = held_ms;
+            }
             idle_ms = 0;
             continue;
         }
@@ -197,13 +240,29 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
             continue;
         }
         idle_ms = idle_ms.saturating_add(elapsed);
-        if idle_ms < SEQUENCE_GAP_MS {
+        // After a long first press, wait longer: it may be the install pattern.
+        let gap = if presses == 1 && first_hold_ms >= INSTALL_FIRST_MS {
+            INSTALL_GAP_MS
+        } else {
+            SEQUENCE_GAP_MS
+        };
+        if idle_ms < gap {
             continue;
         }
         let count = core::mem::replace(&mut presses, 0);
         idle_ms = 0;
         if core::mem::replace(&mut tainted, false) {
             note_trigger(count, last_hold_ms, TRIGGER_BUSY);
+            continue;
+        }
+        if let Some(mac) = install_pattern(count, first_hold_ms, last_hold_ms) {
+            if APP_SEEN.load(Ordering::Relaxed) {
+                note_trigger(count, last_hold_ms, TRIGGER_APP_PRESENT);
+            } else {
+                note_trigger(count, last_hold_ms, if mac { TRIGGER_INSTALL_MAC } else { TRIGGER_INSTALL_WINDOWS });
+                crate::led::wink();
+                let _ = TYPE_QUEUE.try_send(Typing::Install { mac });
+            }
             continue;
         }
         // Passwords type without a clock; one-time codes need the time the app
@@ -213,7 +272,7 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::Fla
             Ok(code) => {
                 note_trigger(count, last_hold_ms, TRIGGER_TYPED);
                 crate::led::wink();
-                let _ = TYPE_QUEUE.try_send(code);
+                let _ = TYPE_QUEUE.try_send(Typing::Text(code));
             }
             Err(reason) => note_trigger(count, last_hold_ms, reason),
         }
