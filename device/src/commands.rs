@@ -2754,6 +2754,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "chipKeyBlocked": reason(ready.chip_key_ready),
             "secureBootBlocked": reason(ready.secure_boot_ready),
             "bootloaderMax": crate::harden::BOOTLOADER_MAX,
+            "wrDis": crate::harden::wr_dis_value(),
         })
     }
 

@@ -52,6 +52,12 @@ const SECTOR: usize = 4096;
 const CHIP_KEY_BLOCK: u8 = 1;
 /// WR_DIS bits the chip key sets: KEY_PURPOSE_1 (bit 9) and BLOCK_KEY1 (bit 24).
 const CHIP_KEY_WR_DIS: u32 = (1 << 9) | (1 << 24);
+/// WR_DIS bits the secure boot bootloader needs to be free: the fuses it burns
+/// for secure download mode (bit 2) and the secure boot flags themselves
+/// (SECURE_BOOT_EN bit 15, AGGRESSIVE_REVOKE bit 16), and SPI_BOOT_CRYPT_CNT
+/// (bit 4). Other protections, such as the ones Espressif sets on new chips for
+/// the MAC address and calibration data, do not matter.
+const SECURE_BOOT_NEEDS_FREE: u32 = (1 << 2) | (1 << 4) | (1 << 15) | (1 << 16);
 
 /// What the app shows before it offers a step, and why a step is refused.
 pub struct Readiness {
@@ -127,8 +133,11 @@ pub fn secure_boot_blockers(chip_key_on: bool, ota_active: bool) -> Result<(), &
         if !key_block_unused(0) {
             return Err("eFuse key block KEY0 is in use; the secure boot digest goes there");
         }
-        if wr_dis() != CHIP_KEY_WR_DIS {
-            return Err("this chip has eFuse write protections that espcrypt did not set");
+        if wr_dis() & CHIP_KEY_WR_DIS != CHIP_KEY_WR_DIS {
+            return Err("the chip key protection is not complete");
+        }
+        if wr_dis() & !CHIP_KEY_WR_DIS & SECURE_BOOT_NEEDS_FREE != 0 {
+            return Err("an eFuse write protection that secure boot needs is already set on this chip");
         }
         if ota_active {
             return Err("a firmware update is running");
@@ -140,6 +149,18 @@ pub fn secure_boot_blockers(chip_key_on: bool, ota_active: bool) -> Result<(), &
     {
         let _ = (chip_key_on, ota_active);
         Err("secure boot is only offered for the ESP32-S3")
+    }
+}
+
+/// The WR_DIS register, for diagnosis (0 on chips without these eFuses).
+pub fn wr_dis_value() -> u32 {
+    #[cfg(feature = "chip-s3")]
+    {
+        efuse::wr_dis()
+    }
+    #[cfg(not(feature = "chip-s3"))]
+    {
+        0
     }
 }
 
