@@ -61,6 +61,8 @@ pub trait RandomSource {
 pub enum StoreError {
     Flash,
     Full,
+    /// Too little memory to read it; the data itself is fine.
+    Memory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +82,10 @@ pub enum VaultError {
 
 impl From<StoreError> for VaultError {
     fn from(value: StoreError) -> Self {
-        Self::Storage(value)
+        match value {
+            StoreError::Memory => Self::Memory,
+            other => Self::Storage(other),
+        }
     }
 }
 
@@ -149,7 +154,7 @@ impl Kept {
     fn opens<S: VaultStorage>(&mut self, store: &mut S, key: &[u8; 32]) -> Result<bool, VaultError> {
         match self.sealed {
             Sealed::List => {
-                self.list = List::open(&mut self.blob, key);
+                self.list = List::open(&mut self.blob, key).ok_or(VaultError::Memory)?;
                 Ok(self.list.is_some())
             }
             _ => self.check(store, key),
@@ -214,9 +219,17 @@ impl Kept {
 }
 
 fn read_entry<S: VaultStorage>(store: &mut S, list: &List, entry: &Entry) -> Result<Vec<u8>, VaultError> {
+    read_with(store, &item_key(list, entry.old)?, entry)
+}
+
+fn item_key(list: &List, old: bool) -> Result<Aes256Gcm, VaultError> {
+    let key = if old { list.old_key.as_ref() } else { Some(&list.key) };
+    Ok(Aes256Gcm::new(key.ok_or(VaultError::DamagedItem)?.into()))
+}
+
+fn read_with<S: VaultStorage>(store: &mut S, key: &Aes256Gcm, entry: &Entry) -> Result<Vec<u8>, VaultError> {
     let blob = store.item(entry.slot)?.ok_or(VaultError::DamagedItem)?;
-    let key = if entry.old { list.old_key.as_ref() } else { Some(&list.key) };
-    key.and_then(|key| open_item(key, entry, blob)).ok_or(VaultError::DamagedItem)
+    open_item(key, entry, blob).ok_or(VaultError::DamagedItem)
 }
 
 fn write_entry<S: VaultStorage, R: RandomSource>(
@@ -244,6 +257,8 @@ fn walk<S: VaultStorage>(
     mut each: impl FnMut(&mut [u8]),
 ) -> Result<(), VaultError> {
     let mut at = 0;
+    // Made once: that is a good part of the work for a small item.
+    let mut key: Option<(bool, Aes256Gcm)> = None;
     let mut give = |text: &mut [u8], at: usize| {
         let start = from.saturating_sub(at).min(text.len());
         let stop = to.saturating_sub(at).min(text.len());
@@ -256,7 +271,13 @@ fn walk<S: VaultStorage>(
         at += 1;
         let len = entry.len as usize;
         if at < to && at + len > from {
-            let mut row = read_entry(store, list, entry)?;
+            if key.as_ref().is_none_or(|(old, _)| *old != entry.old) {
+                key = Some((entry.old, item_key(list, entry.old)?));
+            }
+            let Some((_, key)) = key.as_ref() else {
+                return Err(VaultError::DamagedItem);
+            };
+            let mut row = read_with(store, key, entry)?;
             give(&mut row, at);
             row.zeroize();
         }
@@ -319,6 +340,11 @@ impl Vault {
 
     pub const fn revision(&self) -> u32 {
         self.revision
+    }
+
+    /// Size and hash of the container made of the items; None while locked.
+    pub fn container(&self) -> Option<(usize, [u8; 8])> {
+        self.unlocked.then_some((self.list.size, self.list.hash))
     }
 
     /// Number of items; 0 while locked.
@@ -455,7 +481,7 @@ impl Vault {
         let list = match kept.sealed {
             Sealed::List => match kept.list.take() {
                 Some(list) => list,
-                None => List::open(&mut kept.blob, key).ok_or(WRONG_KEY)?,
+                None => List::open(&mut kept.blob, key).ok_or(VaultError::Memory)?.ok_or(WRONG_KEY)?,
             },
             _ => {
                 if !kept.check(store, key)? {
@@ -516,7 +542,7 @@ impl Vault {
                 return Err(VaultError::Storage(StoreError::Full));
             }
             let slot = list.free_slot(&[]).ok_or(VaultError::Storage(StoreError::Full))?;
-            list.reserve().ok_or(VaultError::Memory)?;
+            list.entries.reserve().ok_or(VaultError::Memory)?;
             let entry = write_entry(store, rng, &list.key, slot, id, kind, row).inspect_err(|_| {
                 let _ = store.delete_item(slot);
             })?;
@@ -546,6 +572,7 @@ impl Vault {
             }
             return Err(error);
         }
+        self.list.entries.trim();
         self.export = None;
         self.revision = revision;
         if let Some(entry) = gone {
@@ -615,7 +642,7 @@ impl Vault {
         // read what comes later: the items get a new key as well.
         if !list.entries.is_empty() {
             list.old_key = Some(list.key);
-            for entry in &mut list.entries {
+            for entry in list.entries.iter_mut() {
                 entry.old = true;
             }
         }
@@ -625,7 +652,7 @@ impl Vault {
             (list.key, list.nonce, list.size, list.hash) = before;
             list.old_key.zeroize();
             list.old_key = None;
-            for entry in &mut list.entries {
+            for entry in list.entries.iter_mut() {
                 entry.old = false;
             }
         }
@@ -828,6 +855,9 @@ fn write_list<S: VaultStorage>(store: &mut S, blob: Vec<u8>, revision: u32) -> R
         Ok(()) => Ok(()),
         Err(error) => match store.sealed() {
             Ok(Some(kept)) if Sha256::digest(&kept) == digest => Ok(()),
+            // Whether the list counts is not known now, and a wrong guess
+            // deletes items. A restart finds out.
+            Err(StoreError::Memory) => panic!("no memory to check the saved list"),
             _ => Err(error.into()),
         },
     }
@@ -912,7 +942,7 @@ async fn split_rows<S: VaultStorage, R: RandomSource>(
                         return Err(VaultError::Container(ContainerError::TooLarge));
                     }
                     let slot = list.free_slot(&[]).ok_or(VaultError::Storage(StoreError::Full))?;
-                    list.reserve().ok_or(VaultError::Memory)?;
+                    list.entries.reserve().ok_or(VaultError::Memory)?;
                     let entry = write_entry(store, rng, &list.key, slot, id, kind, &row)?;
                     list.entries.push(entry);
                     Ok(())

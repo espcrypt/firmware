@@ -283,9 +283,8 @@ async fn main(spawner: Spawner) {
     }
     #[cfg(feature = "chip-s3")]
     {
-        // 128 KB rather than 160: the rest goes to the stack, which a request
-        // a request needs most of (about 55 KB of the 73 KB it had).
-        esp_alloc::heap_allocator!(size: 128 * 1024);
+        // The rest goes to the stack, of which about 75 KB is used.
+        esp_alloc::heap_allocator!(size: 144 * 1024);
         unsafe {
             esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
                 core::ptr::addr_of_mut!(S3_RECLAIMED_HEAP).cast::<u8>(),
@@ -294,8 +293,9 @@ async fn main(spawner: Spawner) {
             ));
         }
     }
+    // The rest goes to the stack: making a P-384 key takes about 67 KB of it.
     #[cfg(feature = "chip-c3")]
-    esp_alloc::heap_allocator!(size: 156 * 1024);
+    esp_alloc::heap_allocator!(size: 144 * 1024);
     #[cfg(feature = "chip-c6")]
     esp_alloc::heap_allocator!(size: 224 * 1024);
 

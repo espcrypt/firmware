@@ -114,7 +114,51 @@ where
         String::from_utf8(data).map_err(|_| Error::CorruptedData)
     }
 
+    pub(crate) fn blob_size(&mut self, namespace: &Key, key: &Key) -> Result<usize, Error> {
+        let namespace_index = *self.namespaces.get(namespace).ok_or(Error::NamespaceNotFound)?;
+        let (_, _, item) = self.load_item(namespace_index, ChunkIndex::Any, key)?;
+        match item.type_ {
+            ItemType::BlobIndex => Ok(unsafe { item.data.blob_index.size } as usize),
+            ItemType::Blob => Ok(unsafe { item.data.sized.size } as usize),
+            other => Err(ItemTypeMismatch(other)),
+        }
+    }
+
+    pub(crate) fn compare_blob(&mut self, namespace: &Key, key: &Key, expected: &[u8]) -> Result<bool, Error> {
+        let namespace_index = *self.namespaces.get(namespace).ok_or(Error::NamespaceNotFound)?;
+        let (_, _, item) = self.load_item(namespace_index, ChunkIndex::Any, key)?;
+        if item.type_ != ItemType::BlobIndex {
+            return Err(ItemTypeMismatch(item.type_));
+        }
+        let index = unsafe { item.data.blob_index };
+        if index.size as usize != expected.len() {
+            return Ok(false);
+        }
+        let end = index.chunk_start.checked_add(index.chunk_count).ok_or(Error::CorruptedData)?;
+        let mut rest = expected;
+        for chunk in index.chunk_start..end {
+            let (page_index, item_index, item) =
+                self.load_item(namespace_index, ChunkIndex::BlobData(chunk), key)?;
+            let len = unsafe { item.data.sized.size } as usize;
+            if len > rest.len() {
+                return Ok(false);
+            }
+            let (part, after) = rest.split_at(len);
+            if !self.pages[page_index.0].data_is::<T>(&mut self.hal, item_index.0, &item, part)? {
+                return Ok(false);
+            }
+            rest = after;
+        }
+        Ok(rest.is_empty())
+    }
+
     pub(crate) fn get_blob(&mut self, namespace: &Key, key: &Key) -> Result<Vec<u8>, Error> {
+        self.get_blob_in(namespace, key, false)
+    }
+
+    /// `fallible`: too little memory is an error for the caller, who has to know that it says
+    /// nothing about the data.
+    pub(crate) fn get_blob_in(&mut self, namespace: &Key, key: &Key, fallible: bool) -> Result<Vec<u8>, Error> {
         #[cfg(feature = "defmt")]
         trace!("get_blob");
 
@@ -151,7 +195,11 @@ where
             // the end. Reading each chunk into a buffer of its own first, and copying it over from
             // there, cost a chunk's worth of heap on top of the blob.
             let size = size as usize;
-            let mut buf = vec![0u8; size + T::READ_SIZE];
+            let mut buf = Vec::new();
+            if fallible {
+                buf.try_reserve_exact(size + T::READ_SIZE).map_err(|_| Error::OutOfMemory)?;
+            }
+            buf.resize(size + T::READ_SIZE, 0u8);
             let mut offset = 0usize;
 
             for chunk in chunk_start..chunk_end {

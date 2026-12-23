@@ -125,7 +125,7 @@ const NO_PASSPHRASE: &[u8] = b"espvault:no-passphrase:v1";
 const NO_PASSPHRASE_FLAG: &str = "nopass";
 const SKIP_CONFIRM_FLAG: &str = "noconfirm";
 /// Memory that has to stay free next to the list of items.
-const FREE_MEMORY: usize = 28 * 1024;
+const FREE_MEMORY: usize = 16 * 1024;
 /// A list longer than this goes in parts: a reply is 12 KB at most.
 const LIST_BYTES: usize = 11_000;
 const ALL: &[u8] = &[KIND_FILE, KIND_SSH, KIND_KEY, KIND_TOTP];
@@ -277,20 +277,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let state = if self.vault.is_unlocked() {
             crate::led::UNLOCKED
         } else {
-            let initialized = self.store.as_mut().and_then(|store| {
-                store
-                    .read_blob(
-                        &crate::storage::VAULT_NAMESPACE,
-                        &esp_nvs::Key::from_str("sealed"),
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|mut blob| {
-                        let initialized = blob.len() >= 48;
-                        blob.zeroize();
-                        initialized
-                    })
-            });
+            let initialized = self.store.as_mut().map(|store| store.vault_present());
             if initialized == Some(true) {
                 crate::led::LOCKED
             } else {
@@ -521,17 +508,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     /// Whether the vault has been set up (a passphrase, or "no passphrase").
     fn vault_initialized(&mut self) -> bool {
-        self.store.as_mut().is_some_and(|store| {
-            store
-                .read_blob(&crate::storage::VAULT_NAMESPACE, &esp_nvs::Key::from_str("sealed"))
-                .ok()
-                .flatten()
-                .is_some_and(|mut blob| {
-                    let initialized = blob.len() >= 48;
-                    blob.zeroize();
-                    initialized
-                })
-        })
+        self.store.as_mut().is_some_and(|store| store.vault_present())
     }
 
     fn board_flag(&mut self, name: &str) -> bool {
@@ -2416,6 +2393,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         show: impl Fn(&Value) -> Value,
     ) -> (bool, Option<&'static str>, Value) {
         const USAGE_BYTES: usize = 90;
+        // A part takes about six times its length in memory while it is made.
+        let part = (esp_alloc::HEAP.free().saturating_sub(20 * 1024) / 6).clamp(1500, LIST_BYTES);
         if !self.vault.is_unlocked() {
             return LOCKED;
         }
@@ -2434,7 +2413,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             let shown = show(&row);
             wipe_value(&mut row);
             size += serde_json::to_vec(&shown).map_or(0, |text| text.len()) + USAGE_BYTES;
-            if size > LIST_BYTES && !list.is_empty() {
+            if size > part && !list.is_empty() {
                 if offset.is_none() {
                     return (false, Some("the list is too long for this version of the app; update the app"), Value::Null);
                 }
@@ -2489,23 +2468,27 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 container_bytes = *bytes;
                 initialized = *bytes >= 48;
                 container_hash.push_str(hash);
-            } else if let Some(mut blob) = store
-                .read_blob(
-                    &crate::storage::VAULT_NAMESPACE,
-                    &esp_nvs::Key::from_str("sealed"),
-                )
-                .ok()
-                .flatten()
-            {
-                initialized = blob.len() >= 48;
-                if let Some(about) = espcrypt_vault_core::describe(&blob) {
-                    container_bytes = about.size;
-                    for byte in about.hash {
-                        let _ = write!(&mut container_hash, "{byte:02x}");
+            } else {
+                // While it is open this is known. Reading it from flash takes
+                // a large block of memory, which may not be there.
+                let about = match self.vault.container() {
+                    Some(about) => Ok(Some(about)),
+                    None => store.sealed().map(|blob| {
+                        blob.and_then(|blob| espcrypt_vault_core::describe(&blob)).map(|about| (about.size, about.hash))
+                    }),
+                };
+                match about {
+                    Ok(Some((size, hash))) => {
+                        initialized = size >= 48;
+                        container_bytes = size;
+                        for byte in hash {
+                            let _ = write!(&mut container_hash, "{byte:02x}");
+                        }
+                        self.status_container = Some((container_bytes, container_hash.clone()));
                     }
+                    Ok(None) => {}
+                    Err(_) => initialized = store.vault_present(),
                 }
-                blob.fill(0);
-                self.status_container = Some((container_bytes, container_hash.clone()));
             }
         }
         let mac = esp_hal::efuse::Efuse::mac_address();

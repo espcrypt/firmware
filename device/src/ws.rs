@@ -9,6 +9,8 @@ use crate::commands::SharedDeviceCommands;
 type Shared = SharedDeviceCommands<crate::layout::Board>;
 
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// Whoever connects and says nothing does not keep a place.
+const GREETING: embassy_time::Duration = embassy_time::Duration::from_secs(8);
 const HEADER_CAP: usize = 2048;
 const MESSAGE_CAP: u64 = 20_480;
 
@@ -257,8 +259,8 @@ pub async fn serve<R: Read, W: Write>(
     idle: Option<embassy_time::Duration>,
 ) {
     let mut head = [0u8; 8];
-    let first = match reader.read(&mut head[..4]).await {
-        Ok(count) if count > 0 => count,
+    let first = match embassy_time::with_timeout(GREETING, reader.read(&mut head[..4])).await {
+        Ok(Ok(count)) if count > 0 => count,
         _ => return,
     };
     let mut replay = Replay { head, pos: 0, len: first, inner: reader };
@@ -272,8 +274,8 @@ pub async fn serve<R: Read, W: Write>(
         if request.len() > HEADER_CAP {
             return;
         }
-        match replay.read(&mut chunk).await {
-            Ok(count) if count > 0 => request.extend_from_slice(&chunk[..count]),
+        match embassy_time::with_timeout(GREETING, replay.read(&mut chunk)).await {
+            Ok(Ok(count)) if count > 0 => request.extend_from_slice(&chunk[..count]),
             _ => return,
         }
     }

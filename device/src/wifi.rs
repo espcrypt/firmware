@@ -38,7 +38,7 @@ const ADDRESS_WAIT: Duration = Duration::from_secs(10);
 const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_millis(300);
 const LINK_CHECK: Duration = Duration::from_secs(5);
 static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
-static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+static RESOURCES: StaticCell<StackResources<{ SESSIONS + 4 }>> = StaticCell::new();
 
 pub struct Settings {
     pub ssid: String,
@@ -301,12 +301,28 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
 // Several sessions at once: apps and TUIs on more than one computer can use
 // the board, and a session the other side left without closing (the app was
 // killed, the computer slept) never keeps a new one out while it times out.
-const SESSIONS: usize = 4;
+//
+// Five computers, and one place more for the next to come in on.
+const SESSIONS: usize = 6;
+// Load and store apart: the ESP32-C3 has nothing that does both, and all
+// sessions run on one executor, so nothing comes in between.
+/// Sessions that have a computer now.
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+/// The last place was taken: one session that is not in use has to end.
+static CROWDED: AtomicBool = AtomicBool::new(false);
+
+/// For a session that waits for its computer: whether it is the one to give
+/// up its place. The app connects again by itself when it needs the board.
+pub fn give_up_place() -> bool {
+    let crowded = CROWDED.load(Ordering::Relaxed);
+    CROWDED.store(false, Ordering::Relaxed);
+    crowded
+}
 
 #[embassy_executor::task(pool_size = SESSIONS)]
 async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
     let mut rx = [0u8; 2048];
-    let mut tx = [0u8; 4096];
+    let mut tx = [0u8; 3072];
     loop {
         config_up(stack).await;
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
@@ -319,6 +335,11 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
             continue;
         }
         TRAFFIC.signal(());
+        let taken = TAKEN.load(Ordering::Relaxed) + 1;
+        TAKEN.store(taken, Ordering::Relaxed);
+        if taken >= SESSIONS as u32 {
+            CROWDED.store(true, Ordering::Relaxed);
+        }
         {
             let (mut reader, mut writer) = socket.split();
             alloc::boxed::Box::pin(crate::ws::serve(
@@ -329,6 +350,8 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
             ))
             .await;
         }
+        TAKEN.store(TAKEN.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+        CROWDED.store(false, Ordering::Relaxed);
         socket.close();
         let _ = embassy_time::with_timeout(Duration::from_secs(2), socket.flush()).await;
         socket.abort();

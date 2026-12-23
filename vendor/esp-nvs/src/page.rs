@@ -51,6 +51,9 @@ use crate::raw::{
 };
 use crate::u24::u24;
 
+/// What is copied, wiped or compared in one go.
+const PIECE: usize = 256;
+
 /// In-memory representation of a flash page with minimal memory footprint.
 pub(crate) struct ThinPage {
     pub(crate) address: usize,
@@ -337,16 +340,17 @@ impl ThinPage {
             return Err(PageFull);
         }
 
-        let mut raw = vec![0u8; span * size_of::<Item>()];
-        hal.read(
-            (source.address + offset_of!(RawPage, items) + size_of::<Item>() * item_index as usize) as _,
-            &mut raw,
-        )
-        .map_err(|_| Error::FlashError)?;
-
+        // In pieces: an item can fill the page, and a block of memory of that size may not be there
+        // when pages have to be cleaned up. The entries only count once they are marked below.
+        let source_addr = source.address + offset_of!(RawPage, items) + size_of::<Item>() * item_index as usize;
         let start_index = self.get_next_free_entry();
         let target_addr = self.address + offset_of!(RawPage, items) + size_of::<Item>() * start_index;
-        write_aligned(hal, target_addr as _, &raw).map_err(|_| Error::FlashError)?;
+        let mut raw = [0u8; PIECE];
+        for offset in (0..span * size_of::<Item>()).step_by(PIECE) {
+            let raw = &mut raw[..PIECE.min(span * size_of::<Item>() - offset)];
+            hal.read((source_addr + offset) as _, raw).map_err(|_| Error::FlashError)?;
+            write_aligned(hal, (target_addr + offset) as _, raw).map_err(|_| Error::FlashError)?;
+        }
 
         self.set_entry_state_range(
             hal,
@@ -644,9 +648,35 @@ impl ThinPage {
 
         // Scrub the item's header and data.
         let offset = self.address + offset_of!(RawPage, items) + size_of::<Item>() * item_index as usize;
-        let zeros = vec![0u8; span as usize * size_of::<Item>()];
+        let len = span as usize * size_of::<Item>();
+        for at in (0..len).step_by(PIECE) {
+            write_aligned(hal, (offset + at) as u32, &[0u8; PIECE][..PIECE.min(len - at)])
+                .map_err(|_| Error::FlashError)?;
+        }
+        Ok(())
+    }
 
-        write_aligned(hal, offset as u32, &zeros).map_err(|_| Error::FlashError)
+    /// Whether the data `item` references is `expected`.
+    pub(crate) fn data_is<T: Platform>(
+        &self,
+        hal: &mut T,
+        item_index: u8,
+        item: &Item,
+        expected: &[u8],
+    ) -> Result<bool, Error> {
+        if Self::referenced_data_size(item_index, item)? != expected.len() {
+            return Ok(false);
+        }
+        let start = self.address + offset_of!(RawPage, items) + size_of::<Item>() * (item_index as usize + 1);
+        let mut buf = [0u8; PIECE];
+        for (index, part) in expected.chunks(PIECE).enumerate() {
+            let buf = &mut buf[..T::align_read(part.len())];
+            hal.read((start + index * PIECE) as _, buf).map_err(|_| Error::FlashError)?;
+            if buf[..part.len()] != *part {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Physically zeroes every entry currently marked as erased that belongs to `namespace_index`.

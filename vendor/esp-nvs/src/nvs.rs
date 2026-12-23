@@ -129,6 +129,28 @@ impl<T: Platform> Nvs<T> {
         }
     }
 
+    /// As `get` for a blob, but a blob there is no memory for gives [`Error::OutOfMemory`]
+    /// instead of ending the program.
+    pub fn try_get_blob(&mut self, namespace: &Key, key: &Key) -> Result<Vec<u8>, Error> {
+        let result = self.get_blob_in(namespace, key, true);
+        self.faulted |= matches!(result, Err(Error::FlashError));
+        result
+    }
+
+    /// The length of a blob, without reading it.
+    pub fn blob_len(&mut self, namespace: &Key, key: &Key) -> Result<usize, Error> {
+        let result = self.blob_size(namespace, key);
+        self.faulted |= matches!(result, Err(Error::FlashError));
+        result
+    }
+
+    /// Whether the blob in flash is `expected`, compared in small pieces.
+    pub fn blob_is(&mut self, namespace: &Key, key: &Key, expected: &[u8]) -> Result<bool, Error> {
+        let result = self.compare_blob(namespace, key, expected);
+        self.faulted |= matches!(result, Err(Error::FlashError));
+        result
+    }
+
     /// Set a value and write it to the flash
     ///
     /// Type support:

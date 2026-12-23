@@ -33,3 +33,19 @@ opt-level = 3
 
 [profile.release.package.p256]
 opt-level = 3
+
+# Every change of an item reads all of them back: these do that work.
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.ctr]
+opt-level = 3
+
+[profile.release.package.esp-nvs]
+opt-level = 3
+
+[profile.release.package.esp-storage]
+opt-level = 3

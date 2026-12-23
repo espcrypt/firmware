@@ -87,6 +87,10 @@ pub enum Error {
     #[error("too many namespaces")]
     TooManyNamespaces,
 
+    /// `Nvs::try_get_blob` found no block of memory large enough. Nothing is wrong with the data.
+    #[error("not enough memory")]
+    OutOfMemory,
+
     /// Used internally to indicate that we have to allocate a new page.
     #[error("page full")]
     PageFull,

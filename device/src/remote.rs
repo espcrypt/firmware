@@ -7,7 +7,13 @@ use zeroize::Zeroize;
 
 use crate::commands::{SharedDeviceCommands, SharedDeviceHandler, lock_shared};
 
+/// A session that was quiet this long can make place for another computer.
+const QUIET: embassy_time::Duration = embassy_time::Duration::from_secs(15);
+const QUIET_CHECK: embassy_time::Duration = embassy_time::Duration::from_secs(2);
 const REQUEST_CAP: usize = 20_480;
+/// Before a computer has shown who it is: a few of them must not be able to
+/// use up the memory.
+const HELLO_CAP: usize = 1024;
 
 type Shared = SharedDeviceCommands<crate::layout::Board>;
 
@@ -79,8 +85,12 @@ impl SessionHandler {
         }
     }
 
+    fn ready(&self) -> bool {
+        matches!(self.phase, Phase::Ready(_))
+    }
+
     async fn after_response(&mut self) {
-        if matches!(self.phase, Phase::Ready(_)) {
+        if self.ready() {
             self.inner.after_response().await;
         }
     }
@@ -120,13 +130,21 @@ pub async fn serve<R: Read, W: Write>(
     let mut request: Vec<u8> = Vec::new();
     let mut input = [0u8; 128];
     'session: loop {
-        let read = reader.read(&mut input);
         let read = match idle {
-            Some(limit) => match embassy_time::with_timeout(limit, read).await {
-                Ok(read) => read,
-                Err(_) => break,
-            },
-            None => read.await,
+            Some(limit) => {
+                let since = embassy_time::Instant::now();
+                let mut read = core::pin::pin!(reader.read(&mut input));
+                loop {
+                    if let Ok(read) = embassy_time::with_timeout(QUIET_CHECK, read.as_mut()).await {
+                        break read;
+                    }
+                    let quiet = since.elapsed();
+                    if quiet >= limit || (quiet >= QUIET && crate::wifi::give_up_place()) {
+                        break 'session;
+                    }
+                }
+            }
+            None => reader.read(&mut input).await,
         };
         let count = match read {
             Ok(0) | Err(_) => break,
@@ -141,7 +159,7 @@ pub async fn serve<R: Read, W: Write>(
                     request.zeroize();
                     reply
                 }
-                _ if request.len() >= REQUEST_CAP => {
+                _ if request.len() >= if handler.ready() { REQUEST_CAP } else { HELLO_CAP } => {
                     request.zeroize();
                     handler.close();
                     error_vec("message too large")

@@ -121,6 +121,7 @@ pub fn item_limit() -> usize {
 fn store_error(error: Error) -> StoreError {
     match error {
         Error::FlashFull => StoreError::Full,
+        Error::OutOfMemory => StoreError::Memory,
         _ => StoreError::Flash,
     }
 }
@@ -233,8 +234,7 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
     }
 
     fn sealed(&mut self) -> Result<Option<alloc::vec::Vec<u8>>, StoreError> {
-        self.read_blob(&VAULT_NAMESPACE, &SEALED_KEY)
-            .map_err(|_| StoreError::Flash)
+        self.try_read_blob(&VAULT_NAMESPACE, &SEALED_KEY).map_err(store_error)
     }
 
     fn write_sealed_and_revision(&mut self, blob: Vec<u8>, revision: u32) -> Result<(), StoreError> {
@@ -273,7 +273,7 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
     }
 
     fn item(&mut self, slot: u16) -> Result<Option<Vec<u8>>, StoreError> {
-        self.read_raw_blob(&ITEM_NAMESPACE, &item_key(slot)).map_err(store_error)
+        self.try_read_blob(&ITEM_NAMESPACE, &item_key(slot)).map_err(store_error)
     }
 
     fn write_item(&mut self, slot: u16, blob: &[u8]) -> Result<(), StoreError> {
@@ -288,19 +288,40 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
     }
 
     fn sweep_items(&mut self, keep: &dyn Fn(u16) -> bool) {
-        for key in self.names(&ITEM_NAMESPACE) {
-            let slot = core::str::from_utf8(&key.as_bytes()[..key_len(&key)])
-                .ok()
-                .and_then(|name| name.strip_prefix('i'))
-                .and_then(|name| name.parse::<u16>().ok());
-            if slot.is_some_and(|slot| !keep(slot)) {
-                let _ = self.nvs.delete(&ITEM_NAMESPACE, &key);
+        // A few at a time: the names of all items together took a large block
+        // of memory, at the moment there is the least.
+        const AT_A_TIME: usize = 64;
+        loop {
+            let mut gone = [0u16; AT_A_TIME];
+            let mut count = 0;
+            for (namespace, key) in self.nvs.keys().flatten() {
+                if namespace != ITEM_NAMESPACE {
+                    continue;
+                }
+                let slot = core::str::from_utf8(&key.as_bytes()[..key_len(&key)])
+                    .ok()
+                    .and_then(|name| name.strip_prefix('i'))
+                    .and_then(|name| name.parse::<u16>().ok());
+                if let Some(slot) = slot.filter(|slot| !keep(*slot)) {
+                    gone[count] = slot;
+                    count += 1;
+                    if count == AT_A_TIME {
+                        break;
+                    }
+                }
+            }
+            let mut deleted = 0;
+            for slot in &gone[..count] {
+                deleted += usize::from(self.nvs.delete(&ITEM_NAMESPACE, &item_key(*slot)).is_ok());
+            }
+            if count < AT_A_TIME || deleted == 0 {
+                break;
             }
         }
     }
 
     fn part(&mut self, side: u8, index: usize) -> Result<Option<Vec<u8>>, StoreError> {
-        self.read_blob(&PART_NAMESPACE, &part_key(side, index)).map_err(store_error)
+        self.try_read_blob(&PART_NAMESPACE, &part_key(side, index)).map_err(store_error)
     }
 
     fn write_part(&mut self, side: u8, index: usize, blob: &[u8]) -> Result<(), StoreError> {
@@ -587,13 +608,17 @@ impl<T: Platform> PersistentStore<T> {
         let mut digest = self.digest(namespace, key, &value)?;
         let mut sealed = self.seal_owned(namespace, key, value)?;
         let name = sealed_name(key);
-        let written = self.nvs.set(namespace, &name, sealed.as_slice());
-        sealed.zeroize();
-        drop(sealed);
-        written?;
-        // Read it back before the plain copy goes.
-        let back = self.read_raw_blob(namespace, &name)?.ok_or(Error::CorruptedData)?;
-        let mut opened = self.open_sealed(namespace, key, back)?;
+        // Read it back before the plain copy goes, in small pieces: there may
+        // be no memory for a second copy.
+        let written = self
+            .nvs
+            .set(namespace, &name, sealed.as_slice())
+            .and_then(|()| self.nvs.blob_is(namespace, &name, &sealed));
+        if !matches!(written, Ok(true)) {
+            sealed.zeroize();
+            return Err(written.err().unwrap_or(Error::CorruptedData));
+        }
+        let mut opened = self.open_sealed(namespace, key, sealed)?;
         let mut again = self.digest(namespace, key, &opened)?;
         opened.zeroize();
         let same = again == digest;
@@ -686,6 +711,36 @@ impl<T: Platform> PersistentStore<T> {
 
     pub fn set_resident_sequence(&mut self, value: u32) {
         self.resident_sequence = value;
+    }
+
+    /// As `read_blob`, for what can be large: `Error::OutOfMemory` when there
+    /// is no memory for it. That is no reason to think there is nothing, so
+    /// callers that write when something is missing use `read_blob`.
+    pub fn try_read_blob(&mut self, namespace: &Key, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        fn found(result: Result<Vec<u8>, Error>) -> Result<Option<Vec<u8>>, Error> {
+            match result {
+                Ok(value) => Ok(Some(value)),
+                Err(Error::KeyNotFound | Error::NamespaceNotFound) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+        if is_secret(namespace, key) && !matches!(self.guard, Guard::Off) {
+            if let Some(blob) = found(self.nvs.try_get_blob(namespace, &sealed_name(key)))? {
+                return self.open_sealed(namespace, key, blob).map(Some);
+            }
+        }
+        found(self.nvs.try_get_blob(namespace, key))
+    }
+
+    /// Whether the vault has been set up, without reading what is in it.
+    pub fn vault_present(&mut self) -> bool {
+        const LEAST: usize = 48;
+        match self.nvs.blob_len(&VAULT_NAMESPACE, &sealed_name(&SEALED_KEY)) {
+            Ok(len) if !matches!(self.guard, Guard::Off) => {
+                matches!(self.guard, Guard::On { .. }) && len >= LEAST + SEAL_HEADER + SEAL_TAG
+            }
+            _ => self.nvs.blob_len(&VAULT_NAMESPACE, &SEALED_KEY).is_ok_and(|len| len >= LEAST),
+        }
     }
 
     pub fn read_blob(
