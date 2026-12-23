@@ -4,19 +4,21 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::{
-    ContainerError, MAX_CONTAINER_BYTES, derive_key_async, open_container, reseal_container,
-    seal_container,
+    container::{ContainerError, HEADER_BYTES, NONCE_BYTES, SALT_BYTES, Stream, TAG_BYTES, header, same},
+    derive_key_async,
+    items::{Edit, Entry, List, PART_BYTES, Sealed, describe, hash_start, open_item, parts_note, seal_item},
+    pbkdf2::YieldOnce,
+    rows::{Splitter, classify},
 };
 
-const SALT_BYTES: usize = 16;
-const NONCE_BYTES: usize = 12;
-const HEADER_BYTES: usize = SALT_BYTES + NONCE_BYTES + 4;
-const TAG_BYTES: usize = 16;
 const PIN_MIN: usize = 4;
 const PIN_MAX: usize = 64;
+/// Items sealed anew at a time after the passphrase changed.
+const BATCH: usize = 16;
 
 pub trait VaultStorage {
     fn sealed(&mut self) -> Result<Option<Vec<u8>>, StoreError>;
@@ -24,7 +26,19 @@ pub trait VaultStorage {
     fn revision(&mut self) -> Result<u32, StoreError>;
     fn pin_failures(&mut self) -> Result<u8, StoreError>;
     fn set_pin_failures(&mut self, failures: u8) -> Result<(), StoreError>;
-    fn import_backup(&mut self, blob: &[u8], revision: u32) -> Result<(), StoreError>;
+    /// The largest container this storage takes.
+    fn container_limit(&self) -> usize;
+    /// Room left in flash, in bytes.
+    fn room(&mut self) -> usize;
+    fn item(&mut self, slot: u16) -> Result<Option<Vec<u8>>, StoreError>;
+    fn write_item(&mut self, slot: u16, blob: &[u8]) -> Result<(), StoreError>;
+    fn delete_item(&mut self, slot: u16) -> Result<(), StoreError>;
+    /// Deletes the items that `keep` does not name.
+    fn sweep_items(&mut self, keep: &dyn Fn(u16) -> bool);
+    /// The parts of a container that came in; there are two sets of them.
+    fn part(&mut self, side: u8, index: usize) -> Result<Option<Vec<u8>>, StoreError>;
+    fn write_part(&mut self, side: u8, index: usize, blob: &[u8]) -> Result<(), StoreError>;
+    fn delete_parts(&mut self, side: u8);
     fn accelerated_key(
         &mut self,
         _pin: &[u8],
@@ -41,6 +55,7 @@ pub trait RandomSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
     Flash,
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +66,9 @@ pub enum VaultError {
     NotUnlocked,
     InvalidContainer,
     InvalidObjects,
+    /// An item in flash is damaged or was changed.
+    DamagedItem,
+    Memory,
     Storage(StoreError),
     Container(ContainerError),
 }
@@ -66,6 +84,8 @@ impl From<ContainerError> for VaultError {
         Self::Container(value)
     }
 }
+
+const WRONG_KEY: VaultError = VaultError::Container(ContainerError::Authentication);
 
 /// The key for data that is written now. There is nothing to check it against
 /// yet, and a wrong key would lose the data: the accelerator has to give the
@@ -84,31 +104,189 @@ async fn new_key<S: VaultStorage>(store: &mut S, pin: &[u8], salt: &[u8; SALT_BY
 
 async fn unlock_key<S: VaultStorage>(
     store: &mut S,
-    blob: &[u8],
+    kept: &Kept,
     pin: &[u8],
     salt: &[u8; SALT_BYTES],
-) -> [u8; 32] {
+) -> Result<[u8; 32], VaultError> {
     let Some(mut first) = store.accelerated_key(pin, salt).await else {
-        return derive_key_async(pin, salt).await;
+        return Ok(derive_key_async(pin, salt).await);
     };
-    if let Ok(mut plaintext) = open_container(blob, &first) {
-        plaintext.zeroize();
-        return first;
+    if kept.opens(store, &first)? {
+        return Ok(first);
     }
     let mut second = store.accelerated_key(pin, salt).await;
     let repeated = second == Some(first);
     second.zeroize();
     if repeated {
-        return first;
+        return Ok(first);
     }
     first.zeroize();
-    derive_key_async(pin, salt).await
+    Ok(derive_key_async(pin, salt).await)
+}
+
+/// What is in flash, for opening.
+struct Kept {
+    blob: Vec<u8>,
+    sealed: Sealed,
+    size: usize,
+    hash: [u8; 8],
+}
+
+impl Kept {
+    fn load<S: VaultStorage>(store: &mut S) -> Result<Self, VaultError> {
+        let blob = store.sealed()?.ok_or(VaultError::NotInitialized)?;
+        let about = describe(&blob).ok_or(VaultError::InvalidContainer)?;
+        Ok(Self { sealed: about.sealed, size: about.size, hash: about.hash, blob })
+    }
+
+    fn opens<S: VaultStorage>(&self, store: &mut S, key: &[u8; 32]) -> Result<bool, VaultError> {
+        match self.sealed {
+            Sealed::List => Ok(List::open(&self.blob, key).is_some()),
+            _ => self.check(store, key),
+        }
+    }
+
+    /// The next piece of the container of older firmware or a backup.
+    fn piece<S: VaultStorage>(&self, store: &mut S, index: usize) -> Result<Option<Vec<u8>>, VaultError> {
+        let from = index * PART_BYTES;
+        if from >= self.size {
+            return Ok(None);
+        }
+        let len = (self.size - from).min(PART_BYTES);
+        let piece = match self.sealed {
+            Sealed::Parts { side, .. } => store.part(side, index)?.ok_or(VaultError::InvalidContainer)?,
+            _ => self.blob[from..from + len].to_vec(),
+        };
+        if piece.len() != len {
+            return Err(VaultError::InvalidContainer);
+        }
+        Ok(Some(piece))
+    }
+
+    /// Goes over the sealed text of the container; returns its tag.
+    fn text<S: VaultStorage>(
+        &self,
+        store: &mut S,
+        mut each: impl FnMut(&mut S, &mut [u8]) -> Result<(), VaultError>,
+    ) -> Result<[u8; TAG_BYTES], VaultError> {
+        let end = self.size - TAG_BYTES;
+        let mut tag = [0u8; TAG_BYTES];
+        let mut index = 0;
+        while let Some(mut piece) = self.piece(store, index)? {
+            let from = index * PART_BYTES;
+            for (at, byte) in piece.iter().enumerate().skip(end.saturating_sub(from)) {
+                tag[from + at - end] = *byte;
+            }
+            let start = HEADER_BYTES.saturating_sub(from).min(piece.len());
+            let stop = end.saturating_sub(from).min(piece.len());
+            if start < stop {
+                each(store, &mut piece[start..stop])?;
+            }
+            index += 1;
+        }
+        Ok(tag)
+    }
+
+    fn nonce(&self) -> [u8; NONCE_BYTES] {
+        let mut nonce = [0u8; NONCE_BYTES];
+        nonce.copy_from_slice(&self.blob[SALT_BYTES..SALT_BYTES + NONCE_BYTES]);
+        nonce
+    }
+
+    fn check<S: VaultStorage>(&self, store: &mut S, key: &[u8; 32]) -> Result<bool, VaultError> {
+        let mut stream = Stream::new(key, &self.nonce());
+        let tag = self.text(store, |_, piece| {
+            stream.check(piece);
+            Ok(())
+        })?;
+        Ok(same(&tag, &stream.tag()))
+    }
+}
+
+fn read_entry<S: VaultStorage>(store: &mut S, list: &List, entry: &Entry) -> Result<Vec<u8>, VaultError> {
+    let blob = store.item(entry.slot)?.ok_or(VaultError::DamagedItem)?;
+    let key = if entry.old { list.old_key.as_ref() } else { Some(&list.key) };
+    key.and_then(|key| open_item(key, entry, blob)).ok_or(VaultError::DamagedItem)
+}
+
+fn write_entry<S: VaultStorage, R: RandomSource>(
+    store: &mut S,
+    rng: &mut R,
+    key: &[u8; 32],
+    slot: u16,
+    id: u32,
+    kind: u8,
+    row: &[u8],
+) -> Result<Entry, VaultError> {
+    let mut nonce = [0u8; NONCE_BYTES];
+    rng.fill_random(&mut nonce);
+    let (blob, tag) = seal_item(key, slot, &nonce, row).ok_or(VaultError::Memory)?;
+    store.write_item(slot, &blob)?;
+    Ok(Entry { id, slot, len: row.len() as u32, kind, old: false, tag })
+}
+
+/// Gives the text `[item,item]` from `from` to `to`, in order.
+fn walk<S: VaultStorage>(
+    store: &mut S,
+    list: &List,
+    from: usize,
+    to: usize,
+    mut each: impl FnMut(&mut [u8]),
+) -> Result<(), VaultError> {
+    let mut at = 0;
+    let mut give = |text: &mut [u8], at: usize| {
+        let start = from.saturating_sub(at).min(text.len());
+        let stop = to.saturating_sub(at).min(text.len());
+        if start < stop {
+            each(&mut text[start..stop]);
+        }
+    };
+    for (index, entry) in list.entries.iter().enumerate() {
+        give(&mut [if index == 0 { b'[' } else { b',' }], at);
+        at += 1;
+        let len = entry.len as usize;
+        if at < to && at + len > from {
+            let mut row = read_entry(store, list, entry)?;
+            give(&mut row, at);
+            row.zeroize();
+        }
+        at += len;
+    }
+    if list.entries.is_empty() {
+        give(&mut [b'['], at);
+        at += 1;
+    }
+    give(&mut [b']'], at);
+    Ok(())
+}
+
+/// Works out size and hash of the container that these items make. It reads
+/// every item back from flash, so a list is only saved when all of it opens.
+fn measure<S: VaultStorage>(
+    store: &mut S,
+    list: &mut List,
+    key: &[u8; 32],
+    salt: &[u8; SALT_BYTES],
+) -> Result<(), VaultError> {
+    let len = list.text_len();
+    let mut stream = Stream::new(key, &list.nonce);
+    let mut hash = Sha256::new_with_prefix(header(salt, &list.nonce, len));
+    walk(store, list, 0, len, |text| {
+        stream.seal(text);
+        hash.update(text);
+    })?;
+    hash.update(stream.tag());
+    list.size = HEADER_BYTES + len + TAG_BYTES;
+    list.hash = hash_start(hash);
+    Ok(())
 }
 
 pub struct Vault {
     key: [u8; 32],
     salt: [u8; SALT_BYTES],
-    plaintext: Vec<u8>,
+    list: List,
+    /// The container that is going out, up to where it was read.
+    export: Option<Stream>,
     revision: u32,
     unlocked: bool,
 }
@@ -118,7 +296,8 @@ impl Vault {
         Self {
             key: [0; 32],
             salt: [0; SALT_BYTES],
-            plaintext: Vec::new(),
+            list: List::empty(),
+            export: None,
             revision: 0,
             unlocked: false,
         }
@@ -132,11 +311,23 @@ impl Vault {
         self.revision
     }
 
-    pub fn objects_json(&self) -> Result<&[u8], VaultError> {
+    /// Number of items; 0 while locked.
+    pub fn count(&self) -> usize {
+        self.list.entries.len()
+    }
+
+    /// Id and kind of the items, in order; none while locked.
+    pub fn items(&self) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.list.entries.iter().map(|entry| (entry.id, entry.kind))
+    }
+
+    /// An item as JSON.
+    pub fn row<S: VaultStorage>(&self, store: &mut S, index: usize) -> Result<Vec<u8>, VaultError> {
         if !self.unlocked {
             return Err(VaultError::NotUnlocked);
         }
-        Ok(&self.plaintext)
+        let entry = self.list.entries.get(index).ok_or(VaultError::InvalidObjects)?;
+        read_entry(store, &self.list, entry)
     }
 
     pub fn seal_session_payload<R: RandomSource>(
@@ -199,117 +390,178 @@ impl Vault {
         if store.sealed()?.is_some() {
             return Err(VaultError::AlreadyInitialized);
         }
-        self.write_with_new_pin(store, rng, pin, b"[]").await
-    }
-
-    pub async fn unlock<S: VaultStorage>(
-        &mut self,
-        store: &mut S,
-        pin: &[u8],
-    ) -> Result<(), VaultError> {
-        validate_pin(pin)?;
-        let mut blob = store.sealed()?.ok_or(VaultError::NotInitialized)?;
-        if blob.len() < HEADER_BYTES + TAG_BYTES || blob.len() > MAX_CONTAINER_BYTES {
-            blob.zeroize();
-            return Err(VaultError::InvalidContainer);
-        }
-        let mut salt = [0u8; SALT_BYTES];
-        salt.copy_from_slice(&blob[..SALT_BYTES]);
-        let mut key = unlock_key(store, &blob, pin, &salt).await;
-        let opened = open_container(&blob, &key);
-        let plaintext = match opened {
-            Ok(value) => value,
-            Err(error) => {
-                key.zeroize();
-                salt.zeroize();
-                blob.zeroize();
-                let failures = store.pin_failures()?.saturating_add(1);
-                store.set_pin_failures(failures)?;
-                return Err(VaultError::Container(error));
-            }
-        };
-        if !is_object_array(&plaintext) {
-            let mut plaintext = plaintext;
-            plaintext.zeroize();
-            key.zeroize();
-            salt.zeroize();
-            blob.zeroize();
-            let failures = store.pin_failures()?.saturating_add(1);
-            store.set_pin_failures(failures)?;
-            return Err(VaultError::InvalidObjects);
-        }
-
-        let revision = match store.revision() {
-            Ok(revision) => revision,
-            Err(error) => {
-                key.zeroize();
-                salt.zeroize();
-                blob.zeroize();
-                return Err(VaultError::Storage(error));
-            }
-        };
-        blob.zeroize();
-        self.lock();
-        self.key.copy_from_slice(&key);
-        self.salt.copy_from_slice(&salt);
-        key.zeroize();
-        salt.zeroize();
-        self.plaintext = plaintext;
-        self.revision = revision;
-        self.unlocked = true;
-        let _ = store.set_pin_failures(0);
+        let mut list = List::empty();
+        rng.fill_random(&mut list.key);
+        self.write_with_new_pin(store, rng, pin, list).await?;
+        store.sweep_items(&|_| false);
         Ok(())
     }
 
-    pub async fn replace_objects<S: VaultStorage, R: RandomSource>(
+    pub async fn unlock<S: VaultStorage, R: RandomSource>(
         &mut self,
         store: &mut S,
         rng: &mut R,
-        objects_json: &[u8],
+        pin: &[u8],
     ) -> Result<(), VaultError> {
-        self.replace_objects_owned(store, rng, objects_json.to_vec()).await
-    }
-
-    pub async fn replace_objects_owned<S: VaultStorage, R: RandomSource>(
-        &mut self,
-        store: &mut S,
-        rng: &mut R,
-        mut objects_json: Vec<u8>,
-    ) -> Result<(), VaultError> {
-        let result = self.replace_objects_inner(store, rng, &objects_json).await;
-        if result.is_ok() {
-            self.plaintext.zeroize();
-            self.plaintext = objects_json;
-        } else {
-            objects_json.zeroize();
+        validate_pin(pin)?;
+        let kept = Kept::load(store)?;
+        let mut salt = [0u8; SALT_BYTES];
+        salt.copy_from_slice(&kept.blob[..SALT_BYTES]);
+        let mut key = unlock_key(store, &kept, pin, &salt).await?;
+        let result = self.unlock_with(store, rng, kept, &key, &salt).await;
+        key.zeroize();
+        match result {
+            Ok(()) => {
+                let _ = store.set_pin_failures(0);
+                Ok(())
+            }
+            Err(error) => {
+                if error == WRONG_KEY {
+                    let failures = store.pin_failures()?.saturating_add(1);
+                    store.set_pin_failures(failures)?;
+                }
+                Err(error)
+            }
         }
-        result
     }
 
-    async fn replace_objects_inner<S: VaultStorage, R: RandomSource>(
+    async fn unlock_with<S: VaultStorage, R: RandomSource>(
         &mut self,
         store: &mut S,
         rng: &mut R,
-        objects_json: &[u8],
+        kept: Kept,
+        key: &[u8; 32],
+        salt: &[u8; SALT_BYTES],
+    ) -> Result<(), VaultError> {
+        let revision = store.revision()?;
+        let list = match kept.sealed {
+            Sealed::List => List::open(&kept.blob, key).ok_or(WRONG_KEY)?,
+            _ => {
+                if !kept.check(store, key)? {
+                    return Err(WRONG_KEY);
+                }
+                split(store, rng, kept, key, salt, revision).await?
+            }
+        };
+        self.lock();
+        self.key.copy_from_slice(key);
+        self.salt.copy_from_slice(salt);
+        self.list = list;
+        self.revision = revision;
+        self.unlocked = true;
+        // What a cut in the power left behind.
+        let entries = &self.list.entries;
+        store.sweep_items(&|slot| entries.iter().any(|entry| entry.slot == slot));
+        store.delete_parts(0);
+        store.delete_parts(1);
+        let _ = self.reseal_old(store, rng).await;
+        Ok(())
+    }
+
+    /// Changes one item and saves. The new item is written next to the old
+    /// one; saving the list makes it count, and only then the old one goes.
+    pub fn change<S: VaultStorage, R: RandomSource>(
+        &mut self,
+        store: &mut S,
+        rng: &mut R,
+        edit: Edit,
+        row: &[u8],
     ) -> Result<(), VaultError> {
         if !self.unlocked {
             return Err(VaultError::NotUnlocked);
         }
-        if !is_object_array(objects_json) {
-            return Err(VaultError::InvalidObjects);
+        let mut list = self.list.clone();
+        let mut written = None;
+        let gone = match edit {
+            Edit::Append => None,
+            Edit::Replace(at) | Edit::Remove(at) => {
+                Some(list.entries.get(at).ok_or(VaultError::InvalidObjects)?.slot)
+            }
+        };
+        if let Edit::Remove(at) = edit {
+            list.entries.remove(at);
+        } else {
+            let (id, kind) = classify(row).ok_or(VaultError::InvalidObjects)?;
+            let before = match edit {
+                Edit::Replace(at) => list.entries[at].len as usize,
+                _ => 0,
+            };
+            if HEADER_BYTES + TAG_BYTES + list.text_len() + 1 + row.len() - before > store.container_limit() {
+                return Err(VaultError::Container(ContainerError::TooLarge));
+            }
+            // The room that stays is for the list: a full flash would not even
+            // let items be deleted.
+            if store.room() / 2 < row.len() {
+                return Err(VaultError::Storage(StoreError::Full));
+            }
+            let slot = list.free_slot(&[]).ok_or(VaultError::Storage(StoreError::Full))?;
+            let entry = write_entry(store, rng, &list.key, slot, id, kind, row).inspect_err(|_| {
+                let _ = store.delete_item(slot);
+            })?;
+            written = Some(slot);
+            match edit {
+                Edit::Replace(at) => list.entries[at] = entry,
+                _ => list.entries.push(entry),
+            }
         }
-        if objects_json.len() + HEADER_BYTES + TAG_BYTES > MAX_CONTAINER_BYTES {
-            return Err(VaultError::Container(ContainerError::TooLarge));
-        }
-
-        let mut nonce = [0u8; NONCE_BYTES];
-        rng.fill_random(&mut nonce);
-        let blob = reseal_container(&self.salt, &nonce, objects_json, &self.key)?;
+        rng.fill_random(&mut list.nonce);
         let revision = self.revision.wrapping_add(1);
-        store.write_sealed_and_revision(&blob, revision)?;
+        let saved = measure(store, &mut list, &self.key, &self.salt)
+            .and_then(|()| save(store, rng, &list, &self.key, &self.salt, revision));
+        if let Err(error) = saved {
+            if let Some(slot) = written {
+                let _ = store.delete_item(slot);
+            }
+            return Err(error);
+        }
+        self.export = None;
+        self.list = list;
         self.revision = revision;
-        nonce.zeroize();
+        if let Some(slot) = gone {
+            let _ = store.delete_item(slot);
+        }
         Ok(())
+    }
+
+    /// Part of the container made of these items, from `offset`; and the
+    /// size of all of it.
+    pub fn export<S: VaultStorage>(&mut self, store: &mut S, offset: usize) -> Result<(Vec<u8>, usize), VaultError> {
+        if !self.unlocked {
+            return Err(VaultError::NotUnlocked);
+        }
+        let len = self.list.text_len();
+        let total = HEADER_BYTES + len + TAG_BYTES;
+        if offset > total {
+            return Err(VaultError::InvalidContainer);
+        }
+        let stop = (offset + PART_BYTES).min(total);
+        let mut out = Vec::new();
+        out.try_reserve_exact(stop - offset).map_err(|_| VaultError::Memory)?;
+        if offset < HEADER_BYTES {
+            let start = header(&self.salt, &self.list.nonce, len);
+            out.extend_from_slice(&start[offset..stop.min(HEADER_BYTES)]);
+        }
+        let from = offset.saturating_sub(HEADER_BYTES).min(len);
+        let to = stop.saturating_sub(HEADER_BYTES).min(len);
+        let mut stream = match self.export.take() {
+            Some(stream) if stream.done() == from => stream,
+            _ => {
+                let mut stream = Stream::new(&self.key, &self.list.nonce);
+                walk(store, &self.list, 0, from, |text| stream.seal(text))?;
+                stream
+            }
+        };
+        walk(store, &self.list, from, to, |text| {
+            stream.seal(text);
+            out.extend_from_slice(text);
+        })?;
+        if stop > HEADER_BYTES + len {
+            let tag = stream.tag();
+            let start = offset.saturating_sub(HEADER_BYTES + len);
+            out.extend_from_slice(&tag[start..stop - HEADER_BYTES - len]);
+        }
+        self.export = Some(stream);
+        Ok((out, total))
     }
 
     pub async fn change_pin<S: VaultStorage, R: RandomSource>(
@@ -322,113 +574,293 @@ impl Vault {
             return Err(VaultError::NotUnlocked);
         }
         validate_pin(new_pin)?;
-        let mut plaintext = self.plaintext.clone();
-        let result = self
-            .write_with_new_pin(store, rng, new_pin, &plaintext)
-            .await;
-        plaintext.zeroize();
-        result
-    }
-
-    pub fn import_backup<S: VaultStorage>(
-        &mut self,
-        store: &mut S,
-        blob: &[u8],
-        revision: u32,
-    ) -> Result<bool, VaultError> {
-        if blob.len() < HEADER_BYTES + TAG_BYTES || blob.len() > MAX_CONTAINER_BYTES {
-            return Err(VaultError::InvalidContainer);
-        }
-        let plaintext_len = u32::from_le_bytes(
-            blob[28..32]
-                .try_into()
-                .map_err(|_| VaultError::InvalidContainer)?,
-        ) as usize;
-        if plaintext_len == 0 || HEADER_BYTES + plaintext_len + TAG_BYTES != blob.len() {
-            return Err(VaultError::InvalidContainer);
-        }
-
-        store.import_backup(blob, revision)?;
-        let mut reloaded = false;
-        if self.unlocked && blob[..SALT_BYTES] == self.salt {
-            if let Ok(mut plaintext) = open_container(blob, &self.key) {
-                if is_object_array(&plaintext) {
-                    self.plaintext.zeroize();
-                    self.plaintext = plaintext;
-                    self.revision = revision;
-                    reloaded = true;
-                } else {
-                    plaintext.zeroize();
-                }
+        // Not two changes at once: a list knows one old key.
+        self.reseal_old(store, rng).await?;
+        let mut list = self.list.clone();
+        // Who has the old passphrase and an old copy of the flash must not
+        // read what comes later: the items get a new key as well.
+        if !list.entries.is_empty() {
+            list.old_key = Some(list.key);
+            for entry in &mut list.entries {
+                entry.old = true;
             }
         }
-        if !reloaded {
-            self.lock();
-            self.revision = revision;
+        rng.fill_random(&mut list.key);
+        self.write_with_new_pin(store, rng, new_pin, list).await?;
+        // What does not get done now is done at the next unlock.
+        let _ = self.reseal_old(store, rng).await;
+        Ok(())
+    }
+
+    /// Seals the items that still have the key from before the passphrase
+    /// changed with the new one, a few at a time.
+    async fn reseal_old<S: VaultStorage, R: RandomSource>(&mut self, store: &mut S, rng: &mut R) -> Result<(), VaultError> {
+        while self.list.old_key.is_some() {
+            let mut list = self.list.clone();
+            let mut fresh = Vec::new();
+            let mut gone = Vec::new();
+            let mut failed = None;
+            for index in 0..list.entries.len() {
+                let entry = list.entries[index];
+                if !entry.old || fresh.len() == BATCH {
+                    continue;
+                }
+                let sealed = read_entry(store, &list, &entry).and_then(|mut row| {
+                    let slot = list.free_slot(&gone).ok_or(VaultError::Storage(StoreError::Full))?;
+                    fresh.push(slot);
+                    let sealed = write_entry(store, rng, &list.key, slot, entry.id, entry.kind, &row);
+                    row.zeroize();
+                    sealed
+                });
+                match sealed {
+                    Ok(sealed) => {
+                        gone.push(entry.slot);
+                        list.entries[index] = sealed;
+                    }
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+                YieldOnce(false).await;
+            }
+            if failed.is_none() {
+                if !list.entries.iter().any(|entry| entry.old) {
+                    list.old_key.zeroize();
+                    list.old_key = None;
+                }
+                failed = save(store, rng, &list, &self.key, &self.salt, self.revision).err();
+            }
+            if let Some(error) = failed {
+                for slot in fresh {
+                    let _ = store.delete_item(slot);
+                }
+                return Err(error);
+            }
+            self.list = list;
+            for slot in gone {
+                let _ = store.delete_item(slot);
+            }
         }
-        Ok(reloaded)
+        Ok(())
+    }
+
+    /// Where the parts of a container that comes in go: not over the parts
+    /// that are in use. Err when the flash has no room for it.
+    pub fn import_begin<S: VaultStorage>(&mut self, store: &mut S, size: usize) -> Result<u8, VaultError> {
+        if !(HEADER_BYTES + TAG_BYTES..=store.container_limit()).contains(&size) {
+            return Err(VaultError::InvalidContainer);
+        }
+        let now = store.sealed()?.as_deref().and_then(describe);
+        let (side, held) = match now {
+            Some(about) => match about.sealed {
+                Sealed::Parts { side, size } => (1 - side, size),
+                _ => (0, about.size),
+            },
+            None => (0, 0),
+        };
+        store.delete_parts(side);
+        // First next to what is here now, then split into items without it.
+        let room = store.room();
+        if room < size + size / 8 || room + held < size * 5 / 2 {
+            return Err(VaultError::Storage(StoreError::Full));
+        }
+        Ok(side)
+    }
+
+    /// Takes the container whose parts are in flash in place of the items.
+    /// Tells whether it opened with the key of the vault that was open.
+    pub async fn import_end<S: VaultStorage, R: RandomSource>(
+        &mut self,
+        store: &mut S,
+        rng: &mut R,
+        side: u8,
+        size: usize,
+        revision: u32,
+    ) -> Result<bool, VaultError> {
+        let mut start = [0u8; HEADER_BYTES];
+        let mut hash = Sha256::new();
+        for index in 0..size.div_ceil(PART_BYTES) {
+            let part = store.part(side, index)?.ok_or(VaultError::InvalidContainer)?;
+            if part.len() != (size - index * PART_BYTES).min(PART_BYTES) {
+                return Err(VaultError::InvalidContainer);
+            }
+            if index == 0 {
+                start.copy_from_slice(part.get(..HEADER_BYTES).ok_or(VaultError::InvalidContainer)?);
+            }
+            hash.update(&part);
+        }
+        let text = u32::from_le_bytes([start[28], start[29], start[30], start[31]]) as usize;
+        if text == 0 || text.checked_add(HEADER_BYTES + TAG_BYTES) != Some(size) {
+            return Err(VaultError::InvalidContainer);
+        }
+        let note = parts_note(&start, size, &hash_start(hash), side);
+        write_list(store, &note, revision)?;
+        let _ = store.set_pin_failures(0);
+        store.delete_parts(1 - side);
+        store.sweep_items(&|_| false);
+        let mut key = self.key;
+        let salt = self.salt;
+        let same_key = self.unlocked && start[..SALT_BYTES] == salt;
+        self.lock();
+        self.revision = revision;
+        let mut opened = false;
+        if same_key {
+            let kept = Kept::load(store)?;
+            opened = self.unlock_with(store, rng, kept, &key, &salt).await.is_ok();
+        }
+        key.zeroize();
+        Ok(opened)
     }
 
     pub fn lock(&mut self) {
         self.key.zeroize();
         self.salt.zeroize();
-        self.plaintext.zeroize();
-        self.plaintext.clear();
+        self.list = List::empty();
+        self.export = None;
         self.unlocked = false;
     }
 
+    /// Saves the list with a key made from `pin`.
     async fn write_with_new_pin<S: VaultStorage, R: RandomSource>(
         &mut self,
         store: &mut S,
         rng: &mut R,
         pin: &[u8],
-        plaintext: &[u8],
+        mut list: List,
     ) -> Result<(), VaultError> {
-        if !is_object_array(plaintext) {
-            return Err(VaultError::InvalidObjects);
-        }
         let mut salt = [0u8; SALT_BYTES];
-        let mut nonce = [0u8; NONCE_BYTES];
         rng.fill_random(&mut salt);
-        rng.fill_random(&mut nonce);
+        rng.fill_random(&mut list.nonce);
         let mut key = new_key(store, pin, &salt).await;
-        let blob = match seal_container(&salt, &nonce, plaintext, &key) {
-            Ok(blob) => blob,
-            Err(error) => {
-                key.zeroize();
-                salt.zeroize();
-                nonce.zeroize();
-                return Err(VaultError::Container(error));
-            }
+        let revision = store.revision().map(|revision| revision.wrapping_add(1));
+        let saved = match revision {
+            Ok(revision) => measure(store, &mut list, &key, &salt)
+                .and_then(|()| save(store, rng, &list, &key, &salt, revision))
+                .map(|()| revision),
+            Err(error) => Err(error.into()),
         };
-        let revision = match store.revision() {
-            Ok(revision) => revision.wrapping_add(1),
-            Err(error) => {
-                key.zeroize();
-                salt.zeroize();
-                nonce.zeroize();
-                return Err(VaultError::Storage(error));
-            }
-        };
-        if let Err(error) = store.write_sealed_and_revision(&blob, revision) {
-            key.zeroize();
-            salt.zeroize();
-            nonce.zeroize();
-            return Err(VaultError::Storage(error));
+        if let Ok(revision) = saved {
+            self.lock();
+            self.key.copy_from_slice(&key);
+            self.salt.copy_from_slice(&salt);
+            self.list = list;
+            self.revision = revision;
+            self.unlocked = true;
+            let _ = store.set_pin_failures(0);
         }
-
-        self.lock();
-        self.key.copy_from_slice(&key);
-        self.salt.copy_from_slice(&salt);
-        self.plaintext.extend_from_slice(plaintext);
-        self.revision = revision;
-        self.unlocked = true;
         key.zeroize();
-        salt.zeroize();
-        nonce.zeroize();
-        let _ = store.set_pin_failures(0);
-        Ok(())
+        saved.map(|_| ())
     }
+}
+
+/// Saves the list. When the flash reports an error the list may be saved
+/// all the same: then it counts, or items it names would be deleted.
+fn write_list<S: VaultStorage>(store: &mut S, blob: &[u8], revision: u32) -> Result<(), VaultError> {
+    match store.write_sealed_and_revision(blob, revision) {
+        Ok(()) => Ok(()),
+        Err(error) => match store.sealed() {
+            Ok(Some(kept)) if kept == blob => Ok(()),
+            _ => Err(error.into()),
+        },
+    }
+}
+
+fn save<S: VaultStorage, R: RandomSource>(
+    store: &mut S,
+    rng: &mut R,
+    list: &List,
+    key: &[u8; 32],
+    salt: &[u8; SALT_BYTES],
+    revision: u32,
+) -> Result<(), VaultError> {
+    let mut nonce = [0u8; NONCE_BYTES];
+    rng.fill_random(&mut nonce);
+    let blob = list.seal(key, salt, &nonce).ok_or(VaultError::Memory)?;
+    write_list(store, &blob, revision)
+}
+
+/// Splits a container (of older firmware, or a backup that came in) into
+/// items. The container stays until the items were read back and make the
+/// very same container again; when something fails nothing changes.
+async fn split<S: VaultStorage, R: RandomSource>(
+    store: &mut S,
+    rng: &mut R,
+    kept: Kept,
+    key: &[u8; 32],
+    salt: &[u8; SALT_BYTES],
+    revision: u32,
+) -> Result<List, VaultError> {
+    store.sweep_items(&|_| false);
+    let mut list = List::empty();
+    rng.fill_random(&mut list.key);
+    list.nonce = kept.nonce();
+    let result = split_rows(store, rng, &kept, key, &mut list).await.and_then(|canonical| {
+        measure(store, &mut list, key, salt)?;
+        if canonical {
+            if list.hash != kept.hash || list.size != kept.size {
+                return Err(VaultError::DamagedItem);
+            }
+        } else {
+            // Other text needs another nonce.
+            rng.fill_random(&mut list.nonce);
+            measure(store, &mut list, key, salt)?;
+        }
+        save(store, rng, &list, key, salt, revision)
+    });
+    if let Err(error) = result {
+        store.sweep_items(&|_| false);
+        return Err(error);
+    }
+    if let Sealed::Parts { side, .. } = kept.sealed {
+        store.delete_parts(side);
+    }
+    Ok(list)
+}
+
+async fn split_rows<S: VaultStorage, R: RandomSource>(
+    store: &mut S,
+    rng: &mut R,
+    kept: &Kept,
+    key: &[u8; 32],
+    list: &mut List,
+) -> Result<bool, VaultError> {
+    let mut stream = Stream::new(key, &kept.nonce());
+    let mut splitter = Splitter::new();
+    let mut index = 0;
+    let end = kept.size - TAG_BYTES;
+    while let Some(mut piece) = kept.piece(store, index)? {
+        let from = index * PART_BYTES;
+        let start = HEADER_BYTES.saturating_sub(from).min(piece.len());
+        let stop = end.saturating_sub(from).min(piece.len());
+        let mut result = Ok(());
+        if start < stop {
+            stream.open(&mut piece[start..stop]);
+            for &byte in &piece[start..stop] {
+                let Some(mut row) = splitter.push(byte) else {
+                    continue;
+                };
+                result = classify(&row).ok_or(VaultError::InvalidObjects).and_then(|(id, kind)| {
+                    let slot = list.free_slot(&[]).ok_or(VaultError::Storage(StoreError::Full))?;
+                    let entry = write_entry(store, rng, &list.key, slot, id, kind, &row)?;
+                    list.entries.push(entry);
+                    Ok(())
+                });
+                row.zeroize();
+                if result.is_err() {
+                    break;
+                }
+                YieldOnce(false).await;
+            }
+        }
+        piece.zeroize();
+        result?;
+        index += 1;
+    }
+    if !splitter.complete() {
+        return Err(VaultError::InvalidObjects);
+    }
+    Ok(splitter.canonical)
 }
 
 impl Default for Vault {
@@ -449,17 +881,4 @@ fn validate_pin(pin: &[u8]) -> Result<(), VaultError> {
     } else {
         Err(VaultError::InvalidPin)
     }
-}
-
-// Checks the shape without building it: a JSON tree of a large container
-// takes more memory than an ESP32-C3 has next to Wi-Fi.
-fn is_object_array(data: &[u8]) -> bool {
-    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(data).is_ok()
-}
-
-/// Number of entries in a container, counted without building them.
-pub fn count_objects(data: &[u8]) -> usize {
-    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(data)
-        .map(|rows| rows.len())
-        .unwrap_or(0)
 }

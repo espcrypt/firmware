@@ -1,0 +1,270 @@
+//! How the vault is kept in flash. Every item is sealed on its own, under a
+//! random key. The list of items (this file) is sealed with the key from the
+//! passphrase; it holds that random key and the tag of every item, so an item
+//! cannot be replaced, put back or left out without the list telling so.
+//!
+//! The list is kept where older firmware kept its container. Such firmware
+//! does not open it and leaves it alone.
+
+use alloc::vec::Vec;
+
+use aes_gcm::{
+    Aes256Gcm, Nonce, Tag,
+    aead::{AeadInPlace, KeyInit},
+};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
+
+use crate::container::{HEADER_BYTES, NONCE_BYTES, SALT_BYTES, TAG_BYTES};
+
+/// A container that comes in is kept in parts of this size.
+pub const PART_BYTES: usize = 6144;
+
+const LIST_MARK: u32 = 0xffff_ff01;
+const PARTS_MARK: u32 = 0xffff_ff02;
+/// Salt, nonce, mark, container size, container hash, side, zeros.
+const CLEAR_BYTES: usize = 48;
+const ENTRY_BYTES: usize = 28;
+const FIXED_BYTES: usize = NONCE_BYTES + 32 + 1 + 32 + 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    Append,
+    Replace(usize),
+    Remove(usize),
+}
+
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub id: u32,
+    pub slot: u16,
+    pub len: u32,
+    pub kind: u8,
+    /// Still sealed with the key from before the passphrase changed.
+    pub old: bool,
+    pub tag: [u8; TAG_BYTES],
+}
+
+/// What is in flash under the name of the container.
+pub enum Sealed {
+    /// The list of items.
+    List,
+    /// A container that came in, in parts; items once it is opened.
+    Parts { side: u8, size: usize },
+    /// The container of older firmware.
+    Whole,
+}
+
+/// Size and hash of the container this is, or stands for.
+pub struct About {
+    pub sealed: Sealed,
+    pub size: usize,
+    pub hash: [u8; 8],
+}
+
+fn word(blob: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([blob[at], blob[at + 1], blob[at + 2], blob[at + 3]])
+}
+
+pub fn hash_start(hash: Sha256) -> [u8; 8] {
+    let digest = hash.finalize();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&digest[..8]);
+    out
+}
+
+pub fn describe(blob: &[u8]) -> Option<About> {
+    if blob.len() < HEADER_BYTES + TAG_BYTES {
+        return None;
+    }
+    let mark = word(blob, 28);
+    if mark == LIST_MARK || mark == PARTS_MARK {
+        let size = word(blob, 32) as usize;
+        let mut hash = [0u8; 8];
+        hash.copy_from_slice(&blob[36..44]);
+        let sealed = if mark == LIST_MARK { Sealed::List } else { Sealed::Parts { side: blob[44] & 1, size } };
+        return Some(About { sealed, size, hash });
+    }
+    let text = mark as usize;
+    (text > 0 && text == blob.len() - HEADER_BYTES - TAG_BYTES).then(|| About {
+        sealed: Sealed::Whole,
+        size: blob.len(),
+        hash: hash_start(Sha256::new_with_prefix(blob)),
+    })
+}
+
+fn clear(salt: &[u8; SALT_BYTES], nonce: &[u8; NONCE_BYTES], mark: u32, size: usize, hash: &[u8; 8], side: u8) -> [u8; CLEAR_BYTES] {
+    let mut out = [0u8; CLEAR_BYTES];
+    out[..SALT_BYTES].copy_from_slice(salt);
+    out[SALT_BYTES..28].copy_from_slice(nonce);
+    out[28..32].copy_from_slice(&mark.to_le_bytes());
+    out[32..36].copy_from_slice(&(size as u32).to_le_bytes());
+    out[36..44].copy_from_slice(hash);
+    out[44] = side;
+    out
+}
+
+/// Stands for a container in parts; `start` is how the container begins.
+pub fn parts_note(start: &[u8], size: usize, hash: &[u8; 8], side: u8) -> [u8; CLEAR_BYTES] {
+    let mut salt = [0u8; SALT_BYTES];
+    let mut nonce = [0u8; NONCE_BYTES];
+    salt.copy_from_slice(&start[..SALT_BYTES]);
+    nonce.copy_from_slice(&start[SALT_BYTES..28]);
+    clear(&salt, &nonce, PARTS_MARK, size, hash, side)
+}
+
+/// The list of items, open.
+#[derive(Clone)]
+pub struct List {
+    pub entries: Vec<Entry>,
+    /// The nonce of the container made of these items. It changes with every
+    /// change, so the same items always give the same container.
+    pub nonce: [u8; NONCE_BYTES],
+    pub key: [u8; 32],
+    pub old_key: Option<[u8; 32]>,
+    pub size: usize,
+    pub hash: [u8; 8],
+}
+
+impl List {
+    pub const fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            nonce: [0; NONCE_BYTES],
+            key: [0; 32],
+            old_key: None,
+            size: 0,
+            hash: [0; 8],
+        }
+    }
+
+    /// Length of the text `[item,item]`.
+    pub fn text_len(&self) -> usize {
+        let rows: usize = self.entries.iter().map(|entry| entry.len as usize).sum();
+        2 + rows + self.entries.len().saturating_sub(1)
+    }
+
+    pub fn free_slot(&self, except: &[u16]) -> Option<u16> {
+        (0..1000u16).find(|slot| !except.contains(slot) && !self.entries.iter().any(|entry| entry.slot == *slot))
+    }
+
+    pub fn seal(&self, key: &[u8; 32], salt: &[u8; SALT_BYTES], nonce: &[u8; NONCE_BYTES]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(CLEAR_BYTES + FIXED_BYTES + self.entries.len() * ENTRY_BYTES + TAG_BYTES).ok()?;
+        out.extend_from_slice(&clear(salt, nonce, LIST_MARK, self.size, &self.hash, 0));
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.key);
+        out.push(self.old_key.is_some() as u8);
+        out.extend_from_slice(self.old_key.as_ref().unwrap_or(&[0; 32]));
+        out.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
+        for entry in &self.entries {
+            out.extend_from_slice(&entry.id.to_le_bytes());
+            out.extend_from_slice(&entry.slot.to_le_bytes());
+            out.extend_from_slice(&entry.len.to_le_bytes());
+            out.push(entry.kind);
+            out.push(entry.old as u8);
+            out.extend_from_slice(&entry.tag);
+        }
+        let (start, body) = out.split_at_mut(CLEAR_BYTES);
+        let tag = Aes256Gcm::new(key.into())
+            .encrypt_in_place_detached(Nonce::from_slice(nonce), start, body)
+            .ok();
+        let Some(tag) = tag else {
+            out.zeroize();
+            return None;
+        };
+        out.extend_from_slice(&tag);
+        Some(out)
+    }
+
+    /// None when the key is wrong or the list was changed.
+    pub fn open(blob: &[u8], key: &[u8; 32]) -> Option<Self> {
+        let body = blob.len().checked_sub(CLEAR_BYTES + TAG_BYTES).filter(|len| *len >= FIXED_BYTES)?;
+        let (start, rest) = blob.split_at(CLEAR_BYTES);
+        let mut text = rest[..body].to_vec();
+        let opened = Aes256Gcm::new(key.into())
+            .decrypt_in_place_detached(Nonce::from_slice(&start[16..28]), start, &mut text, Tag::from_slice(&rest[body..]))
+            .is_ok();
+        let list = if opened { Self::read(start, &text) } else { None };
+        text.zeroize();
+        list
+    }
+
+    fn read(start: &[u8], text: &[u8]) -> Option<Self> {
+        let mut list = Self::empty();
+        list.size = word(start, 32) as usize;
+        list.hash.copy_from_slice(&start[36..44]);
+        list.nonce.copy_from_slice(&text[..12]);
+        list.key.copy_from_slice(&text[12..44]);
+        if text[44] == 1 {
+            let mut old = [0u8; 32];
+            old.copy_from_slice(&text[45..77]);
+            list.old_key = Some(old);
+        }
+        let count = u16::from_le_bytes([text[77], text[78]]) as usize;
+        let rows = &text[FIXED_BYTES..];
+        if rows.len() != count * ENTRY_BYTES {
+            return None;
+        }
+        for row in rows.chunks_exact(ENTRY_BYTES) {
+            let mut tag = [0u8; TAG_BYTES];
+            tag.copy_from_slice(&row[12..28]);
+            list.entries.push(Entry {
+                id: word(row, 0),
+                slot: u16::from_le_bytes([row[4], row[5]]),
+                len: word(row, 6),
+                kind: row[10],
+                old: row[11] == 1,
+                tag,
+            });
+        }
+        Some(list)
+    }
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        self.key.zeroize();
+        self.old_key.zeroize();
+    }
+}
+
+fn item_aad(slot: u16) -> [u8; 6] {
+    let slot = slot.to_le_bytes();
+    [b'E', b'V', b'I', b'1', slot[0], slot[1]]
+}
+
+/// Seals an item in the memory it is in: nonce, text, tag.
+pub fn seal_item(key: &[u8; 32], slot: u16, nonce: &[u8; NONCE_BYTES], row: &[u8]) -> Option<(Vec<u8>, [u8; TAG_BYTES])> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(NONCE_BYTES + row.len() + TAG_BYTES).ok()?;
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(row);
+    let tag = Aes256Gcm::new(key.into()).encrypt_in_place_detached(
+        Nonce::from_slice(nonce),
+        &item_aad(slot),
+        &mut out[NONCE_BYTES..],
+    );
+    let Ok(tag) = tag else {
+        out.zeroize();
+        return None;
+    };
+    out.extend_from_slice(&tag);
+    Some((out, tag.into()))
+}
+
+/// The text of an item, if it is the very one the list names.
+pub fn open_item(key: &[u8; 32], entry: &Entry, mut blob: Vec<u8>) -> Option<Vec<u8>> {
+    let len = entry.len as usize;
+    if blob.len() != NONCE_BYTES + len + TAG_BYTES || !crate::container::same(&blob[NONCE_BYTES + len..], &entry.tag) {
+        return None;
+    }
+    let mut nonce = [0u8; NONCE_BYTES];
+    nonce.copy_from_slice(&blob[..NONCE_BYTES]);
+    blob.truncate(NONCE_BYTES + len);
+    blob.drain(..NONCE_BYTES);
+    Aes256Gcm::new(key.into())
+        .decrypt_in_place_detached(Nonce::from_slice(&nonce), &item_aad(entry.slot), &mut blob, Tag::from_slice(&entry.tag))
+        .ok()?;
+    Some(blob)
+}

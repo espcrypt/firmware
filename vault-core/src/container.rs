@@ -1,16 +1,21 @@
-use alloc::vec::Vec;
+//! A container: everything in one sealed block. Backups, a mirror and older
+//! firmware use it. It is made and opened in pieces, never whole in memory:
+//! salt, nonce, length of the text, text (AES-256-GCM), tag.
 
-use aes_gcm::{
-    Aes256Gcm, Nonce,
-    aead::{Aead, AeadInPlace, KeyInit},
+use aes::{
+    Aes256, Block,
+    cipher::{BlockEncrypt, KeyInit, KeyIvInit, StreamCipher, StreamCipherSeek},
 };
+use ctr::Ctr32BE;
+use ghash::{GHash, universal_hash::UniversalHash};
+use zeroize::Zeroize;
 
-pub const MAX_CONTAINER_BYTES: usize = 96 * 1024;
-const SALT_BYTES: usize = 16;
-const NONCE_BYTES: usize = 12;
-const LENGTH_BYTES: usize = 4;
-const HEADER_BYTES: usize = SALT_BYTES + NONCE_BYTES + LENGTH_BYTES;
-const TAG_BYTES: usize = 16;
+/// The largest container a board with the usual storage takes.
+pub const MAX_CONTAINER_BYTES: usize = 128 * 1024;
+pub const SALT_BYTES: usize = 16;
+pub const NONCE_BYTES: usize = 12;
+pub const HEADER_BYTES: usize = SALT_BYTES + NONCE_BYTES + 4;
+pub const TAG_BYTES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerError {
@@ -21,74 +26,94 @@ pub enum ContainerError {
     Crypto,
 }
 
-pub fn open_container(blob: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, ContainerError> {
-    if blob.len() < HEADER_BYTES + TAG_BYTES {
-        return Err(ContainerError::TooShort);
-    }
-    if blob.len() > MAX_CONTAINER_BYTES {
-        return Err(ContainerError::TooLarge);
-    }
-    let plaintext_len = u32::from_le_bytes(
-        blob[28..32]
-            .try_into()
-            .map_err(|_| ContainerError::InvalidLength)?,
-    ) as usize;
-    if plaintext_len == 0 || HEADER_BYTES + plaintext_len + TAG_BYTES != blob.len() {
-        return Err(ContainerError::InvalidLength);
-    }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| ContainerError::Crypto)?;
-    cipher
-        .decrypt(
-            Nonce::from_slice(&blob[SALT_BYTES..SALT_BYTES + NONCE_BYTES]),
-            &blob[HEADER_BYTES..],
-        )
-        .map_err(|_| ContainerError::Authentication)
+pub fn header(salt: &[u8; SALT_BYTES], nonce: &[u8; NONCE_BYTES], text_len: usize) -> [u8; HEADER_BYTES] {
+    let mut out = [0u8; HEADER_BYTES];
+    out[..SALT_BYTES].copy_from_slice(salt);
+    out[SALT_BYTES..SALT_BYTES + NONCE_BYTES].copy_from_slice(nonce);
+    out[SALT_BYTES + NONCE_BYTES..].copy_from_slice(&(text_len as u32).to_le_bytes());
+    out
 }
 
-pub fn seal_container(
-    salt: &[u8; SALT_BYTES],
-    nonce: &[u8; NONCE_BYTES],
-    plaintext: &[u8],
-    key: &[u8; 32],
-) -> Result<Vec<u8>, ContainerError> {
-    seal_inner(salt, nonce, plaintext, key)
+/// AES-256-GCM over text that comes in pieces, in order.
+pub struct Stream {
+    stream: Ctr32BE<Aes256>,
+    hash: GHash,
+    mask: [u8; 16],
+    partial: [u8; 16],
+    done: usize,
 }
 
-pub fn reseal_container(
-    salt: &[u8; SALT_BYTES],
-    nonce: &[u8; NONCE_BYTES],
-    plaintext: &[u8],
-    key: &[u8; 32],
-) -> Result<Vec<u8>, ContainerError> {
-    seal_inner(salt, nonce, plaintext, key)
+impl Stream {
+    pub fn new(key: &[u8; 32], nonce: &[u8; NONCE_BYTES]) -> Self {
+        let cipher = Aes256::new(key.into());
+        let mut hash_key = Block::default();
+        cipher.encrypt_block(&mut hash_key);
+        let mut first = [0u8; 16];
+        first[..NONCE_BYTES].copy_from_slice(nonce);
+        first[15] = 1;
+        let mut mask = Block::from(first);
+        cipher.encrypt_block(&mut mask);
+        let mut stream = Ctr32BE::<Aes256>::new(key.into(), &first.into());
+        // The first block makes the tag.
+        stream.seek(16u32);
+        let hash = GHash::new(&hash_key);
+        hash_key.zeroize();
+        Self { stream, hash, mask: mask.into(), partial: [0; 16], done: 0 }
+    }
+
+    pub fn done(&self) -> usize {
+        self.done
+    }
+
+    /// Adds sealed text to the tag.
+    pub fn check(&mut self, sealed: &[u8]) {
+        for &byte in sealed {
+            let at = self.done % 16;
+            self.partial[at] = byte;
+            self.done += 1;
+            if at == 15 {
+                self.hash.update(&[self.partial.into()]);
+            }
+        }
+    }
+
+    pub fn seal(&mut self, text: &mut [u8]) {
+        self.stream.apply_keystream(text);
+        self.check(text);
+    }
+
+    /// Opens a piece whose tag was checked before; does not follow the tag.
+    pub fn open(&mut self, sealed: &mut [u8]) {
+        self.stream.apply_keystream(sealed);
+    }
+
+    /// The tag over everything up to now.
+    pub fn tag(&self) -> [u8; TAG_BYTES] {
+        let mut hash = self.hash.clone();
+        let rest = self.done % 16;
+        if rest > 0 {
+            let mut last = [0u8; 16];
+            last[..rest].copy_from_slice(&self.partial[..rest]);
+            hash.update(&[last.into()]);
+        }
+        let mut lengths = [0u8; 16];
+        lengths[8..].copy_from_slice(&(self.done as u64 * 8).to_be_bytes());
+        hash.update(&[lengths.into()]);
+        let mut tag: [u8; 16] = hash.finalize().into();
+        for (byte, mask) in tag.iter_mut().zip(self.mask) {
+            *byte ^= mask;
+        }
+        tag
+    }
 }
 
-fn seal_inner(
-    salt: &[u8; SALT_BYTES],
-    nonce: &[u8; NONCE_BYTES],
-    plaintext: &[u8],
-    key: &[u8; 32],
-) -> Result<Vec<u8>, ContainerError> {
-    if plaintext.is_empty() || plaintext.len() > u32::MAX as usize {
-        return Err(ContainerError::InvalidLength);
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.mask.zeroize();
+        self.partial.zeroize();
     }
-    let total = HEADER_BYTES
-        .checked_add(plaintext.len())
-        .and_then(|n| n.checked_add(TAG_BYTES))
-        .ok_or(ContainerError::TooLarge)?;
-    if total > MAX_CONTAINER_BYTES {
-        return Err(ContainerError::TooLarge);
-    }
-    let mut blob = Vec::with_capacity(total);
-    blob.extend_from_slice(salt);
-    blob.extend_from_slice(nonce);
-    blob.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
-    let start = blob.len();
-    blob.extend_from_slice(plaintext);
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| ContainerError::Crypto)?;
-    let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(nonce), &[], &mut blob[start..])
-        .map_err(|_| ContainerError::Crypto)?;
-    blob.extend_from_slice(&tag);
-    Ok(blob)
+}
+
+pub fn same(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }

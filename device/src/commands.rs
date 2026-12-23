@@ -9,7 +9,7 @@ use esp_bootloader_esp_idf::{ota_updater::OtaUpdater, partitions::PARTITION_TABL
 use esp_hal::gpio::Input;
 use esp_hal::rng::Rng;
 use espcrypt_protocol::{AsyncLineHandler, Command, Request, VaultReply};
-use espcrypt_vault_core::{RandomSource, Vault, VaultError, VaultStorage};
+use espcrypt_vault_core::{ContainerError, Edit, KIND_FILE, KIND_KEY, KIND_SSH, KIND_TOTP, PART_BYTES, RandomSource, StoreError, wipe_value, Vault, VaultError, VaultStorage};
 use heapless::Vec as FixedVec;
 use p256::ecdsa::{SigningKey, signature::hazmat::PrehashSigner};
 use rsa::{
@@ -54,6 +54,10 @@ const OTA_SIGNING_KEY_HASH: [u8; 32] = [
 static CHIP_KEY_MARKER: [u8; 24] = *b"espcrypt:chip-key-c3:ok!";
 #[cfg(not(feature = "chip-c3"))]
 static CHIP_KEY_MARKER: [u8; 24] = *b"espcrypt:chip-key-v1:ok!";
+
+/// In every firmware that keeps items one by one. The app does not put
+/// firmware without it on a board that has them: it could not open them.
+static ITEM_STORE_MARKER: [u8; 24] = *b"espcrypt:item-store:ok!!";
 
 /// Checks a secure boot v2 signature sector (up to three 1216-byte blocks)
 /// against the SHA-256 of the image before it: a block with a valid CRC,
@@ -154,7 +158,9 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     store: Option<PersistentStore<T>>,
     vault: Vault,
     rng: DeviceRng,
-    import_buffer: Option<Vec<u8>>,
+    /// A container that comes in: its size, where its parts go, and the
+    /// bytes that do not fill a part yet.
+    import: Option<(usize, u8, Vec<u8>)>,
     import_received: usize,
     pw_active: bool,
     pw_target: u8,
@@ -199,7 +205,15 @@ const LOCK_RETRY_MILLIS: u64 = 5;
 const NO_PASSPHRASE: &[u8] = b"espvault:no-passphrase:v1";
 const NO_PASSPHRASE_FLAG: &str = "nopass";
 const SKIP_CONFIRM_FLAG: &str = "noconfirm";
-const MAX_OBJECTS: usize = 32;
+/// Entries in the encrypted storage; their ids go up to 255.
+const MAX_OBJECTS: usize = 250;
+/// A list longer than this goes in parts: a reply is 12 KB at most.
+const LIST_BYTES: usize = 11_000;
+const ALL: &[u8] = &[KIND_FILE, KIND_SSH, KIND_KEY, KIND_TOTP];
+/// The kinds that count as a keyfile.
+const FILES: &[u8] = &[KIND_FILE, KIND_TOTP];
+const PLACES_FULL: &str = "all storage places are in use; delete an item first";
+const LOCKED: (bool, Option<&str>, Value) = (false, Some("locked"), Value::Null);
 const PW_CHUNK: usize = crate::pwstore::CHUNK;
 
 pub async fn lock_shared<T: esp_nvs::platform::Platform>(
@@ -258,7 +272,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             store,
             vault: Vault::new(),
             rng,
-            import_buffer: None,
+            import: None,
             import_received: 0,
             pw_active: false,
             pw_target: 0,
@@ -498,13 +512,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let mut items = self.read_slots();
         let stored = !items.is_empty();
         let unlocked = self.vault.is_unlocked();
-        if unlocked && let Some(Value::Array(rows)) = self.objects() {
-            for mut row in rows {
-                if row.get("app").and_then(Value::as_str) == Some("TOTP") {
-                    items.push(row);
-                } else {
-                    wipe_value(&mut row);
-                }
+        if unlocked {
+            for (index, _) in self.places(&[KIND_TOTP]) {
+                items.extend(self.item(index));
             }
         }
         let mut best: Option<(u64, Value)> = None;
@@ -651,7 +661,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return;
         };
         let failures = store.pin_failures().unwrap_or(0);
-        if self.vault.unlock(store, NO_PASSPHRASE).await.is_err() {
+        if self.vault.unlock(store, &mut self.rng, NO_PASSPHRASE).await.is_err() {
             // Not a guess by someone: keep the count as it was.
             let _ = store.set_pin_failures(failures);
         }
@@ -663,7 +673,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some(store) = self.store.as_mut() else {
             return Err("Vault storage is not initialized");
         };
-        if self.vault.unlock(store, old).await.is_err() {
+        if self.vault.unlock(store, &mut self.rng, old).await.is_err() {
             return Err("incorrect passphrase");
         }
         let mut password_key = crate::pwstore::unwrap_key(store, &self.vault);
@@ -1003,38 +1013,22 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                         Timer::after_secs(seconds).await;
                     }
                 }
-                // Opening needs the sealed container and its plaintext in memory
-                // at once. A container too large for this board (a backup of an
-                // ESP32-S3 on a C3 next to Wi-Fi) gets an answer, not a crash.
-                let sealed_len = store
-                    .read_blob(&crate::storage::VAULT_NAMESPACE, &esp_nvs::Key::from_str("sealed"))
-                    .ok()
-                    .flatten()
-                    .map(|mut blob| {
-                        let len = blob.len();
-                        blob.fill(0);
-                        len
-                    })
-                    .unwrap_or(0);
-                if !fits_in_heap(sealed_len, 2) {
-                    return (
-                        false,
-                        Some("the data on this espvault is too large for this board's memory; restore a smaller backup or erase it and start again"),
-                        Value::Null,
-                    );
-                }
-                match self.vault.unlock(store, pin).await {
+                match self.vault.unlock(store, &mut self.rng, pin).await {
                     Ok(()) => (true, None, Value::Null),
                     Err(VaultError::InvalidPin) => (
                         false,
                         Some("Vault PIN or passphrase must be 4 to 64 bytes"),
                         Value::Null,
                     ),
-                    Err(VaultError::NotInitialized) => (
+                    // Data of older firmware, or a backup, that is not split into
+                    // items yet: it stays as it is.
+                    Err(VaultError::Storage(StoreError::Full)) => (
                         false,
-                        Some("incorrect passphrase or damaged encrypted storage"),
+                        Some("not enough free storage to open the data on this espvault; nothing was changed"),
                         Value::Null,
                     ),
+                    Err(VaultError::Memory) => (false, Some("not enough free memory; restart the espvault and try again"), Value::Null),
+                    Err(VaultError::DamagedItem) => (false, Some("the encrypted storage is damaged"), Value::Null),
                     Err(_) => (
                         false,
                         Some("incorrect passphrase or damaged encrypted storage"),
@@ -1071,7 +1065,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                         Timer::after_secs(seconds).await;
                     }
                 }
-                if self.vault.unlock(store, pin).await.is_err() {
+                if self.vault.unlock(store, &mut self.rng, pin).await.is_err() {
                     return (false, Some("incorrect passphrase"), Value::Null);
                 }
                 let mut password_key = crate::pwstore::unwrap_key(store, &self.vault);
@@ -1088,7 +1082,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     _ => (false, Some("could not save encrypted storage"), Value::Null),
                 }
             }
-            Command::List => self.list_keyfiles(),
+            Command::List => self.list_keyfiles(request.offset),
             Command::Random => self.random_bytes(request.size),
             // Read-only: a test message, fingerprints of the results only.
             Command::ChipKeyTest => {
@@ -1126,7 +1120,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.backup_import_write(request.offset, request.data.as_deref())
             }
             Command::BackupImportEnd => self.backup_import_end().await,
-            Command::RsaList => self.rsa_list(),
+            Command::RsaList => self.rsa_list(request.offset),
             Command::RsaImport => self.rsa_import(request.label.as_deref(), request.data.as_deref()).await,
             Command::RsaGenerate => self.rsa_generate(request.label.as_deref(), request.size, request.app.as_deref()).await,
             Command::PassphraseMode => {
@@ -1156,7 +1150,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.boot_expected = 0;
                 (true, None, Value::Null)
             }
-            Command::SshList if cfg!(feature = "ssh") => self.list_ssh_keys(),
+            Command::SshList if cfg!(feature = "ssh") => self.list_ssh_keys(request.offset),
             Command::SshGenerate if cfg!(feature = "ssh") => {
                 self.generate_ssh_key(request.label.as_deref()).await
             }
@@ -2391,8 +2385,106 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         (true, None, Value::Null)
     }
 
-    fn objects(&self) -> Option<Value> {
-        serde_json::from_slice(self.vault.objects_json().ok()?).ok()
+    /// Place and id of the items of these kinds.
+    fn places(&self, kinds: &[u8]) -> Vec<(usize, u32)> {
+        self.vault
+            .items()
+            .enumerate()
+            .filter(|(_, (_, kind))| kinds.contains(kind))
+            .map(|(index, (id, _))| (index, id))
+            .collect()
+    }
+
+    fn item(&mut self, index: usize) -> Option<Value> {
+        let mut raw = self.vault.row(self.store.as_mut()?, index).ok()?;
+        let row = serde_json::from_slice(&raw).ok();
+        raw.zeroize();
+        row
+    }
+
+    /// The item with this id, if it is of one of these kinds, and its place.
+    fn find_id(&mut self, object_id: Option<i64>, kinds: &[u8]) -> Option<(usize, Value)> {
+        let index = self.find_place(object_id, kinds)?;
+        self.item(index).map(|row| (index, row))
+    }
+
+    fn find_place(&self, object_id: Option<i64>, kinds: &[u8]) -> Option<usize> {
+        let id = u32::try_from(object_id?).ok()?;
+        self.vault.items().position(|(found, kind)| found == id && kinds.contains(&kind))
+    }
+
+    /// An id for a new entry; None when all places are in use.
+    fn free_object_id(&self) -> Option<u64> {
+        let mut used = [false; 256];
+        for (id, _) in self.vault.items() {
+            if let Some(used) = used.get_mut(id as usize) {
+                *used = true;
+            }
+        }
+        (self.vault.count() < MAX_OBJECTS).then(|| (1..=255u64).find(|id| !used[*id as usize])).flatten()
+    }
+
+    /// Changes one item and saves it.
+    fn save_row(&mut self, edit: Edit, row: &mut Value) -> Result<(), &'static str> {
+        let text = serde_json::to_vec(&*row);
+        wipe_value(row);
+        let mut text = text.map_err(|_| "could not save encrypted storage")?;
+        let result = match self.store.as_mut() {
+            Some(store) => self.vault.change(store, &mut self.rng, edit, &text),
+            None => Err(VaultError::Storage(StoreError::Flash)),
+        };
+        text.zeroize();
+        result.map_err(|error| match error {
+            VaultError::Storage(StoreError::Full) | VaultError::Container(ContainerError::TooLarge) => "encrypted storage is full",
+            VaultError::DamagedItem => "an item in the storage is damaged; delete it first",
+            VaultError::Memory => "not enough free memory; try again",
+            _ => "could not save encrypted storage",
+        })
+    }
+
+    /// The entries that `wanted` accepts, as `show` gives them. A long list
+    /// goes in parts: `next` is the offset to ask for then.
+    fn list_rows(
+        &mut self,
+        name: &str,
+        offset: Option<i64>,
+        kinds: &[u8],
+        show: impl Fn(&Value) -> Value,
+    ) -> (bool, Option<&'static str>, Value) {
+        const USAGE_BYTES: usize = 90;
+        if !self.vault.is_unlocked() {
+            return LOCKED;
+        }
+        let from = offset.unwrap_or(0).max(0) as usize;
+        let mut list: Vec<Value> = Vec::new();
+        let mut size = 0;
+        let mut next = None;
+        for (index, id) in self.places(kinds) {
+            if index < from {
+                continue;
+            }
+            // Still shown when it is damaged, so it can be deleted.
+            let mut row = self
+                .item(index)
+                .unwrap_or_else(|| serde_json::json!({ "id": id, "label": "(damaged)" }));
+            let shown = show(&row);
+            wipe_value(&mut row);
+            size += serde_json::to_vec(&shown).map_or(0, |text| text.len()) + USAGE_BYTES;
+            if size > LIST_BYTES && !list.is_empty() {
+                if offset.is_none() {
+                    return (false, Some("the list is too long for this version of the app; update the app"), Value::Null);
+                }
+                next = Some(index);
+                break;
+            }
+            list.push(shown);
+        }
+        self.add_object_usage(&mut list);
+        let mut result = serde_json::json!({ name: list });
+        if let Some(next) = next {
+            result["next"] = Value::from(next);
+        }
+        (true, None, result)
     }
 
     fn status_result(&mut self, with_log: bool) -> Value {
@@ -2441,11 +2533,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 .ok()
                 .flatten()
             {
-                container_bytes = blob.len();
                 initialized = blob.len() >= 48;
-                if (48..=espcrypt_vault_core::MAX_CONTAINER_BYTES).contains(&blob.len()) {
-                    let digest = Sha256::digest(&blob);
-                    for byte in &digest[..8] {
+                if let Some(about) = espcrypt_vault_core::describe(&blob) {
+                    container_bytes = about.size;
+                    for byte in about.hash {
                         let _ = write!(&mut container_hash, "{byte:02x}");
                     }
                 }
@@ -2471,10 +2562,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "entryBytes": 32,
             "partitionBytes": crate::storage::nvs_size(),
             "containerBytes": container_bytes,
-            "maxContainerBytes": espcrypt_vault_core::MAX_CONTAINER_BYTES,
+            "maxContainerBytes": crate::storage::container_limit(),
             "maxObjects": MAX_OBJECTS,
             "maxObjectBytes": 4096,
-            "objects": self.vault.objects_json().map(espcrypt_vault_core::count_objects).unwrap_or(0),
+            "objects": self.vault.count(),
             // Flash wear: pages taken into use since the storage was made, and
             // the erases each 4 KB sector stands (100,000 for this flash).
             "pagesUsed": pages_used,
@@ -2517,6 +2608,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "chip": chip_name(),
             "initialized": initialized,
             "unlocked": self.vault.is_unlocked(),
+            // Items are kept one by one: a backup is made here, while
+            // unlocked, and restoring one takes no memory for all of it.
+            "itemStore": core::hint::black_box(&ITEM_STORE_MARKER)[0] != 0,
             "serial": serial,
             "deviceId": device_id,
             "secureBoot": fuses.secure_boot,
@@ -2585,42 +2679,26 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         })
     }
 
-    fn list_keyfiles(&mut self) -> (bool, Option<&'static str>, Value) {
-        if !self.vault.is_unlocked() {
-            return (false, Some("locked"), Value::Null);
-        }
-        let Some(objects) = self.objects() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        let rows: Vec<Value> = objects
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa" | "key")))
-            .map(|item| {
-                let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
-                let data = item.get("data").and_then(Value::as_str).unwrap_or("");
-                let encoded_len = data.len();
-                let mut decoded_len = encoded_len / 4 * 3;
-                if data.ends_with('=') {
-                    decoded_len = decoded_len.saturating_sub(1);
-                }
-                if data.ends_with("==") {
-                    decoded_len = decoded_len.saturating_sub(1);
-                }
-                serde_json::json!({
-                    "id": id,
-                    "fid": alloc::format!("EV{:04X}", id),
-                    "label": item.get("label").and_then(Value::as_str).unwrap_or(""),
-                    "app": item.get("app").and_then(Value::as_str).unwrap_or(""),
-                    "private": true,
-                    "size": decoded_len
-                })
+    fn list_keyfiles(&mut self, offset: Option<i64>) -> (bool, Option<&'static str>, Value) {
+        self.list_rows("objects", offset, FILES, |item| {
+            let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let data = item.get("data").and_then(Value::as_str).unwrap_or("");
+            let mut decoded_len = data.len() / 4 * 3;
+            if data.ends_with('=') {
+                decoded_len = decoded_len.saturating_sub(1);
+            }
+            if data.ends_with("==") {
+                decoded_len = decoded_len.saturating_sub(1);
+            }
+            serde_json::json!({
+                "id": id,
+                "fid": alloc::format!("EV{:04X}", id),
+                "label": item.get("label").and_then(Value::as_str).unwrap_or(""),
+                "app": item.get("app").and_then(Value::as_str).unwrap_or(""),
+                "private": true,
+                "size": decoded_len
             })
-            .collect();
-        let mut rows = rows;
-        self.add_object_usage(&mut rows);
-        (true, None, serde_json::json!({ "objects": rows }))
+        })
     }
 
     fn random_bytes(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
@@ -2647,19 +2725,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
-        let Some(mut objects) = self.objects() else {
-            return (false, Some("locked"), Value::Null);
+        let Some(id) = self.free_object_id() else {
+            return (false, Some(PLACES_FULL), Value::Null);
         };
-        let Some(rows) = objects.as_array_mut() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        if rows.len() >= MAX_OBJECTS {
-            return (
-                false,
-                Some("all storage places are in use; delete an item first"),
-                Value::Null,
-            );
-        }
         let label = label.unwrap_or("");
         let encoded = data.unwrap_or("");
         let mut decoded_len = encoded.len() / 4 * 3;
@@ -2669,24 +2737,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if encoded.ends_with("==") {
             decoded_len = decoded_len.saturating_sub(1);
         }
-        let mut used = [false; 256];
-        for item in rows.iter() {
-            if let Some(id) = item
-                .get("id")
-                .and_then(Value::as_u64)
-                .filter(|id| (1..=255).contains(id))
-            {
-                used[id as usize] = true;
-            }
+        if label.is_empty() || !(1..=4096).contains(&decoded_len) {
+            return (false, Some("invalid keyfile or empty name"), Value::Null);
         }
-        let id = (1..=255).find(|id| !used[*id]);
-        let Some(id) = id.filter(|_| !label.is_empty() && (1..=4096).contains(&decoded_len)) else {
-            return (
-                false,
-                Some("invalid keyfile, empty name, or storage limit reached"),
-                Value::Null,
-            );
-        };
         let mut decoded = Vec::new();
         if STANDARD.decode_vec(encoded, &mut decoded).is_err() {
             decoded.fill(0);
@@ -2698,38 +2751,28 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         let mut safe_data = STANDARD.encode(&decoded);
         decoded.fill(0);
-        rows.push(serde_json::json!({
+        let mut row = serde_json::json!({
             "id": id,
             "label": label,
             "app": app.unwrap_or(""),
             "data": safe_data
-        }));
+        });
         safe_data.zeroize();
-        match self.persist_objects(&mut objects).await {
+        match self.save_row(Edit::Append, &mut row) {
             Ok(()) => (true, None, serde_json::json!({ "id": id })),
-            Err(()) => (false, Some("encrypted storage is full"), Value::Null),
+            Err(error) => (false, Some(error), Value::Null),
         }
     }
 
-    fn read_keyfile(&self, object_id: Option<i64>) -> (bool, Option<&'static str>, Value) {
+    fn read_keyfile(&mut self, object_id: Option<i64>) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
-            return (false, Some("locked"), Value::Null);
+            return LOCKED;
         }
-        let id = object_id.unwrap_or(0);
-        let item = self.objects().and_then(|objects| {
-            objects
-                .as_array()?
-                .iter()
-                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id))
-                .cloned()
-        });
-        let Some(item) =
-            item.filter(|item| !matches!(item.get("kind").and_then(Value::as_str), Some("ssh" | "rsa" | "key")))
-        else {
+        let Some((_, mut item)) = self.find_id(object_id, FILES) else {
             return (false, Some("keyfile not found"), Value::Null);
         };
-        let data = item.get("data").and_then(Value::as_str).unwrap_or("");
-        (true, None, serde_json::json!({ "data": data }))
+        let data = item.get_mut("data").map(Value::take).filter(Value::is_string);
+        (true, None, serde_json::json!({ "data": data.unwrap_or_else(|| Value::from("")) }))
     }
 
     fn chip_key_on(&self) -> bool {
@@ -2858,27 +2901,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
-    fn rsa_rows(&self) -> Option<Value> {
-        if !self.vault.is_unlocked() {
-            return None;
-        }
-        self.objects()
-    }
-
-    fn free_object_id(rows: &[Value]) -> Option<u64> {
-        let mut used = [false; 256];
-        for item in rows {
-            if let Some(id) = item.get("id").and_then(Value::as_u64).filter(|id| (1..=255).contains(id)) {
-                used[id as usize] = true;
-            }
-        }
-        (1..=255u64).find(|id| !used[*id as usize])
-    }
-
-    fn is_key_object(item: &Value) -> bool {
-        matches!(item.get("kind").and_then(Value::as_str), Some("rsa" | "key"))
-    }
-
     /// "rsa", "ed25519", "p256" or "p384".
     fn key_alg(item: &Value) -> &str {
         if item.get("kind").and_then(Value::as_str) == Some("rsa") {
@@ -2891,33 +2913,20 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// Keys in the encrypted storage (RSA, Ed25519, ECDSA P-256 and P-384):
     /// name, type, size, public key (SPKI DER, base64), a certificate if one
     /// is attached and whether the private key is kept.
-    fn rsa_list(&mut self) -> (bool, Option<&'static str>, Value) {
-        let Some(mut objects) = self.rsa_rows() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        let keys: Vec<Value> = objects
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| Self::is_key_object(item))
-            .map(|item| {
-                serde_json::json!({
-                    "id": item.get("id").and_then(Value::as_i64).unwrap_or(0),
-                    "label": item.get("label").and_then(Value::as_str).unwrap_or(""),
-                    "alg": Self::key_alg(item),
-                    "bits": item.get("bits").and_then(Value::as_u64).unwrap_or(0),
-                    "pub": item.get("pub").and_then(Value::as_str).unwrap_or(""),
-                    "cert": item.get("cert").and_then(Value::as_str).unwrap_or(""),
-                    "private": item.get("priv").and_then(Value::as_str).is_some_and(|text| !text.is_empty()),
-                    "origin": item.get("origin").and_then(Value::as_str).unwrap_or(""),
-                    "ssh": item.get("ssh").and_then(Value::as_bool).unwrap_or(false),
-                })
+    fn rsa_list(&mut self, offset: Option<i64>) -> (bool, Option<&'static str>, Value) {
+        self.list_rows("keys", offset, &[KIND_KEY], |item| {
+            serde_json::json!({
+                "id": item.get("id").and_then(Value::as_i64).unwrap_or(0),
+                "label": item.get("label").and_then(Value::as_str).unwrap_or(""),
+                "alg": Self::key_alg(item),
+                "bits": item.get("bits").and_then(Value::as_u64).unwrap_or(0),
+                "pub": item.get("pub").and_then(Value::as_str).unwrap_or(""),
+                "cert": item.get("cert").and_then(Value::as_str).unwrap_or(""),
+                "private": item.get("priv").and_then(Value::as_str).is_some_and(|text| !text.is_empty()),
+                "origin": item.get("origin").and_then(Value::as_str).unwrap_or(""),
+                "ssh": item.get("ssh").and_then(Value::as_bool).unwrap_or(false),
             })
-            .collect();
-        wipe_value(&mut objects);
-        let mut keys = keys;
-        self.add_object_usage(&mut keys);
-        (true, None, serde_json::json!({ "keys": keys }))
+        })
     }
 
     async fn rsa_store(
@@ -2930,19 +2939,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if label.is_empty() || label.len() > 64 {
             return (false, Some("give the key a name (at most 64 characters)"), Value::Null);
         }
-        let Some(mut objects) = self.rsa_rows() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        let Some(rows) = objects.as_array_mut() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        if rows.len() >= MAX_OBJECTS {
-            wipe_value(&mut objects);
-            return (false, Some("all storage places are in use; delete an item first"), Value::Null);
+        if !self.vault.is_unlocked() {
+            return LOCKED;
         }
-        let Some(id) = Self::free_object_id(rows) else {
-            wipe_value(&mut objects);
-            return (false, Some("all storage places are in use; delete an item first"), Value::Null);
+        let Some(id) = self.free_object_id() else {
+            return (false, Some(PLACES_FULL), Value::Null);
         };
         let public_b64 = STANDARD.encode(&key.public_der);
         let mut private_b64 = key.private_der.as_ref().map(|der| STANDARD.encode(der)).unwrap_or_default();
@@ -2960,17 +2961,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 object.insert("alg".into(), Value::from(key.alg));
             }
         }
-        rows.push(row);
         private_b64.zeroize();
         let alg = key.alg;
         drop(key);
-        match self.persist_objects(&mut objects).await {
+        match self.save_row(Edit::Append, &mut row) {
             Ok(()) => (
                 true,
                 None,
                 serde_json::json!({ "id": id, "pub": public_b64, "alg": alg }),
             ),
-            Err(()) => (false, Some("encrypted storage is full"), Value::Null),
+            Err(error) => (false, Some(error), Value::Null),
         }
     }
 
@@ -3039,24 +3039,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     /// The type and stored private key (PKCS#8 DER, base64) of key `object_id`.
-    fn key_private(&self, object_id: Option<i64>) -> Result<(&'static str, String), &'static str> {
-        let Some(mut objects) = self.rsa_rows() else {
+    fn key_private(&mut self, object_id: Option<i64>) -> Result<(&'static str, String), &'static str> {
+        if !self.vault.is_unlocked() {
             return Err("locked");
-        };
-        let id = object_id.unwrap_or(0);
-        let found = objects.as_array().and_then(|rows| {
-            rows.iter()
-                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id) && Self::is_key_object(item))
-                .map(|item| {
-                    let alg = KeyMaterial::alg_name(Self::key_alg(item));
-                    let text: String = item.get("priv").and_then(Value::as_str).unwrap_or("").into();
-                    (alg, text)
-                })
-        });
-        wipe_value(&mut objects);
-        let Some((alg, private_text)) = found else {
+        }
+        let Some((_, mut item)) = self.find_id(object_id, &[KIND_KEY]) else {
             return Err("key not found");
         };
+        let alg = KeyMaterial::alg_name(Self::key_alg(&item));
+        let private_text: String = item.get("priv").and_then(Value::as_str).unwrap_or("").into();
+        wipe_value(&mut item);
         let Some(alg) = alg else {
             return Err("unknown key type");
         };
@@ -3086,7 +3078,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// and ECDSA a SHA-256/384/512 digest, for Ed25519 the message itself.
     /// The signature is checked before it is returned. ECDSA signatures are
     /// DER, Ed25519 64 bytes.
-    fn rsa_sign(&self, object_id: Option<i64>, data_b64: Option<&str>) -> (bool, Option<&'static str>, Value) {
+    fn rsa_sign(&mut self, object_id: Option<i64>, data_b64: Option<&str>) -> (bool, Option<&'static str>, Value) {
         let (alg, mut private_text) = match self.key_private(object_id) {
             Ok(found) => found,
             Err(error) => return (false, Some(error), Value::Null),
@@ -3117,15 +3109,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         {
             return (false, Some("expected a certificate"), Value::Null);
         }
-        let Some(mut objects) = self.rsa_rows() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        let id = object_id.unwrap_or(0);
-        let Some(row) = objects.as_array_mut().and_then(|rows| {
-            rows.iter_mut()
-                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id) && Self::is_key_object(item))
-        }) else {
-            wipe_value(&mut objects);
+        if !self.vault.is_unlocked() {
+            return LOCKED;
+        }
+        let Some((index, mut row)) = self.find_id(object_id, &[KIND_KEY]) else {
             return (false, Some("key not found"), Value::Null);
         };
         if let Some(object) = row.as_object_mut() {
@@ -3135,9 +3122,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 object.insert("cert".into(), Value::from(STANDARD.encode(&der)));
             }
         }
-        match self.persist_objects(&mut objects).await {
+        match self.save_row(Edit::Replace(index), &mut row) {
             Ok(()) => (true, None, Value::Null),
-            Err(()) => (false, Some("encrypted storage is full"), Value::Null),
+            Err(error) => (false, Some(error), Value::Null),
         }
     }
 
@@ -3149,20 +3136,14 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Some("off") => false,
             _ => return (false, Some("expected on or off"), Value::Null),
         };
-        let Some(mut objects) = self.rsa_rows() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        let id = object_id.unwrap_or(0);
-        let Some(row) = objects.as_array_mut().and_then(|rows| {
-            rows.iter_mut()
-                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id) && Self::is_key_object(item))
-        }) else {
-            wipe_value(&mut objects);
+        if !self.vault.is_unlocked() {
+            return LOCKED;
+        }
+        let Some((index, mut row)) = self.find_id(object_id, &[KIND_KEY]) else {
             return (false, Some("key not found"), Value::Null);
         };
         let has_private = row.get("priv").and_then(Value::as_str).is_some_and(|text| !text.is_empty());
         if on && !has_private {
-            wipe_value(&mut objects);
             return (false, Some("a public key alone cannot sign in"), Value::Null);
         }
         if let Some(object) = row.as_object_mut() {
@@ -3172,35 +3153,20 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 object.remove("ssh");
             }
         }
-        match self.persist_objects(&mut objects).await {
+        match self.save_row(Edit::Replace(index), &mut row) {
             Ok(()) => (true, None, Value::Null),
-            Err(()) => (false, Some("encrypted storage is full"), Value::Null),
+            Err(error) => (false, Some(error), Value::Null),
         }
     }
 
-    fn list_ssh_keys(&mut self) -> (bool, Option<&'static str>, Value) {
-        if !self.vault.is_unlocked() {
-            return (false, Some("locked"), Value::Null);
-        }
-        let Some(objects) = self.objects() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        let keys: Vec<Value> = objects
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| item.get("kind").and_then(Value::as_str) == Some("ssh"))
-            .map(|item| {
-                serde_json::json!({
-                    "id": item.get("id").and_then(Value::as_i64).unwrap_or(0),
-                    "label": item.get("label").and_then(Value::as_str).unwrap_or(""),
-                    "pub": item.get("pub").and_then(Value::as_str).unwrap_or("")
-                })
+    fn list_ssh_keys(&mut self, offset: Option<i64>) -> (bool, Option<&'static str>, Value) {
+        self.list_rows("keys", offset, &[KIND_SSH], |item| {
+            serde_json::json!({
+                "id": item.get("id").and_then(Value::as_i64).unwrap_or(0),
+                "label": item.get("label").and_then(Value::as_str).unwrap_or(""),
+                "pub": item.get("pub").and_then(Value::as_str).unwrap_or("")
             })
-            .collect();
-        let mut keys = keys;
-        self.add_object_usage(&mut keys);
-        (true, None, serde_json::json!({ "keys": keys }))
+        })
     }
 
     async fn generate_ssh_key(
@@ -3210,27 +3176,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
-        let Some(mut objects) = self.objects() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        let Some(rows) = objects.as_array_mut() else {
-            return (false, Some("locked"), Value::Null);
-        };
-        if rows.len() >= MAX_OBJECTS {
-            return (false, Some("maximum number of keys reached"), Value::Null);
-        }
-        let mut used = [false; 256];
-        for item in rows.iter() {
-            if let Some(id) = item
-                .get("id")
-                .and_then(Value::as_u64)
-                .filter(|id| (1..=255).contains(id))
-            {
-                used[id as usize] = true;
-            }
-        }
-        let Some(id) = (1..=255).find(|id| !used[*id]) else {
-            return (false, Some("maximum number of keys reached"), Value::Null);
+        let Some(id) = self.free_object_id() else {
+            return (false, Some(PLACES_FULL), Value::Null);
         };
         let label = label.unwrap_or("");
         if label.is_empty() {
@@ -3251,53 +3198,43 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let mut private_b64 = STANDARD.encode(&private);
         let public_b64 = STANDARD.encode(public.as_bytes());
         private.fill(0);
-        rows.push(serde_json::json!({
+        let mut row = serde_json::json!({
             "id": id,
             "kind": "ssh",
             "label": label,
             "priv": private_b64,
             "pub": public_b64
-        }));
+        });
         private_b64.zeroize();
-        match self.persist_objects(&mut objects).await {
+        match self.save_row(Edit::Append, &mut row) {
             Ok(()) => (
                 true,
                 None,
                 serde_json::json!({ "id": id, "pub": public_b64 }),
             ),
-            Err(()) => (false, Some("could not create SSH key"), Value::Null),
+            Err(error) => (false, Some(error), Value::Null),
         }
     }
 
     fn sign_ssh(
-        &self,
+        &mut self,
         object_id: Option<i64>,
         digest_b64: Option<&str>,
     ) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
-        let id = object_id.unwrap_or(0);
-        let Some(mut objects) = self.objects() else {
-            return (false, Some("SSH key not found"), Value::Null);
-        };
-        let Some(item) = objects.as_array().and_then(|rows| {
-            rows.iter().find(|item| {
-                item.get("id").and_then(Value::as_i64) == Some(id)
-                    && item.get("kind").and_then(Value::as_str) == Some("ssh")
-            })
-        }) else {
-            wipe_value(&mut objects);
+        let Some((_, mut item)) = self.find_id(object_id, &[KIND_SSH]) else {
             return (false, Some("SSH key not found"), Value::Null);
         };
         let Some(encoded_digest) = digest_b64 else {
-            wipe_value(&mut objects);
+            wipe_value(&mut item);
             return (false, Some("expected a SHA-256 digest"), Value::Null);
         };
         let mut digest = Vec::new();
         if STANDARD.decode_vec(encoded_digest, &mut digest).is_err() || digest.len() != 32 {
             digest.fill(0);
-            wipe_value(&mut objects);
+            wipe_value(&mut item);
             return (false, Some("expected a SHA-256 digest"), Value::Null);
         }
         let private_text = item.get("priv").and_then(Value::as_str).unwrap_or("");
@@ -3305,7 +3242,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if STANDARD.decode_vec(private_text, &mut private).is_err() || private.len() != 32 {
             private.fill(0);
             digest.fill(0);
-            wipe_value(&mut objects);
+            wipe_value(&mut item);
             return (false, Some("signing failed"), Value::Null);
         }
         let result: Option<p256::ecdsa::Signature> = SigningKey::from_slice(&private)
@@ -3313,7 +3250,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .and_then(|key| key.sign_prehash(&digest).ok());
         private.fill(0);
         digest.fill(0);
-        wipe_value(&mut objects);
+        wipe_value(&mut item);
         let Some(signature) = result else {
             return (false, Some("signing failed"), Value::Null);
         };
@@ -3518,31 +3455,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
-    async fn delete_object(
-        &mut self,
-        object_id: Option<i64>,
-    ) -> (bool, Option<&'static str>, Value) {
+    async fn delete_object(&mut self, object_id: Option<i64>) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
-            return (false, Some("locked"), Value::Null);
+            return LOCKED;
         }
-        let id = object_id.unwrap_or(0);
-        let Some(mut objects) = self.objects() else {
+        let Some(index) = self.find_place(object_id, ALL) else {
             return (false, Some("keyfile not found"), Value::Null);
         };
-        let Some(rows) = objects.as_array_mut() else {
-            return (false, Some("keyfile not found"), Value::Null);
-        };
-        let Some(index) = rows
-            .iter()
-            .position(|item| item.get("id").and_then(Value::as_i64) == Some(id))
-        else {
-            return (false, Some("keyfile not found"), Value::Null);
-        };
-        let mut removed = rows.remove(index);
-        wipe_value(&mut removed);
-        match self.persist_objects(&mut objects).await {
+        match self.save_row(Edit::Remove(index), &mut Value::Null) {
             Ok(()) => (true, None, Value::Null),
-            Err(()) => (false, Some("could not save encrypted storage"), Value::Null),
+            Err(error) => (false, Some(error), Value::Null),
         }
     }
 
@@ -3552,59 +3474,18 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         label: Option<&str>,
     ) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
-            return (false, Some("locked"), Value::Null);
+            return LOCKED;
         }
-        let id = object_id.unwrap_or(0);
-        let label = label.unwrap_or("");
-        let Some(mut objects) = self.objects() else {
-            return (
-                false,
-                Some("keyfile not found or name is empty"),
-                Value::Null,
-            );
+        let found = label.filter(|label| !label.is_empty()).zip(self.find_id(object_id, ALL));
+        let Some((label, (index, mut row))) = found else {
+            return (false, Some("keyfile not found or name is empty"), Value::Null);
         };
-        let Some(item) = objects.as_array_mut().and_then(|rows| {
-            rows.iter_mut()
-                .find(|item| item.get("id").and_then(Value::as_i64) == Some(id))
-        }) else {
-            return (
-                false,
-                Some("keyfile not found or name is empty"),
-                Value::Null,
-            );
-        };
-        if label.is_empty() {
-            return (
-                false,
-                Some("keyfile not found or name is empty"),
-                Value::Null,
-            );
-        }
-        if let Some(map) = item.as_object_mut() {
+        if let Some(map) = row.as_object_mut() {
             map.insert("label".into(), Value::String(label.into()));
         }
-        match self.persist_objects(&mut objects).await {
+        match self.save_row(Edit::Replace(index), &mut row) {
             Ok(()) => (true, None, Value::Null),
-            Err(()) => (false, Some("could not save encrypted storage"), Value::Null),
-        }
-    }
-
-    async fn persist_objects(&mut self, objects: &mut Value) -> Result<(), ()> {
-        let serialized = serde_json::to_vec(&*objects);
-        wipe_value(objects);
-        *objects = Value::Null;
-        let Ok(mut serialized) = serialized else {
-            return Err(());
-        };
-        serialized.shrink_to_fit();
-        if let Some(store) = self.store.as_mut() {
-            self.vault
-                .replace_objects_owned(store, &mut self.rng, serialized)
-                .await
-                .map_err(|_| ())
-        } else {
-            serialized.fill(0);
-            Err(())
+            Err(error) => (false, Some(error), Value::Null),
         }
     }
 
@@ -3673,6 +3554,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         };
         self.pw_target = 1 - crate::pwstore::parity(store);
         crate::pwstore::begin(store, self.pw_target);
+        // They are written next to the old ones first.
+        if store.room_bytes() < size + size / 16 {
+            return (false, Some("encrypted storage is full"), Value::Null);
+        }
         self.pw_size = size;
         self.pw_active = true;
         (true, None, serde_json::json!({ "max": crate::pwstore::max_bytes() }))
@@ -3750,69 +3635,42 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
+    /// The items leave the board as one container under the passphrase. It
+    /// is made here piece by piece, so the board has to be unlocked.
     fn backup_export(&mut self, offset: Option<i64>) -> (bool, Option<&'static str>, Value) {
+        if !self.vault_initialized() {
+            return (
+                false,
+                Some("this ESP Crypt has no passphrase-protected container yet"),
+                Value::Null,
+            );
+        }
+        if !self.vault.is_unlocked() {
+            return (
+                false,
+                Some("unlock this espvault first: its data only leaves it unlocked"),
+                Value::Null,
+            );
+        }
         let Some(store) = self.store.as_mut() else {
             return (false, Some("Vault storage is not initialized"), Value::Null);
         };
-        let Some(mut blob) = store
-            .read_blob(
-                &crate::storage::VAULT_NAMESPACE,
-                &esp_nvs::Key::from_str("sealed"),
-            )
-            .ok()
-            .flatten()
-        else {
-            return (
-                false,
-                Some("this ESP Crypt has no passphrase-protected container yet"),
-                Value::Null,
-            );
-        };
-        if !(48..=espcrypt_vault_core::MAX_CONTAINER_BYTES).contains(&blob.len()) {
-            blob.fill(0);
-            return (
-                false,
-                Some("this ESP Crypt has no passphrase-protected container yet"),
-                Value::Null,
-            );
-        }
-        // Sealed with the chip, the container is only safe on this board: a
-        // copy taken while locked could be guessed at elsewhere without limit.
-        if store.chip_protected() && !self.vault.is_unlocked() {
-            blob.fill(0);
-            return (
-                false,
-                Some("unlock this espvault first: its data is sealed with its chip and only leaves it unlocked"),
-                Value::Null,
-            );
-        }
         let offset = offset.filter(|value| *value > 0).unwrap_or(0) as usize;
-        if offset > blob.len() {
-            blob.fill(0);
-            return (false, Some("invalid backup offset"), Value::Null);
+        match self.vault.export(store, offset) {
+            Ok((data, total)) => (
+                true,
+                None,
+                serde_json::json!({
+                    "data": STANDARD.encode(&data),
+                    "offset": offset,
+                    "total": total,
+                    "rev": self.vault.revision()
+                }),
+            ),
+            Err(VaultError::DamagedItem) => (false, Some("an item in the storage is damaged; delete it first"), Value::Null),
+            Err(VaultError::Memory) => (false, Some("not enough free memory; try again"), Value::Null),
+            Err(_) => (false, Some("invalid backup offset"), Value::Null),
         }
-        let total = blob.len();
-        let count = (total - offset).min(6144);
-        let encoded = STANDARD.encode(&blob[offset..offset + count]);
-        blob.fill(0);
-        let revision = store
-            .read_u32(
-                &crate::storage::VAULT_NAMESPACE,
-                &esp_nvs::Key::from_str("rev"),
-            )
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        (
-            true,
-            None,
-            serde_json::json!({
-                "data": encoded,
-                "offset": offset,
-                "total": total,
-                "rev": revision
-            }),
-        )
     }
 
     fn backup_import_begin(
@@ -3820,26 +3678,23 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         size: Option<f64>,
         revision: Option<u32>,
     ) -> (bool, Option<&'static str>, Value) {
-        if let Some(mut old) = self.import_buffer.take() {
-            old.fill(0);
-        }
+        self.import = None;
         self.import_received = 0;
         let size = size.filter(|size| *size > 0.0).unwrap_or(0.0) as usize;
-        if !(48..=espcrypt_vault_core::MAX_CONTAINER_BYTES).contains(&size) {
-            return (false, Some("backup size is invalid"), Value::Null);
+        let Some(store) = self.store.as_mut() else {
+            return (false, Some("Vault storage is not initialized"), Value::Null);
+        };
+        match self.vault.import_begin(store, size) {
+            Ok(side) => {
+                self.import = Some((size, side, Vec::with_capacity(PART_BYTES)));
+                self.import_revision = revision.unwrap_or(0);
+                (true, None, Value::Null)
+            }
+            Err(VaultError::Storage(StoreError::Full)) => {
+                (false, Some("not enough free storage on this espvault for this backup"), Value::Null)
+            }
+            Err(_) => (false, Some("backup size is invalid"), Value::Null),
         }
-        // After the import the board must still be able to open and use it:
-        // the plaintext plus one parsed copy of it, with room to spare.
-        if !fits_in_heap(size, 3) {
-            return (
-                false,
-                Some("this backup is too large for this board's memory"),
-                Value::Null,
-            );
-        }
-        self.import_buffer = Some(alloc::vec![0; size]);
-        self.import_revision = revision.unwrap_or(0);
-        (true, None, Value::Null)
     }
 
     fn backup_import_write(
@@ -3847,64 +3702,59 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         offset: Option<i64>,
         encoded: Option<&str>,
     ) -> (bool, Option<&'static str>, Value) {
-        let Some(buffer) = self.import_buffer.as_mut() else {
-            return (false, Some("backup chunk out of order"), Value::Null);
+        const ORDER: (bool, Option<&str>, Value) = (false, Some("backup chunk out of order"), Value::Null);
+        let (Some((size, side, waiting)), Some(store)) = (self.import.as_mut(), self.store.as_mut()) else {
+            return ORDER;
         };
         let offset = offset.and_then(|value| usize::try_from(value).ok());
         let Some(offset) = offset.filter(|offset| *offset == self.import_received) else {
-            return (false, Some("backup chunk out of order"), Value::Null);
+            return ORDER;
         };
         let mut decoded = Vec::new();
-        if STANDARD
-            .decode_vec(encoded.unwrap_or(""), &mut decoded)
-            .is_err()
-        {
-            decoded.fill(0);
+        if STANDARD.decode_vec(encoded.unwrap_or(""), &mut decoded).is_err() {
             return (false, Some("invalid backup chunk"), Value::Null);
         }
-        if decoded.is_empty() || offset.saturating_add(decoded.len()) > buffer.len() {
-            decoded.fill(0);
-            return (false, Some("backup chunk out of order"), Value::Null);
+        let end = offset.saturating_add(decoded.len());
+        if decoded.is_empty() || end > *size {
+            return ORDER;
         }
-        let end = offset + decoded.len();
-        buffer[offset..end].copy_from_slice(&decoded);
-        decoded.fill(0);
+        let mut at = offset;
+        let mut rest = decoded.as_slice();
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(rest.len().min(PART_BYTES - waiting.len()));
+            waiting.extend_from_slice(now);
+            at += now.len();
+            rest = later;
+            if waiting.len() == PART_BYTES || at == *size {
+                if store.write_part(*side, (at - 1) / PART_BYTES, waiting).is_err() {
+                    self.import = None;
+                    return (false, Some("could not save the backup; what was here stays"), Value::Null);
+                }
+                waiting.clear();
+            }
+        }
         self.import_received = end;
         (true, None, Value::Null)
     }
 
     async fn backup_import_end(&mut self) -> (bool, Option<&'static str>, Value) {
-        let Some(mut blob) = self.import_buffer.take() else {
+        let Some((size, side, _)) = self.import.take() else {
             return (false, Some("backup is incomplete"), Value::Null);
         };
         let revision = self.import_revision;
-        let received = self.import_received;
-        self.import_received = 0;
-        if received != blob.len() {
-            blob.fill(0);
+        if core::mem::take(&mut self.import_received) != size {
             return (false, Some("backup is incomplete"), Value::Null);
         }
-        if blob.len() < 48 {
-            blob.fill(0);
-            return (false, Some("this is not an ESP Crypt backup"), Value::Null);
-        }
-        let plaintext_len = u32::from_le_bytes([blob[28], blob[29], blob[30], blob[31]]) as usize;
-        if plaintext_len == 0 || 48usize.saturating_add(plaintext_len) != blob.len() {
-            blob.fill(0);
-            return (false, Some("this is not an ESP Crypt backup"), Value::Null);
-        }
-        let result = if let Some(store) = self.store.as_mut() {
-            self.vault.import_backup(store, &blob, revision)
-        } else {
-            Err(VaultError::Storage(espcrypt_vault_core::StoreError::Flash))
+        let result = match self.store.as_mut() {
+            Some(store) => self.vault.import_end(store, &mut self.rng, side, size, revision).await,
+            None => Err(VaultError::Storage(StoreError::Flash)),
         };
-        blob.fill(0);
         // A backup of a board without a passphrase opens with the fixed one;
         // one with a passphrase needs it. The setting follows the backup.
         if result.is_ok() && !self.vault.is_unlocked() {
             if let Some(store) = self.store.as_mut() {
                 let failures = store.pin_failures().unwrap_or(0);
-                let opens = self.vault.unlock(store, NO_PASSPHRASE).await.is_ok();
+                let opens = self.vault.unlock(store, &mut self.rng, NO_PASSPHRASE).await.is_ok();
                 if !opens {
                     let _ = store.set_pin_failures(failures);
                 }
@@ -3913,6 +3763,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         match result {
             Ok(unlocked) => (true, None, serde_json::json!({ "unlocked": unlocked || self.vault.is_unlocked() })),
+            Err(VaultError::InvalidContainer) => (false, Some("this is not an ESP Crypt backup"), Value::Null),
             Err(_) => (false, Some("could not save the backup"), Value::Null),
         }
     }
@@ -3976,15 +3827,6 @@ impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for DeviceComma
     }
 }
 
-fn wipe_value(value: &mut Value) {
-    match value {
-        Value::String(value) => value.zeroize(),
-        Value::Array(values) => values.iter_mut().for_each(wipe_value),
-        Value::Object(values) => values.values_mut().for_each(wipe_value),
-        _ => {}
-    }
-}
-
 struct Resident {
     credential_id: [u8; 33],
     rp_id: String,
@@ -4014,13 +3856,6 @@ fn c_string(bytes: &[u8]) -> String {
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
-/// Whether `copies` times `bytes`, plus a margin for everything else, fits in
-/// the free heap right now.
-fn fits_in_heap(bytes: usize, copies: usize) -> bool {
-    const MARGIN: usize = 16 * 1024;
-    bytes.saturating_mul(copies).saturating_add(MARGIN) <= esp_alloc::HEAP.free()
 }
 
 fn resident_key(slot: usize) -> esp_nvs::Key {
@@ -4305,7 +4140,7 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         }
         if self.ota_active {
             crate::led::set_state(crate::led::UPDATING);
-        } else if self.import_buffer.is_some() {
+        } else if self.import.is_some() {
             crate::led::set_state(crate::led::BACKUP_SYNC);
         } else {
             self.set_led_from_storage();

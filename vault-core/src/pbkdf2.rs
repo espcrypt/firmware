@@ -65,7 +65,7 @@ fn hmac_from_bases(inner_base: &Sha256, outer_base: &Sha256, message: &[u8]) -> 
     outer.finalize().into()
 }
 
-struct YieldOnce(bool);
+pub(crate) struct YieldOnce(pub(crate) bool);
 
 impl Future for YieldOnce {
     type Output = ();

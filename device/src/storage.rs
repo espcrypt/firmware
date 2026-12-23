@@ -52,6 +52,12 @@ pub const SLOT_KEY: Key = Key::from_str("list");
 pub const PW_NAMESPACE: Key = Key::from_str("pw");
 pub const PW_KEY: Key = Key::from_str("db");
 const SEALED_KEY: Key = Key::from_str("sealed");
+/// The items of the vault, each sealed on its own (vault-core/src/items.rs).
+/// Their key is in the list, and the list is sealed with the chip key too.
+const ITEM_NAMESPACE: Key = Key::from_str("items");
+/// A container that came in from a backup or a mirror, until it is opened.
+const PART_NAMESPACE: Key = Key::from_str("parts");
+const MAX_PARTS: usize = espcrypt_vault_core::MAX_CONTAINER_BYTES.div_ceil(espcrypt_vault_core::PART_BYTES);
 const REVISION_KEY: Key = Key::from_str("rev");
 const PIN_FAILURES_KEY: Key = Key::from_str("pin_fail");
 /// Where the check value of the chip key is kept.
@@ -77,10 +83,35 @@ fn secret_entries() -> Vec<(Key, Key, Kind)> {
     for slot in 0..50 {
         entries.push((PASSKEY_NAMESPACE, resident_key(slot), Kind::Blob));
     }
+    for index in 0..MAX_PARTS {
+        entries.push((PART_NAMESPACE, part_key(0, index), Kind::Blob));
+        entries.push((PART_NAMESPACE, part_key(1, index), Kind::Blob));
+    }
     for slot in 0..8u8 {
         entries.push((RADIO_NAMESPACE, Key::from_slice(&[b'c', b'0' + slot]), Kind::Blob));
     }
     entries
+}
+
+fn item_key(slot: u16) -> Key {
+    Key::from_slice(alloc::format!("i{slot}").as_bytes())
+}
+
+fn part_key(side: u8, index: usize) -> Key {
+    Key::from_slice(alloc::format!("b{side}{index}").as_bytes())
+}
+
+fn store_error(error: Error) -> StoreError {
+    match error {
+        Error::FlashFull => StoreError::Full,
+        _ => StoreError::Flash,
+    }
+}
+
+/// The largest container this board takes: the items in it are kept next to
+/// passwords, passkeys and settings.
+pub fn container_limit() -> usize {
+    if nvs_size() >= 0x60000 { espcrypt_vault_core::MAX_CONTAINER_BYTES } else { 64 * 1024 }
 }
 
 fn key_len(key: &Key) -> usize {
@@ -99,6 +130,8 @@ fn is_secret(namespace: &Key, key: &Key) -> bool {
                 && name[2].is_ascii_digit()
                 && name[3].is_ascii_digit()
                 && (name[2] - b'0') * 10 + (name[3] - b'0') < 50)
+    } else if *namespace == PART_NAMESPACE {
+        name.starts_with(b"b")
     } else if *namespace == SLOT_NAMESPACE {
         name == b"list"
     } else if *namespace == RADIO_NAMESPACE {
@@ -186,7 +219,7 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
     fn write_sealed_and_revision(&mut self, blob: &[u8], revision: u32) -> Result<(), StoreError> {
         self.write_blob(&VAULT_NAMESPACE, &SEALED_KEY, blob)
             .and_then(|()| self.write_u32(&VAULT_NAMESPACE, &REVISION_KEY, revision))
-            .map_err(|_| StoreError::Flash)
+            .map_err(store_error)
     }
 
     fn revision(&mut self) -> Result<u32, StoreError> {
@@ -206,11 +239,53 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
             .map_err(|_| StoreError::Flash)
     }
 
-    fn import_backup(&mut self, blob: &[u8], revision: u32) -> Result<(), StoreError> {
-        self.write_blob(&VAULT_NAMESPACE, &SEALED_KEY, blob)
-            .and_then(|()| self.write_u32(&VAULT_NAMESPACE, &REVISION_KEY, revision))
-            .and_then(|()| self.write_u8(&VAULT_NAMESPACE, &PIN_FAILURES_KEY, 0))
-            .map_err(|_| StoreError::Flash)
+    fn container_limit(&self) -> usize {
+        container_limit()
+    }
+
+    fn room(&mut self) -> usize {
+        self.room_bytes()
+    }
+
+    fn item(&mut self, slot: u16) -> Result<Option<Vec<u8>>, StoreError> {
+        self.read_raw_blob(&ITEM_NAMESPACE, &item_key(slot)).map_err(store_error)
+    }
+
+    fn write_item(&mut self, slot: u16, blob: &[u8]) -> Result<(), StoreError> {
+        if matches!(self.guard, Guard::Fault) {
+            return Err(StoreError::Flash);
+        }
+        self.nvs.set(&ITEM_NAMESPACE, &item_key(slot), blob).map_err(store_error)
+    }
+
+    fn delete_item(&mut self, slot: u16) -> Result<(), StoreError> {
+        self.nvs.delete(&ITEM_NAMESPACE, &item_key(slot)).map_err(store_error)
+    }
+
+    fn sweep_items(&mut self, keep: &dyn Fn(u16) -> bool) {
+        for key in self.names(&ITEM_NAMESPACE) {
+            let slot = core::str::from_utf8(&key.as_bytes()[..key_len(&key)])
+                .ok()
+                .and_then(|name| name.strip_prefix('i'))
+                .and_then(|name| name.parse::<u16>().ok());
+            if slot.is_some_and(|slot| !keep(slot)) {
+                let _ = self.nvs.delete(&ITEM_NAMESPACE, &key);
+            }
+        }
+    }
+
+    fn part(&mut self, side: u8, index: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        self.read_blob(&PART_NAMESPACE, &part_key(side, index)).map_err(store_error)
+    }
+
+    fn write_part(&mut self, side: u8, index: usize, blob: &[u8]) -> Result<(), StoreError> {
+        self.write_blob(&PART_NAMESPACE, &part_key(side, index), blob).map_err(store_error)
+    }
+
+    fn delete_parts(&mut self, side: u8) {
+        for index in 0..MAX_PARTS {
+            let _ = self.delete(&PART_NAMESPACE, &part_key(side, index));
+        }
     }
 }
 
@@ -458,6 +533,7 @@ impl<T: Platform> PersistentStore<T> {
                 let name = sealed_name(key);
                 let written = self.nvs.set(namespace, &name, sealed.as_slice());
                 sealed.zeroize();
+                drop(sealed);
                 written?;
                 // Read it back before the plain copy goes.
                 let back = self.read_raw_blob(namespace, &name)?.ok_or(Error::CorruptedData)?;
@@ -528,7 +604,7 @@ impl<T: Platform> PersistentStore<T> {
     /// Zeroes what is left in flash of deleted or replaced values in the
     /// namespaces that hold secrets.
     fn purge_secrets(&mut self) {
-        for namespace in [VAULT_NAMESPACE, PASSKEY_NAMESPACE, SLOT_NAMESPACE, RADIO_NAMESPACE] {
+        for namespace in [VAULT_NAMESPACE, PART_NAMESPACE, PASSKEY_NAMESPACE, SLOT_NAMESPACE, RADIO_NAMESPACE] {
             if self.nvs.purge_all(&namespace).is_err() {
                 self.note = Some("old copies of some data could not be wiped from flash");
             }
@@ -638,16 +714,18 @@ impl<T: Platform> PersistentStore<T> {
         self.nvs.delete(namespace, key)
     }
 
-    pub fn erase_namespace(&mut self, namespace: &Key) -> Result<(), Error> {
-        let keys: alloc::vec::Vec<Key> = self
-            .nvs
+    fn names(&mut self, namespace: &Key) -> Vec<Key> {
+        self.nvs
             .keys()
             .filter_map(|entry| match entry {
                 Ok((found_namespace, key)) if &found_namespace == namespace => Some(key),
                 _ => None,
             })
-            .collect();
-        for key in keys {
+            .collect()
+    }
+
+    pub fn erase_namespace(&mut self, namespace: &Key) -> Result<(), Error> {
+        for key in self.names(namespace) {
             self.nvs.delete(namespace, &key)?;
         }
         Ok(())
@@ -657,6 +735,15 @@ impl<T: Platform> PersistentStore<T> {
     /// `Nvs::pages_used`): about the erases of each sector times the pages.
     pub fn pages_used(&self) -> u32 {
         self.nvs.pages_used()
+    }
+
+    /// Bytes that can be filled. A page stays free for cleaning up, and four
+    /// for the list of items, settings and what is lost at the end of pages.
+    #[inline(never)]
+    pub fn room_bytes(&mut self) -> usize {
+        const KEPT_ENTRIES: u32 = 640;
+        let free = self.entry_counts().map_or(0, |(_, free, _)| free);
+        free.saturating_sub(KEPT_ENTRIES) as usize * 32
     }
 
     pub fn entry_counts(&mut self) -> Option<(u32, u32, u32)> {
