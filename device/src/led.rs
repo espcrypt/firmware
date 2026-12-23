@@ -20,6 +20,8 @@ pub const BUSY: u8 = 4;
 pub const BACKUP_SYNC: u8 = 5;
 pub const UPDATING: u8 = 6;
 pub const BOOT_CONFIRM: u8 = 7;
+/// BOOT was pressed and now has to be held.
+pub const BOOT_HOLD: u8 = 8;
 
 pub const ACTIONS: [&str; 8] = [
     "locked",
@@ -79,7 +81,7 @@ pub fn rgb_present() -> bool {
 /// A single one-colour LED instead of an RGB one: a level of 0 keeps it off
 /// in that state, any other level lets it blink.
 pub fn single_present() -> bool {
-    led_config::ENABLED && !cfg!(feature = "chip-s2") && !rgb_present()
+    led_config::ENABLED && cfg!(feature = "chip-s3") && !rgb_present()
 }
 
 pub fn set_state(state: u8) {
@@ -101,6 +103,21 @@ pub fn levels() -> [u8; ACTIONS.len()] {
     core::array::from_fn(|slot| LEVELS[slot].load(Ordering::Relaxed))
 }
 
+/// In the order of ACTIONS.
+pub fn colors() -> [[u8; 3]; ACTIONS.len()] {
+    [
+        led_config::LOCKED,
+        led_config::UNLOCKED,
+        led_config::NO_PASSPHRASE,
+        led_config::UNLOCKING,
+        led_config::BACKUP_SYNC,
+        led_config::UPDATING,
+        led_config::BOOT_CONFIRM,
+        led_config::WIRELESS,
+    ]
+    .map(|action| action.color)
+}
+
 fn action() -> (ActionConfig, usize) {
     match STATE.load(Ordering::Relaxed) {
         LOCKED if wireless() => (led_config::WIRELESS, 7),
@@ -111,6 +128,7 @@ fn action() -> (ActionConfig, usize) {
         BACKUP_SYNC => (led_config::BACKUP_SYNC, 4),
         UPDATING => (led_config::UPDATING, 5),
         BOOT_CONFIRM => (led_config::BOOT_CONFIRM, BOOT_CONFIRM_SLOT),
+        BOOT_HOLD => (ActionConfig { pattern: Pattern::FastBlink, ..led_config::BOOT_CONFIRM }, BOOT_CONFIRM_SLOT),
         _ => (led_config::NO_PASSPHRASE, 2),
     }
 }
@@ -156,6 +174,7 @@ fn digital_on(pattern: Pattern, ms: u32) -> bool {
     level >= if matches!(pattern, Pattern::Breathe) { 96 } else if matches!(pattern, Pattern::Pulse) { 160 } else { 1 }
 }
 
+#[cfg(feature = "chip-s3")]
 async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut led = Output::new(pin, Level::High, OutputConfig::default());
     let mut ms = 0u32;
@@ -184,10 +203,11 @@ async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     }
 }
 
-#[cfg(feature = "chip-c3")]
-#[embassy_executor::task]
-pub async fn c3(pin: esp_hal::peripherals::GPIO8<'static>) {
-    run_single(pin).await;
+/// Only the ESP32-S3 shows its state. On the others the LED is put out and
+/// stays out; `lit` is the level that lets it shine.
+#[cfg(any(feature = "chip-c3", feature = "chip-c6"))]
+pub fn keep_dark(pin: impl esp_hal::gpio::OutputPin + 'static, lit: Level) {
+    core::mem::forget(Output::new(pin, !lit, OutputConfig::default()));
 }
 
 #[cfg(feature = "chip-s3")]
@@ -233,6 +253,10 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
             color = if pulse { [led_config::BRIGHTNESS; 3] } else { [0; 3] };
             wink_ticks -= 1;
         }
+        // Told once to be dark: this LED remembers its colour over a restart.
+        if !cfg!(feature = "chip-s3") {
+            color = [0; 3];
+        }
         if !rgb_order {
             color = [color[1], color[0], color[2]];
         }
@@ -271,39 +295,4 @@ pub async fn s3_rgb(pin: esp_hal::peripherals::GPIO21<'static>, rmt: esp_hal::pe
 #[embassy_executor::task]
 pub async fn c6_rgb(pin: esp_hal::peripherals::GPIO8<'static>, rmt: esp_hal::peripherals::RMT<'static>) {
     run_rgb(pin, rmt, led_config::RGB_ORDER_ESP32C6).await;
-}
-
-#[cfg(feature = "chip-c6")]
-#[embassy_executor::task]
-pub async fn c6_status(pin: esp_hal::peripherals::GPIO15<'static>) {
-    run_single_active_high(pin).await;
-}
-
-#[cfg(feature = "chip-c6")]
-async fn run_single_active_high<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
-    let mut led = Output::new(pin, Level::Low, OutputConfig::default());
-    let mut ms = 0u32;
-    let mut wink_ticks = 0u8;
-    loop {
-        let (config, slot) = action();
-        let requested = WINK_TICKS.load(Ordering::Relaxed);
-        if requested > 0 {
-            WINK_TICKS.store(0, Ordering::Relaxed);
-            wink_ticks = requested;
-        }
-        let on = if wink_ticks > 0 {
-            let pulse = (wink_ticks / 5) % 2 == 0;
-            wink_ticks -= 1;
-            pulse
-        } else {
-            LEVELS[slot].load(Ordering::Relaxed) > 0 && digital_on(config.pattern, ms)
-        };
-        if on {
-            led.set_high();
-        } else {
-            led.set_low();
-        }
-        Timer::after_millis(20).await;
-        ms = ms.wrapping_add(20);
-    }
 }

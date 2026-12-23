@@ -693,7 +693,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     /// For dangerous actions: press BOOT once, then hold BOOT for two
     /// seconds, all within `seconds`. The LED blinks white for the press,
-    /// then shows "busy" while it waits for the hold.
+    /// then faster while it waits for the hold.
     async fn confirm_danger(&mut self, seconds: u64) -> bool {
         if self.skip_confirm() {
             return true;
@@ -708,7 +708,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.confirm_boot(seconds).await {
             return false;
         }
-        crate::led::set_state(crate::led::BUSY);
+        crate::led::set_state(crate::led::BOOT_HOLD);
         let mut elapsed_ms = 0u64;
         // Released after the first press...
         while self.boot_button.is_low() {
@@ -1972,6 +1972,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     fn set_led_levels(&mut self, data: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        if !crate::led::rgb_present() && !crate::led::single_present() {
+            return (false, Some("this board has no LED to set"), Value::Null);
+        }
         let Some(config) = data.and_then(|data| serde_json::from_str::<Value>(data).ok()) else {
             return (false, Some("invalid LED settings"), Value::Null);
         };
@@ -2076,6 +2079,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "ssid": ssid,
             "wifiConnected": crate::wifi::connected(),
             "wifiActive": crate::wifi::active(),
+            "radioOff": crate::wifi::powered_off(),
             "ip": crate::wifi::address(),
             "port": crate::wifi::PORT,
             "safeMode": safe_mode,
@@ -4012,7 +4016,12 @@ fn led_status() -> Value {
     for (name, level) in crate::led::ACTIONS.iter().zip(crate::led::levels()) {
         brightness.insert((*name).into(), Value::from(level));
     }
+    let mut colors = serde_json::Map::new();
+    for (name, [r, g, b]) in crate::led::ACTIONS.iter().zip(crate::led::colors()) {
+        colors.insert((*name).into(), Value::from(alloc::format!("#{r:02x}{g:02x}{b:02x}")));
+    }
     serde_json::json!({
+        "colors": colors,
         "adjustable": crate::led::rgb_present(),
         // One LED of one colour: it is on or off per state, nothing between.
         "switchable": crate::led::single_present(),

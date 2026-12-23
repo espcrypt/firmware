@@ -79,6 +79,64 @@ pub fn rest_radio() {
     COMMAND_RUNNING.store(false, Ordering::Relaxed);
 }
 
+/// With Wi-Fi off the radio gets no power at all. The random numbers of the
+/// chip then get their noise from another source than the radio.
+pub fn keep_off(rng: Rng, adc: esp_hal::peripherals::ADC1<'static>) {
+    // The ESP32-S3: its free running 8 MHz clock, enough by itself according
+    // to Espressif. Its ADC would put the temperature sensor off.
+    #[cfg(feature = "chip-s3")]
+    {
+        let _ = adc;
+        const RNG_CLOCK: u32 = 1 << 15;
+        esp_hal::peripherals::APB_CTRL::regs()
+            .wifi_clk_en()
+            .modify(|r, w| unsafe { w.bits(r.bits() | RNG_CLOCK) });
+        esp_hal::peripherals::LPWR::regs()
+            .clk_conf()
+            .modify(|_, w| w.dig_clk8m_en().set_bit());
+    }
+    // The others: that clock and the ADC. `rng` just reads the register.
+    #[cfg(not(feature = "chip-s3"))]
+    {
+        let source = unsafe { esp_hal::peripherals::RNG::steal() };
+        core::mem::forget(esp_hal::rng::Trng::new(source, adc));
+    }
+    // The ESP32-C6 has no such switch; its radio clocks stay off.
+    #[cfg(any(feature = "chip-c3", feature = "chip-s3"))]
+    {
+        let power = |on: bool| {
+            let rtc = esp_hal::peripherals::LPWR::regs();
+            if on {
+                rtc.dig_pwc().modify(|_, w| w.wifi_force_pd().clear_bit());
+                rtc.dig_iso().modify(|_, w| w.wifi_force_iso().clear_bit());
+            } else {
+                rtc.dig_iso().modify(|_, w| w.wifi_force_iso().set_bit());
+                rtc.dig_pwc().modify(|_, w| w.wifi_force_pd().set_bit());
+            }
+        };
+        power(false);
+        // Never at the cost of random numbers: if they stand still, the
+        // radio keeps its power, though it is still not started.
+        let mut rng = rng;
+        let numbers: [u32; 16] = core::array::from_fn(|_| {
+            esp_hal::delay::Delay::new().delay_micros(10);
+            rng.random()
+        });
+        if (1..numbers.len()).any(|i| numbers[..i].contains(&numbers[i])) {
+            power(true);
+        } else {
+            OFF.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The radio has no power, for `status`.
+pub fn powered_off() -> bool {
+    OFF.load(Ordering::Relaxed)
+}
+
+static OFF: AtomicBool = AtomicBool::new(false);
+
 pub fn init_radio(
     timer: esp_hal::timer::timg::Timer<'static>,
     rng: Rng,

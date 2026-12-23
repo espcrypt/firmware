@@ -38,15 +38,15 @@ color = "#ff6000"
 pattern = "pulse"
 
 [led.actions.unlocking]
-color = "#ff0000"
+color = "#ffc000"
 pattern = "fast_blink"
 
 [led.actions.backup_sync]
-color = "#ff0000"
+color = "#a000ff"
 pattern = "fast_blink"
 
 [led.actions.updating]
-color = "#ff6000"
+color = "#00ffff"
 pattern = "fast_blink"
 
 [led.actions.boot_confirm]

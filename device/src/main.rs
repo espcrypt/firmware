@@ -54,6 +54,12 @@ mod settle;
 mod harden;
 mod rsa_hw;
 mod storage;
+#[cfg(any(
+    feature = "chip-c3",
+    feature = "chip-c6",
+    all(feature = "chip-s3", not(feature = "passkey-store"))
+))]
+mod usb_jtag;
 mod usage;
 #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 mod sha_hw;
@@ -229,7 +235,7 @@ async fn radio_task(
     };
     let (ssid, password, name, device_id) = wifi_settings;
     crash::stage(crash::Stage::Wifi);
-    let started = wifi::start(
+    wifi::start(
         &spawner,
         radio,
         rng,
@@ -242,7 +248,6 @@ async fn radio_task(
         },
         shared_commands,
     );
-    esp_println::println!("ESPCRYPT_BOOT:wifi-{}", if started { "on" } else { "failed" });
     embassy_time::Timer::after_secs(60).await;
     commands::lock_shared(shared_commands).await.reset_wifi_boots();
     crash::stop_radio_log();
@@ -358,6 +363,8 @@ async fn main(spawner: Spawner) {
                 shared_commands,
             ))
             .unwrap();
+    } else {
+        wifi::keep_off(rng, peripherals.ADC1);
     }
     let mut command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
     #[cfg(all(any(feature = "chip-s2", feature = "chip-s3"), feature = "passkey-store"))]
@@ -366,14 +373,13 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "chip-c3")]
     if led_config::ENABLED {
         led::set_rgb_present(false);
-        spawner.spawn(led::c3(peripherals.GPIO8)).unwrap();
+        led::keep_dark(peripherals.GPIO8, esp_hal::gpio::Level::Low);
     }
 
     #[cfg(feature = "chip-c6")]
     if led_config::ENABLED {
-        led::set_rgb_present(true);
         spawner.spawn(led::c6_rgb(peripherals.GPIO8, peripherals.RMT)).unwrap();
-        spawner.spawn(led::c6_status(peripherals.GPIO15)).unwrap();
+        led::keep_dark(peripherals.GPIO15, esp_hal::gpio::Level::High);
     }
 
     #[cfg(feature = "chip-s3")]
@@ -394,12 +400,12 @@ async fn main(spawner: Spawner) {
     ))]
     {
         use esp_hal::usb_serial_jtag::UsbSerialJtag;
-        let (mut rx, mut tx) = UsbSerialJtag::new(peripherals.USB_DEVICE)
+        let (mut rx, _) = UsbSerialJtag::new(peripherals.USB_DEVICE)
             .into_async()
             .split();
         let _ = alloc::boxed::Box::pin(espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
             &mut rx,
-            &mut tx,
+            &mut usb_jtag::Writer,
             &mut command_handler,
         ))
         .await;

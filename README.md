@@ -35,13 +35,16 @@ over by themselves at that update.
 | Red, pulsing | Locked |
 | Green, pulsing | Unlocked |
 | Orange, pulsing | No passphrase set yet |
-| Red, fast blinking | Busy (unlocking, PIN change, backup sync) |
-| Orange, fast blinking | Firmware update |
-| White blinking | Press BOOT to confirm (`espcrypt` and `espcrypt lite`) |
+| Yellow, fast blinking | Busy (unlocking, changing the passphrase, making a key) |
+| Purple, fast blinking | Backup or sync |
+| Light blue, fast blinking | Firmware update |
+| Blue, pulsing | Locked, reachable over Wi-Fi only |
+| White, blinking | Press BOOT to confirm (`espcrypt` and `espcrypt lite`) |
+| White, fast blinking | Now hold BOOT for two seconds |
 | Red, three times | Wrong passphrase |
 
 RGB LEDs fade smoothly. Single-color LEDs use the same timing as on/off pulses.
-On the ESP32-C3 the LED is off until you turn it on in the app; it always blinks while it waits for BOOT.
+Only the ESP32-S3 uses its LED. On the ESP32-C3 and ESP32-C6 it is always off.
 
 ## License
 

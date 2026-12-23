@@ -71,7 +71,7 @@ def main() -> None:
         recovery = ROOT / "target" / f"{chip}-recovery.bin"
         # What the slots of slots/src/lib.rs hold stays as it is for good, so
         # texts that only a debugger shows are left out.
-        extra = ["--config", f"target.{target}.rustflags=['-Zfmt-debug=none','-Zlocation-detail=none']"]
+        extra = ["--config", f"target.{target}.rustflags=['-Zfmt-debug=none','-Zlocation-detail=none','-Cllvm-args=-inline-threshold=0']"]
         elf = cargo("espcrypt-recovery", target, features.split(",")[0], *extra)
         sign(chip, elf, recovery, RECOVERY_SIZE)
         if chip == "esp32c6":

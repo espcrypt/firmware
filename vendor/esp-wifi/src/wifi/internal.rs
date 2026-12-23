@@ -212,14 +212,13 @@ static g_wifi_osi_funcs: wifi_osi_funcs_t = wifi_osi_funcs_t {
 };
 
 const WIFI_ENABLE_WPA3_SAE: u64 = 1 << 0;
-const WIFI_ENABLE_ENTERPRISE: u64 = 1 << 7;
 // const WIFI_FTM_INITIATOR: u64 = 1 << 2;
 // const WIFI_FTM_RESPONDER: u64 = 1 << 3;
 // const WIFI_ENABLE_GCMP: u64 = 1 << 4;
 // const WIFI_ENABLE_GMAC: u64 = 1 << 5;
 // const WIFI_ENABLE_11R: u64 = 1 << 6;
 
-const WIFI_FEATURE_CAPS: u64 = WIFI_ENABLE_WPA3_SAE | WIFI_ENABLE_ENTERPRISE;
+const WIFI_FEATURE_CAPS: u64 = WIFI_ENABLE_WPA3_SAE;
 
 #[unsafe(no_mangle)]
 pub(super) static mut g_wifi_feature_caps: u64 = WIFI_FEATURE_CAPS;

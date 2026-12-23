@@ -22,24 +22,6 @@ use esp_wifi_sys::include::{
     WIFI_PROTOCOL_11G,
     WIFI_PROTOCOL_11N,
     WIFI_PROTOCOL_LR,
-    esp_eap_client_clear_ca_cert,
-    esp_eap_client_clear_certificate_and_key,
-    esp_eap_client_clear_identity,
-    esp_eap_client_clear_new_password,
-    esp_eap_client_clear_password,
-    esp_eap_client_clear_username,
-    esp_eap_client_set_ca_cert,
-    esp_eap_client_set_certificate_and_key,
-    esp_eap_client_set_disable_time_check,
-    esp_eap_client_set_fast_params,
-    esp_eap_client_set_identity,
-    esp_eap_client_set_new_password,
-    esp_eap_client_set_pac_file,
-    esp_eap_client_set_password,
-    esp_eap_client_set_ttls_phase2_method,
-    esp_eap_client_set_username,
-    esp_eap_fast_config,
-    esp_wifi_sta_enterprise_enable,
     wifi_pkt_rx_ctrl_t,
     wifi_scan_channel_bitmap_t,
 };
@@ -2333,140 +2315,6 @@ fn apply_sta_config(config: &ClientConfiguration) -> Result<(), WifiError> {
     }
 }
 
-fn apply_sta_eap_config(config: &EapClientConfiguration) -> Result<(), WifiError> {
-    let mut cfg = wifi_config_t {
-        sta: wifi_sta_config_t {
-            ssid: [0; 32],
-            password: [0; 64],
-            scan_method: crate::CONFIG.scan_method,
-            bssid_set: config.bssid.is_some(),
-            bssid: config.bssid.unwrap_or_default(),
-            channel: config.channel.unwrap_or(0),
-            listen_interval: crate::CONFIG.listen_interval,
-            sort_method: wifi_sort_method_t_WIFI_CONNECT_AP_BY_SIGNAL,
-            threshold: wifi_scan_threshold_t {
-                rssi: -99,
-                authmode: config.auth_method.to_raw(),
-            },
-            pmf_cfg: wifi_pmf_config_t {
-                capable: true,
-                required: false,
-            },
-            sae_pwe_h2e: 3,
-            _bitfield_align_1: [0; 0],
-            _bitfield_1: __BindgenBitfieldUnit::new([0; 4]),
-            failure_retry_cnt: crate::CONFIG.failure_retry_cnt,
-            _bitfield_align_2: [0; 0],
-            _bitfield_2: __BindgenBitfieldUnit::new([0; 4]),
-            sae_pk_mode: 0, // ??
-            sae_h2e_identifier: [0; 32],
-        },
-    };
-
-    unsafe {
-        cfg.sta.ssid[0..(config.ssid.len())].copy_from_slice(config.ssid.as_bytes());
-        esp_wifi_result!(esp_wifi_set_config(wifi_interface_t_WIFI_IF_STA, &mut cfg))?;
-
-        if let Some(identity) = &config.identity {
-            esp_wifi_result!(esp_eap_client_set_identity(
-                identity.as_str().as_ptr(),
-                identity.len() as i32
-            ))?;
-        } else {
-            esp_eap_client_clear_identity();
-        }
-
-        if let Some(username) = &config.username {
-            esp_wifi_result!(esp_eap_client_set_username(
-                username.as_str().as_ptr(),
-                username.len() as i32
-            ))?;
-        } else {
-            esp_eap_client_clear_username();
-        }
-
-        if let Some(password) = &config.password {
-            esp_wifi_result!(esp_eap_client_set_password(
-                password.as_str().as_ptr(),
-                password.len() as i32
-            ))?;
-        } else {
-            esp_eap_client_clear_password();
-        }
-
-        if let Some(new_password) = &config.new_password {
-            esp_wifi_result!(esp_eap_client_set_new_password(
-                new_password.as_str().as_ptr(),
-                new_password.len() as i32
-            ))?;
-        } else {
-            esp_eap_client_clear_new_password();
-        }
-
-        if let Some(pac_file) = &config.pac_file {
-            esp_wifi_result!(esp_eap_client_set_pac_file(
-                pac_file.as_ptr(),
-                pac_file.len() as i32
-            ))?;
-        }
-
-        if let Some(phase2_method) = &config.ttls_phase2_method {
-            esp_wifi_result!(esp_eap_client_set_ttls_phase2_method(
-                phase2_method.to_raw()
-            ))?;
-        }
-
-        if let Some(ca_cert) = config.ca_cert {
-            esp_wifi_result!(esp_eap_client_set_ca_cert(
-                ca_cert.as_ptr(),
-                ca_cert.len() as i32
-            ))?;
-        } else {
-            esp_eap_client_clear_ca_cert();
-        }
-
-        if let Some((cert, key, password)) = config.certificate_and_key {
-            let (pwd, pwd_len) = if let Some(pwd) = password {
-                (pwd.as_ptr(), pwd.len() as i32)
-            } else {
-                (core::ptr::null(), 0)
-            };
-
-            esp_wifi_result!(esp_eap_client_set_certificate_and_key(
-                cert.as_ptr(),
-                cert.len() as i32,
-                key.as_ptr(),
-                key.len() as i32,
-                pwd,
-                pwd_len,
-            ))?;
-        } else {
-            esp_eap_client_clear_certificate_and_key();
-        }
-
-        if let Some(cfg) = &config.eap_fast_config {
-            let params = esp_eap_fast_config {
-                fast_provisioning: cfg.fast_provisioning as i32,
-                fast_max_pac_list_len: cfg.fast_max_pac_list_len as i32,
-                fast_pac_format_binary: cfg.fast_pac_format_binary,
-            };
-            esp_wifi_result!(esp_eap_client_set_fast_params(params))?;
-        }
-
-        esp_wifi_result!(esp_eap_client_set_disable_time_check(!&config.time_check))?;
-
-        // esp_eap_client_set_suiteb_192bit_certification unsupported because we build
-        // without MBEDTLS
-
-        // esp_eap_client_use_default_cert_bundle unsupported because we build without
-        // MBEDTLS
-
-        esp_wifi_result!(esp_wifi_sta_enterprise_enable())?;
-
-        Ok(())
-    }
-}
-
 fn dump_packet_info(_buffer: &mut [u8]) {
     #[cfg(dump_packets)]
     {
@@ -2876,7 +2724,8 @@ impl WifiController<'_> {
             Configuration::Mixed(sta_config, ap_config) => {
                 apply_ap_config(ap_config).and_then(|()| apply_sta_config(sta_config))
             }
-            Configuration::EapClient(config) => apply_sta_eap_config(config),
+            // Left out: it alone pulls in some 60 KB of certificate and TLS code.
+            Configuration::EapClient(_) => Err(WifiError::InternalError(InternalWifiError::EspErrInvalidArg)),
         }
         .inspect_err(|_| {
             // we/the driver might have applied a partial configuration

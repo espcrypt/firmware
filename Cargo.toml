@@ -7,6 +7,8 @@ esp-nvs = { path = "vendor/esp-nvs" }
 esp-storage = { path = "vendor/esp-storage" }
 esp-wifi = { path = "vendor/esp-wifi" }
 esp-rom-sys = { path = "vendor/esp-rom-sys" }
+p384 = { path = "vendor/p384" }
+sha2 = { path = "vendor/sha2" }
 
 
 [profile.release]
@@ -31,8 +33,9 @@ opt-level = 3
 [profile.release.package.aes]
 opt-level = 3
 
+# Faster than 3 as well: more of it fits the cache.
 [profile.release.package.p256]
-opt-level = 3
+opt-level = "s"
 
 # Every change of an item reads all of them back: these do that work.
 [profile.release.package.polyval]
