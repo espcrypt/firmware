@@ -183,7 +183,7 @@ pub fn code(secret: &[u8], algorithm: &str, digits: u32, period: u64, unix: u64)
 }
 
 #[embassy_executor::task]
-pub async fn trigger_task(shared: &'static SharedDeviceCommands<esp_storage::FlashStorage>) {
+pub async fn trigger_task(shared: &'static SharedDeviceCommands<crate::layout::Board>) {
     let mut presses = 0u8;
     let mut held_ms = 0u32;
     let mut last_hold_ms = 0u32;

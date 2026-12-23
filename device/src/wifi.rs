@@ -23,7 +23,7 @@ use crate::commands::SharedDeviceCommands;
 
 pub const PORT: u16 = 7531;
 
-type Shared = SharedDeviceCommands<esp_storage::FlashStorage>;
+type Shared = SharedDeviceCommands<crate::layout::Board>;
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 static ADDRESS: AtomicU32 = AtomicU32::new(0);

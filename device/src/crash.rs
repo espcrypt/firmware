@@ -77,6 +77,33 @@ fn record(args: core::fmt::Arguments<'_>) {
     }
 }
 
+/// Why the chip started. Written out here: the build leaves out what `{:?}`
+/// would print, and what follows from this text has to keep working.
+pub fn reset_reason() -> &'static str {
+    match esp_hal::system::reset_reason().map(|reason| reason as u32) {
+        Some(0x01) => "ChipPowerOn",
+        Some(0x03) => "CoreSw",
+        Some(0x05) => "CoreDeepSleep",
+        Some(0x07) => "CoreMwdt0",
+        Some(0x08) => "CoreMwdt1",
+        Some(0x09) => "CoreRtcWdt",
+        Some(0x0b) => "CpuMwdt0",
+        Some(0x0c) => "CpuSw",
+        Some(0x0d) => "CpuRtcWdt",
+        Some(0x0f) => "SysBrownOut",
+        Some(0x10) => "SysRtcWdt",
+        Some(0x11) => "CpuMwdt1",
+        Some(0x12) => "SysSuperWdt",
+        Some(0x13) => "SysClkGlitch",
+        Some(0x14) => "CoreEfuseCrc",
+        Some(0x15) => "CoreUsbUart",
+        Some(0x16) => "CoreUsbJtag",
+        Some(0x17) => "CorePwrGlitch",
+        Some(_) => "Other",
+        None => "Unknown",
+    }
+}
+
 pub fn collect() {
     LAST.call_once(|| unsafe {
         let stage = previous_stage();
@@ -86,7 +113,7 @@ pub fn collect() {
             let text = core::ptr::addr_of!(CRASH_TEXT).read_volatile();
             return alloc::format!("{} (during {stage})", String::from_utf8_lossy(&text[..len]));
         }
-        let reason = alloc::format!("{:?}", esp_hal::system::reset_reason());
+        let reason = reset_reason();
         if reason.contains("Wdt") && !stage.is_empty() && stage != "stable" {
             return alloc::format!("hung during {stage}, reset by watchdog");
         }

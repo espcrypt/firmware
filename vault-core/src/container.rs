@@ -11,7 +11,7 @@ use ghash::{GHash, universal_hash::UniversalHash};
 use zeroize::Zeroize;
 
 /// The largest container a board with the usual storage takes.
-pub const MAX_CONTAINER_BYTES: usize = 128 * 1024;
+pub const MAX_CONTAINER_BYTES: usize = 768 * 1024;
 pub const SALT_BYTES: usize = 16;
 pub const NONCE_BYTES: usize = 12;
 pub const HEADER_BYTES: usize = SALT_BYTES + NONCE_BYTES + 4;

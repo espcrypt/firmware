@@ -1,0 +1,22 @@
+[package]
+name = "espcrypt-recovery"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+chip-c3 = ["esp-hal/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "esp-println/esp32c3"]
+chip-c6 = ["esp-hal/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "esp-println/esp32c6"]
+chip-s3 = ["esp-hal/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "esp-println/esp32s3"]
+
+[dependencies]
+esp-hal = { version = "=1.0.0-rc.0", default-features = false, features = ["rt", "unstable"] }
+esp-backtrace = { version = "0.20", default-features = false, features = ["custom-halt", "panic-handler", "println"] }
+esp-println = { version = "0.18", default-features = false, features = ["jtag-serial"] }
+esp-bootloader-esp-idf = { version = "=0.5.0", default-features = false }
+esp-storage = { version = "=0.7.0", default-features = false }
+esp-alloc = { version = "=0.9.0", default-features = false }
+embedded-storage = { version = "0.3.1", default-features = false }
+base64 = { version = "0.22", default-features = false }
+# The ESP32-C3 has no atomic compare and swap of its own.
+spin = { version = "0.9", default-features = false, features = ["once", "portable_atomic", "spin_mutex"] }
+espcrypt-slots = { path = "../slots" }

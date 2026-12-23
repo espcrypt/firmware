@@ -18,6 +18,7 @@ use crate::blob::{
 };
 use crate::error::Error;
 use crate::page::{
+    FreePage,
     ThinPage,
     ThinPageState,
 };
@@ -236,7 +237,7 @@ where
             return Ok(true);
         }
 
-        let Some(mut target) = self.free_pages.pop() else {
+        let Some(mut target) = self.free_pages.pop().map(FreePage::page) else {
             // Nowhere to copy to. The source still holds all of its items, so it simply stays, as
             // the full page it was before the defragmentation started; the next one reclaims it.
             let mut source_page = source_page;
@@ -515,6 +516,13 @@ where
         Ok(())
     }
 
+    /// Entries in use and entries that can take something new, without listing the pages.
+    pub fn entry_counts(&self) -> (u32, u32) {
+        let used: u32 = self.pages.iter().map(|page| u32::from(page.used_entry_count)).sum();
+        let all = (self.pages.len() + self.free_pages.len()) as u32 * ENTRIES_PER_PAGE as u32;
+        (used, all.saturating_sub(used))
+    }
+
     /// Quickly reclaim a page that has no valid entries
     pub(crate) fn erase_page(&mut self, page: ThinPage) -> Result<(), Error> {
         #[cfg(feature = "defmt")]
@@ -528,7 +536,7 @@ where
             .erase(page.address as _, (page.address + FLASH_SECTOR_SIZE) as _)
             .map_err(|_| Error::FlashError)?;
 
-        self.free_pages.push(ThinPage::uninitialized(page.address));
+        self.free_pages.push(FreePage::new(&ThinPage::uninitialized(page.address)));
 
         Ok(())
     }
@@ -547,7 +555,7 @@ where
         write_aligned(&mut self.hal, source.address as u32, &raw).map_err(|_| Error::FlashError)?;
 
         // When free_page is called, we should always we have on page in reserve.
-        let mut target = self.free_pages.pop().ok_or(Error::FlashFull)?;
+        let mut target = self.free_pages.pop().ok_or(Error::FlashFull)?.page();
         if target.header.state != ThinPageState::Uninitialized {
             self.hal
                 .erase(target.address as _, (target.address + FLASH_SECTOR_SIZE) as _)

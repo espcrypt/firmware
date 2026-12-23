@@ -18,6 +18,7 @@ use crate::error::Error::{
     KeyNotFound,
 };
 use crate::page::{
+    FreePage,
     ThinPage,
     ThinPageState,
 };
@@ -872,7 +873,7 @@ where
         }
 
         // at this point we have at least 2 free pages
-        let page = self.free_pages.pop().ok_or(Error::FlashFull)?;
+        let page = self.free_pages.pop().ok_or(Error::FlashFull)?.page();
 
         // On failure the page goes back to the free pages, which it has not left on flash.
         if page.header.state != ThinPageState::Uninitialized
@@ -881,7 +882,7 @@ where
                 .erase(page.address as _, (page.address + raw::FLASH_SECTOR_SIZE) as _)
                 .is_err()
         {
-            self.free_pages.push(page);
+            self.free_pages.push(FreePage::new(&page));
             return Err(Error::FlashError);
         }
         let mut page = ThinPage::uninitialized(page.address);
@@ -890,7 +891,7 @@ where
         if let Err(e) = page.initialize(&mut self.hal, next_sequence) {
             // A header may have been partly written, so it needs an erase before its next use.
             page.header.state = ThinPageState::Corrupt;
-            self.free_pages.push(page);
+            self.free_pages.push(FreePage::new(&page));
             return Err(e);
         }
 

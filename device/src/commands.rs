@@ -12,11 +12,7 @@ use espcrypt_protocol::{AsyncLineHandler, Command, Request, VaultReply};
 use espcrypt_vault_core::{ContainerError, Edit, KIND_FILE, KIND_KEY, KIND_SSH, KIND_TOTP, PART_BYTES, RandomSource, StoreError, wipe_value, Vault, VaultError, VaultStorage};
 use heapless::Vec as FixedVec;
 use p256::ecdsa::{SigningKey, signature::hazmat::PrehashSigner};
-use rsa::{
-    BigUint, RsaPublicKey,
-    pss::{Signature as RsaPssSignature, VerifyingKey as RsaPssVerifyingKey},
-    signature::hazmat::PrehashVerifier,
-};
+use rsa::RsaPublicKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
@@ -40,12 +36,6 @@ fn device_identifier() -> String {
     )
 }
 const OTA_SIGNATURE_SECTOR: usize = 4096;
-const OTA_RSA_BLOCK_SIZE: usize = 1216;
-const OTA_SIGNING_KEY_HASH: [u8; 32] = [
-    0xf7, 0xe7, 0x30, 0x5c, 0x8a, 0x6c, 0x18, 0x3a, 0x6c, 0x96, 0x4d, 0xcb, 0xf1, 0x9d, 0xe7, 0x09,
-    0x21, 0x2f, 0xa0, 0x2e, 0x5b, 0x38, 0xbb, 0x04, 0x55, 0x89, 0x83, 0xba, 0xa0, 0x1f, 0x4e, 0x56,
-];
-
 /// In every firmware that keeps data sealed with the chip key. A board whose
 /// data is sealed takes no update without it: older firmware could not read
 /// that data and would start over beside it. The ESP32-C3 has its own marker:
@@ -59,79 +49,8 @@ static CHIP_KEY_MARKER: [u8; 24] = *b"espcrypt:chip-key-v1:ok!";
 /// firmware without it on a board that has them: it could not open them.
 static ITEM_STORE_MARKER: [u8; 24] = *b"espcrypt:item-store:ok!!";
 
-/// Checks a secure boot v2 signature sector (up to three 1216-byte blocks)
-/// against the SHA-256 of the image before it: a block with a valid CRC,
-/// this digest, the release signing key and a valid RSA-PSS signature.
-pub(crate) fn check_signature_sector(sector: &[u8], image_digest: &[u8; 32]) -> Result<(), &'static str> {
-    let mut found_block = false;
-    let mut found_digest = false;
-    let mut found_key = false;
-    for block in sector.chunks_exact(OTA_RSA_BLOCK_SIZE) {
-        if block[0] != 0xe7 || block[1] != 0x02 {
-            continue;
-        }
-        found_block = true;
-        if u32::from_le_bytes(block[1196..1200].try_into().unwrap())
-            != ota_crc32(&block[..1196])
-            || block[4..36] != image_digest[..]
-        {
-            continue;
-        }
-        found_digest = true;
-
-        let mut modulus = [0u8; 384];
-        for (dst, src) in modulus.iter_mut().zip(block[36..420].iter().rev()) {
-            *dst = *src;
-        }
-        if Sha256::digest(modulus).as_slice() != OTA_SIGNING_KEY_HASH {
-            continue;
-        }
-        found_key = true;
-        let exponent = u32::from_le_bytes(block[420..424].try_into().unwrap());
-        let exponent = BigUint::from(exponent);
-        let public_key = match RsaPublicKey::new(BigUint::from_bytes_be(&modulus), exponent) {
-            Ok(key) => key,
-            Err(_) => continue,
-        };
-        let mut signature_bytes = [0u8; 384];
-        for (dst, src) in signature_bytes
-            .iter_mut()
-            .zip(block[812..1196].iter().rev())
-        {
-            *dst = *src;
-        }
-        let Ok(signature) = RsaPssSignature::try_from(signature_bytes.as_slice()) else {
-            continue;
-        };
-        let verifier = RsaPssVerifyingKey::<Sha256>::new_with_salt_len(public_key, 32);
-        if verifier.verify_prehash(&image_digest[..], &signature).is_ok() {
-            return Ok(());
-        }
-    }
-    Err(if !found_block {
-        "firmware image has no RSA-3072 signature block"
-    } else if !found_digest {
-        "firmware image digest or signature-block CRC is invalid"
-    } else if !found_key {
-        "firmware image is signed with an unknown key"
-    } else {
-        "firmware RSA-PSS signature is invalid"
-    })
-}
-
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
-}
-
-fn ota_crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-        }
-    }
-    !crc
 }
 
 pub struct DeviceRng(Rng);
@@ -459,7 +378,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         // against the radio. Unplugging, a restart after an update or new
         // settings, or the computer resetting the USB port are normal: they
         // clear the count, so safe mode only follows real radio trouble.
-        let reason = alloc::format!("{:?}", esp_hal::system::reset_reason());
+        let reason = crate::crash::reset_reason();
         let troubled = !crate::crash::last().is_empty() || reason.contains("Brown");
         if !troubled {
             if boots != 0 {
@@ -942,9 +861,18 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         {
             return (false, Some("unknown command"), Value::Null);
         }
+        if self.via != crate::usage::VIA_USB
+            && matches!(
+                command,
+                Command::OtaBegin | Command::OtaWrite | Command::OtaAbort | Command::OtaEnd | Command::Recovery
+            )
+        {
+            return (false, Some("firmware updates only go over USB: connect the board with a cable"), Value::Null);
+        }
         if !matches!(
             command,
             Command::Status
+                | Command::Recovery
                 | Command::InitStorage
                 | Command::SetTime
                 | Command::OtaBegin
@@ -1198,6 +1126,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::OtaWrite => self.ota_write(request.data.as_deref()),
             Command::OtaAbort => self.ota_abort(),
             Command::OtaEnd => self.ota_end(),
+            Command::Recovery => self.recovery(),
             Command::SetTime => match request.time {
                 Some(unix) if unix > 1_600_000_000 => {
                     crate::usage::set_time(unix);
@@ -1295,10 +1224,28 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return Err("could not read firmware signature block from flash");
         }
 
-        check_signature_sector(&sector, &image_digest)
+        espcrypt_slots::signature::check(&sector, &image_digest)
+    }
+
+    /// Starts the recovery, which takes the update over USB.
+    fn recovery(&mut self) -> (bool, Option<&'static str>, Value) {
+        if crate::storage::nvs_size() < crate::layout::LARGE {
+            return (false, Some("this board has no recovery yet"), Value::Null);
+        }
+        let mut chip = crate::settle::Chip(esp_storage::FlashStorage::new());
+        if espcrypt_slots::request_update(&mut chip).is_err() {
+            return (false, Some("could not start the recovery"), Value::Null);
+        }
+        self.vault.lock();
+        self.restart_after_response = true;
+        (true, None, Value::Null)
     }
 
     fn ota_begin(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
+        // The second slot is storage now: only the recovery writes firmware.
+        if crate::storage::nvs_size() >= crate::layout::LARGE {
+            return (false, Some("updates go through the recovery: update the app"), Value::Null);
+        }
         if self.ota_active {
             return (
                 false,
@@ -2592,16 +2539,21 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let fuses = crate::devkey::fuses();
         let no_passphrase = self.no_passphrase();
         let skip_confirm = self.skip_confirm();
+        // App versions before 0.0.102 write around firmware that refuses their
+        // update, straight over most of the storage, but never on a board
+        // that names a key block. 255 is no block: it only keeps them away.
+        let spread = crate::storage::nvs_size() >= crate::layout::LARGE;
+        let block = crate::devkey::key_block().map(i32::from).or(spread.then_some(255));
         let chip_key = match self.store.as_ref().map(|store| store.chip_key_status()) {
             Some(key) => serde_json::json!({
                 "state": key.state,
                 "note": key.note,
                 "plain": key.plain,
-                "block": crate::devkey::key_block(),
+                "block": block,
             }),
             None => serde_json::json!({
                 "state": "unknown",
-                "block": crate::devkey::key_block(),
+                "block": block,
             }),
         };
         serde_json::json!({
@@ -2611,6 +2563,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             // Items are kept one by one: a backup is made here, while
             // unlocked, and restoring one takes no memory for all of it.
             "itemStore": core::hint::black_box(&ITEM_STORE_MARKER)[0] != 0,
+            // Updates go to the recovery, over USB (`recovery` starts it).
+            "recoveryUpdates": crate::storage::nvs_size() >= crate::layout::LARGE,
             "serial": serial,
             "deviceId": device_id,
             "secureBoot": fuses.secure_boot,
@@ -2655,7 +2609,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             },
             "totp": passkey_enabled,
             "trigger": trigger,
-            "resetReason": alloc::format!("{:?}", esp_hal::system::reset_reason()),
+            "resetReason": crate::crash::reset_reason(),
             "lastCrash": crate::crash::last(),
             "radioLog": if with_log { Value::from(crate::crash::last_log()) } else { Value::Null },
             "passkey": passkey_enabled,
@@ -3641,7 +3595,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.vault_initialized() {
             return (
                 false,
-                Some("this ESP Crypt has no passphrase-protected container yet"),
+                Some("this espvault has no passphrase-protected container yet"),
                 Value::Null,
             );
         }
@@ -3763,7 +3717,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         match result {
             Ok(unlocked) => (true, None, serde_json::json!({ "unlocked": unlocked || self.vault.is_unlocked() })),
-            Err(VaultError::InvalidContainer) => (false, Some("this is not an ESP Crypt backup"), Value::Null),
+            Err(VaultError::InvalidContainer) => (false, Some("this is not an espcrypt backup"), Value::Null),
             Err(_) => (false, Some("could not save the backup"), Value::Null),
         }
     }

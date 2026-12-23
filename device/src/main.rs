@@ -49,6 +49,8 @@ mod fido_crypto;
 ))]
 mod resident;
 mod devkey;
+mod layout;
+mod settle;
 mod harden;
 mod rsa_hw;
 mod storage;
@@ -147,7 +149,7 @@ pub fn note_heap(free: usize) {
     }
 }
 
-static SHARED_COMMANDS: StaticCell<commands::SharedDeviceCommands<esp_storage::FlashStorage>> =
+static SHARED_COMMANDS: StaticCell<commands::SharedDeviceCommands<crate::layout::Board>> =
     StaticCell::new();
 
 #[cfg(not(any(
@@ -187,7 +189,7 @@ esp_bootloader_esp_idf::esp_app_desc!(
 
 #[embassy_executor::task]
 async fn watchdog_task(
-    shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
+    shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board>,
 ) {
     let mut watchdog = esp_hal::rtc_cntl::Rwdt::new();
     watchdog.set_timeout(
@@ -217,7 +219,7 @@ async fn radio_task(
     wifi_radio: esp_hal::peripherals::WIFI<'static>,
     rng: Rng,
     wifi_settings: (alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String),
-    shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage>,
+    shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board>,
 ) {
     embassy_time::Timer::after_secs(1).await;
     crash::stage(crash::Stage::RadioInit);
@@ -305,8 +307,8 @@ async fn main(spawner: Spawner) {
     let mut flash = esp_storage::FlashStorage::new();
     #[cfg(feature = "chip-s3")]
     let flash_capacity = embedded_storage::ReadStorage::capacity(&flash);
-    let (nvs_offset, nvs_size) = storage::nvs_region(&mut flash);
-    let store = storage::PersistentStore::open(flash, nvs_offset, nvs_size, chip_key).ok();
+    let nvs_size = storage::nvs_region(&mut flash);
+    let store = storage::PersistentStore::open(layout::Spread(flash), 0, nvs_size, chip_key).ok();
     esp_println::println!("ESPCRYPT_BOOT:storage");
     use esp_hal::gpio::{Input, InputConfig, Pull};
     #[cfg(feature = "chip-s3")]
@@ -336,7 +338,7 @@ async fn main(spawner: Spawner) {
     }
     let passkey_ready = commands.passkey_ready();
     let radio_mode = commands.wifi_settings().filter(|_| commands.radio_permitted());
-    let shared_commands: &'static commands::SharedDeviceCommands<esp_storage::FlashStorage> =
+    let shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board> =
         SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
     #[cfg(all(
         feature = "passkey-store",

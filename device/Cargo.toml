@@ -56,5 +56,6 @@ static_cell = { version = "2", default-features = false, optional = true }
 net-time = { package = "embassy-time", version = "0.5.1", default-features = false, optional = true }
 embassy-sync = { version = "0.7", default-features = false }
 espcrypt-protocol = { path = "../protocol" }
+espcrypt-slots = { path = "../slots" }
 espcrypt-vault-core = { path = "../vault-core" }
 

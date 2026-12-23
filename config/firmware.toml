@@ -5,7 +5,9 @@ author = "Jeff53978 / Jeffrey Reij <jreij@proton.me>"
 [layout]
 flash_size_mb = 4
 app_offset = 524288
-app_size = 1835008
+# What slots/src/lib.rs leaves for the firmware and for the recovery.
+app_size = 1507328
+recovery_size = 131072
 
 [manager]
 factory_asset_suffix = "factory"

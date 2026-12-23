@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, env, fs, path::PathBuf};
 
 fn main() {
+    recovery();
     let path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
         .join("../config/firmware.toml");
     println!("cargo:rerun-if-changed={}", path.display());
@@ -63,10 +64,22 @@ fn main() {
     fs::write(out, output).expect("could not write generated LED configuration");
 }
 
+/// The packed recovery that package.py made; without one the firmware is
+/// built without, and does not change where a board keeps things.
+fn recovery() {
+    println!("cargo:rerun-if-env-changed=ESPCRYPT_RECOVERY");
+    let image = env::var_os("ESPCRYPT_RECOVERY").map(|path| {
+        println!("cargo:rerun-if-changed={}", PathBuf::from(&path).display());
+        fs::read(path).expect("could not read the packed recovery")
+    });
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("recovery.bin");
+    fs::write(out, image.unwrap_or_default()).expect("could not write the packed recovery");
+}
+
 fn parse(source: &str) -> BTreeMap<String, String> {
     let mut section = String::new();
     let mut values = BTreeMap::new();
-    for line in source.lines().map(str::trim).filter(|line| !line.is_empty()) {
+    for line in source.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].to_owned();
             continue;

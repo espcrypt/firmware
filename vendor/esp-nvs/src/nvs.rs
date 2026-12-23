@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use crate::error::Error;
 use crate::get::Get;
 use crate::page::{
+    FreePage,
     IterPageItems,
     ThinPage,
     ThinPageState,
@@ -44,7 +45,7 @@ pub struct Nvs<T: Platform> {
 
     // set after calling self.load_sectors
     pub(crate) namespaces: BTreeMap<Key, u8>,
-    pub(crate) free_pages: BinaryHeap<ThinPage>,
+    pub(crate) free_pages: BinaryHeap<FreePage>,
     pub(crate) pages: Vec<ThinPage>,
     /// Legacy single-page blobs the scan came across, as (namespace index, key), for
     /// `migrate_legacy_blobs`.
@@ -292,9 +293,10 @@ impl<T: Platform> Nvs<T> {
             corrupted: 0,
         };
 
+        let free_pages: Vec<ThinPage> = self.free_pages.iter().map(|page| page.page()).collect();
         let mut all_pages: Vec<&ThinPage> = Vec::with_capacity(self.sectors as _);
         all_pages.extend(self.pages.iter());
-        all_pages.extend(self.free_pages.iter());
+        all_pages.extend(free_pages.iter());
         // sorted for stable output as this is also used in tests
         all_pages.sort_by_key(|page| page.address);
 

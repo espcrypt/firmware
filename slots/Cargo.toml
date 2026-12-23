@@ -1,0 +1,8 @@
+[package]
+name = "espcrypt-slots"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }

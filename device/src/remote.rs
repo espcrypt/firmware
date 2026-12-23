@@ -9,7 +9,7 @@ use crate::commands::{SharedDeviceCommands, SharedDeviceHandler, lock_shared};
 
 const REQUEST_CAP: usize = 20_480;
 
-type Shared = SharedDeviceCommands<esp_storage::FlashStorage>;
+type Shared = SharedDeviceCommands<crate::layout::Board>;
 
 enum Phase {
     Hello,
@@ -20,7 +20,7 @@ enum Phase {
 
 struct SessionHandler {
     shared: &'static Shared,
-    inner: SharedDeviceHandler<'static, esp_storage::FlashStorage>,
+    inner: SharedDeviceHandler<'static, crate::layout::Board>,
     phase: Phase,
 }
 

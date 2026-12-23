@@ -289,7 +289,7 @@ pub fn check_bootloader(image: &[u8]) -> Result<(), &'static str> {
         }
     }
     let digest: [u8; 32] = Sha256::digest(&image[..padded_end]).into();
-    crate::commands::check_signature_sector(&image[padded_end..], &digest)
+    espcrypt_slots::signature::check(&image[padded_end..], &digest)
         .map_err(|_| "the bootloader is not signed with the espcrypt release key")
 }
 
@@ -428,7 +428,7 @@ fn selected_app_signed() -> Result<(), &'static str> {
     region
         .read(padded_end as u32, &mut sector)
         .map_err(|_| "could not read the app")?;
-    crate::commands::check_signature_sector(&sector, &digest)
+    espcrypt_slots::signature::check(&sector, &digest)
         .map_err(|_| "the app that starts is not signed with the espcrypt release key; update the firmware first")
 }
 

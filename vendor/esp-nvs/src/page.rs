@@ -827,6 +827,38 @@ pub(crate) struct ItemHashListEntry {
 }
 
 /// Result of loading a page from flash.
+/// A page nothing is kept on. Only what is needed to take it into use: a large partition has
+/// hundreds of these, and a `ThinPage` for each cost more memory than the data did.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FreePage {
+    /// The lowest address is handed out first.
+    pub(crate) address: core::cmp::Reverse<u32>,
+    /// Whether it can be written without an erase.
+    pub(crate) blank: bool,
+}
+
+impl FreePage {
+    pub(crate) fn new(page: &ThinPage) -> Self {
+        Self {
+            blank: page.header.state == ThinPageState::Uninitialized,
+            address: core::cmp::Reverse(page.address as u32),
+        }
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.address.0 as usize
+    }
+
+    /// The page itself; one that is not blank comes as `Corrupt`, which has it erased first.
+    pub(crate) fn page(self) -> ThinPage {
+        let mut page = ThinPage::uninitialized(self.address());
+        if !self.blank {
+            page.header.state = ThinPageState::Corrupt;
+        }
+        page
+    }
+}
+
 pub(crate) enum LoadPageResult {
     Empty(ThinPage),
     Used(ThinPage),

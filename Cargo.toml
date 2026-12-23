@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["device", "protocol", "vault-core"]
+members = ["device", "protocol", "recovery", "slots", "vault-core"]
 
 [patch.crates-io]
 esp-nvs = { path = "vendor/esp-nvs" }
@@ -10,14 +10,20 @@ esp-rom-sys = { path = "vendor/esp-rom-sys" }
 
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = false
 
+# The radio driver asks for this at least.
+[profile.release.package.esp-wifi]
+opt-level = "s"
+
+# The ESP32-S3 and C3 have hardware for this; package.py makes it fast for
+# the ESP32-C6, which has not.
 [profile.release.package.sha2]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.espcrypt-vault-core]
 opt-level = 3

@@ -1317,6 +1317,7 @@ dependencies = [
  "esp-storage",
  "esp-wifi",
  "espcrypt-protocol",
+ "espcrypt-slots",
  "espcrypt-vault-core",
  "heapless 0.9.4",
  "hmac",
@@ -1349,6 +1350,30 @@ dependencies = [
  "subtle",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "espcrypt-recovery"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "embedded-storage",
+ "esp-alloc",
+ "esp-backtrace",
+ "esp-bootloader-esp-idf",
+ "esp-hal",
+ "esp-println",
+ "esp-storage",
+ "espcrypt-slots",
+ "spin",
+]
+
+[[package]]
+name = "espcrypt-slots"
+version = "0.1.0"
+dependencies = [
+ "rsa",
+ "sha2",
 ]
 
 [[package]]

@@ -21,7 +21,13 @@ pub fn nvs_size() -> usize {
     NVS_SIZE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-pub fn nvs_region(flash: &mut esp_storage::FlashStorage) -> (usize, usize) {
+/// How much storage this board has. `Spread` puts it where it is in flash.
+pub fn nvs_region(flash: &mut esp_storage::FlashStorage) -> usize {
+    let mut chip = crate::settle::Chip(esp_storage::FlashStorage::new());
+    if let Some(size) = crate::settle::run(&mut chip) {
+        NVS_SIZE.store(size, core::sync::atomic::Ordering::Relaxed);
+        return size;
+    }
     use esp_bootloader_esp_idf::partitions::{
         DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table,
     };
@@ -37,8 +43,9 @@ pub fn nvs_region(flash: &mut esp_storage::FlashStorage) -> (usize, usize) {
         .map(|entry| (entry.offset() as usize, entry.len() as usize))
         .filter(|(offset, size)| *offset == NVS_PARTITION_OFFSET && *size >= NVS_PARTITION_SIZE && size % 0x1000 == 0)
         .unwrap_or((NVS_PARTITION_OFFSET, NVS_PARTITION_SIZE));
-    NVS_SIZE.store(region.1, core::sync::atomic::Ordering::Relaxed);
-    region
+    let size = region.1.min(crate::layout::SMALL);
+    NVS_SIZE.store(size, core::sync::atomic::Ordering::Relaxed);
+    size
 }
 
 pub const VAULT_NAMESPACE: Key = Key::from_str("vault");
@@ -111,7 +118,11 @@ fn store_error(error: Error) -> StoreError {
 /// The largest container this board takes: the items in it are kept next to
 /// passwords, passkeys and settings.
 pub fn container_limit() -> usize {
-    if nvs_size() >= 0x60000 { espcrypt_vault_core::MAX_CONTAINER_BYTES } else { 64 * 1024 }
+    match nvs_size() {
+        crate::layout::LARGE.. => espcrypt_vault_core::MAX_CONTAINER_BYTES,
+        0x60000.. => 128 * 1024,
+        _ => 64 * 1024,
+    }
 }
 
 fn key_len(key: &Key) -> usize {
@@ -747,12 +758,10 @@ impl<T: Platform> PersistentStore<T> {
     }
 
     pub fn entry_counts(&mut self) -> Option<(u32, u32, u32)> {
-        let stats = self.nvs.statistics().ok()?.entries_overall;
         // Erased entries are old values that the next cleanup gives back, so
         // they count as free; leaving them out made the storage look fuller
         // with every write, even when nothing new was kept.
-        let used = stats.written;
-        let free = stats.empty + stats.erased;
+        let (used, free) = self.nvs.entry_counts();
         Some((used, free, used + free))
     }
 }
