@@ -48,7 +48,11 @@ const OTA_SIGNING_KEY_HASH: [u8; 32] = [
 
 /// In every firmware that keeps data sealed with the chip key. A board whose
 /// data is sealed takes no update without it: older firmware could not read
-/// that data and would start over beside it.
+/// that data and would start over beside it. The ESP32-C3 has its own marker:
+/// its firmware before 0.1.68 carries the first one, but cannot use the key.
+#[cfg(feature = "chip-c3")]
+static CHIP_KEY_MARKER: [u8; 24] = *b"espcrypt:chip-key-c3:ok!";
+#[cfg(not(feature = "chip-c3"))]
 static CHIP_KEY_MARKER: [u8; 24] = *b"espcrypt:chip-key-v1:ok!";
 
 /// Checks a secure boot v2 signature sector (up to three 1216-byte blocks)
@@ -2534,7 +2538,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "heapFree": heap_free,
             "heapMin": crate::HEAP_MIN.load(core::sync::atomic::Ordering::Relaxed),
             "stackFree": crate::stack::free(),
-            "kdf": "cpu",
+            "kdf": kdf_name(),
             "uptime": embassy_time::Instant::now().as_secs(),
             "clockSet": crate::usage::now().is_some() || cfg!(all(
                 feature = "passkey-store",
@@ -2573,7 +2577,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "usage": true,
             "passkeyRename": true,
             "sshKeyTypes": ["ed25519", "p256", "p384", "rsa"],
-            "hardening": cfg!(feature = "chip-s3"),
+            "hardening": cfg!(any(feature = "chip-s3", feature = "chip-c3")),
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
             "diag": crate::diag::report(),
@@ -4218,9 +4222,23 @@ fn led_status() -> Value {
     }
     serde_json::json!({
         "adjustable": crate::led::rgb_present(),
+        // One LED of one colour: it is on or off per state, nothing between.
+        "switchable": crate::led::single_present(),
         "default": crate::led_config::BRIGHTNESS,
         "brightness": brightness
     })
+}
+
+/// Whether the last unlock used the SHA accelerator.
+fn kdf_name() -> &'static str {
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+    {
+        crate::sha_hw::kdf_name()
+    }
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
+    {
+        "software"
+    }
 }
 
 const fn chip_name() -> &'static str {

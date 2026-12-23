@@ -24,6 +24,7 @@ installs and updates it for you.
 | Red, three times | Wrong passphrase |
 
 RGB LEDs fade smoothly. Single-color LEDs use the same timing as on/off pulses.
+On the ESP32-C3 the LED is off until you turn it on in the app; it always blinks while it waits for BOOT.
 
 ## License
 

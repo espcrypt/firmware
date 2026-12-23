@@ -21,7 +21,7 @@ pub enum DeviceKey {
 
 /// The eFuse key block (0..=5) with purpose HMAC_UP, if any.
 pub fn key_block() -> Option<u8> {
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         use esp_hal::efuse::{
             Efuse, KEY_PURPOSE_0, KEY_PURPOSE_1, KEY_PURPOSE_2, KEY_PURPOSE_3, KEY_PURPOSE_4,
@@ -43,7 +43,7 @@ pub fn key_block() -> Option<u8> {
         }
         None
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         None
     }
@@ -51,12 +51,12 @@ pub fn key_block() -> Option<u8> {
 
 /// Whether software is kept from reading key block `block`.
 pub fn key_read_protected(block: u8) -> bool {
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         use esp_hal::efuse::{Efuse, RD_DIS};
         block < 6 && Efuse::read_field_le::<u8>(RD_DIS) & (1 << block) != 0
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         let _ = block;
         false
@@ -73,7 +73,7 @@ pub struct Fuses {
 }
 
 pub fn fuses() -> Fuses {
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         use esp_hal::efuse::{
             DIS_DOWNLOAD_MODE, DIS_PAD_JTAG, DIS_USB_JTAG, ENABLE_SECURITY_DOWNLOAD, Efuse,
@@ -87,7 +87,7 @@ pub fn fuses() -> Fuses {
             flash_encrypted: Efuse::read_field_le::<u8>(SPI_BOOT_CRYPT_CNT).count_ones() % 2 == 1,
         }
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         Fuses {
             secure_boot: false,
@@ -108,13 +108,13 @@ pub fn derive() -> DeviceKey {
     if !key_read_protected(block) {
         return DeviceKey::Fault("the eFuse key can be read, so it is not used");
     }
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         use zeroize::Zeroize;
         const MESSAGE: &[u8] = b"espcrypt storage key v1";
         let mut runs = [[0u8; 32]; 3];
         for run in runs.iter_mut() {
-            match s3::hmac_rom(block, MESSAGE) {
+            match hmac_up::hmac_rom(block, MESSAGE) {
                 Ok(result) => *run = result,
                 Err(_) => {
                     runs.zeroize();
@@ -131,16 +131,25 @@ pub fn derive() -> DeviceKey {
         }
         DeviceKey::Ready(key)
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         DeviceKey::Fault("this chip is not supported")
     }
 }
 
+/// Lets the SHA accelerator run: esp-hal only takes SHA itself out of reset,
+/// but DS and HMAC in reset (as they are after power-on) hold it in reset
+/// too (ESP-IDF's sha_ll_reset_register). Without this the PIN key derivation
+/// fell back to software, which takes many times longer.
+#[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+pub fn enable_sha() {
+    hmac_up::restore_sha();
+}
+
 /// Self-test with a message that is not used for any key: a short
 /// fingerprint of each result (never the result itself).
 pub fn self_test() -> alloc::vec::Vec<alloc::string::String> {
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         let mut out = alloc::vec::Vec::new();
         let Some(block) = key_block() else {
@@ -149,12 +158,12 @@ pub fn self_test() -> alloc::vec::Vec<alloc::string::String> {
         };
         out.push(alloc::format!("block {} read-protected {}", block, key_read_protected(block)));
         for run in 0..3 {
-            let result = s3::hmac_rom(block, b"espcrypt hmac self-test");
+            let result = hmac_up::hmac_rom(block, b"espcrypt hmac self-test");
             out.push(alloc::format!("R{} {}", run, describe(&result)));
         }
         out
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         alloc::vec![alloc::string::String::from("not supported on this chip")]
     }
@@ -168,9 +177,6 @@ pub async fn sha_check() -> bool {
     const PIN: &[u8] = b"espcrypt sha check";
     const SALT: [u8; 16] = [7; 16];
     const ROUNDS: u32 = 3;
-    let Some(hardware) = crate::sha_hw::derive_key(PIN, &SALT, ROUNDS).await else {
-        return false;
-    };
     let prf = |data: &[u8]| -> [u8; 32] {
         let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(PIN).unwrap();
         mac.update(data);
@@ -187,10 +193,12 @@ pub async fn sha_check() -> bool {
             *total ^= byte;
         }
     }
-    hardware == software
+    use crate::sha_hw::{Blocks, derive_key};
+    derive_key(PIN, &SALT, ROUNDS, Blocks::Tail).await == Some(software)
+        || derive_key(PIN, &SALT, ROUNDS, Blocks::Full).await == Some(software)
 }
 
-#[cfg(feature = "chip-s3")]
+#[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 fn describe(result: &Result<[u8; 32], &'static str>) -> alloc::string::String {
     use sha2::Digest;
     match result {
@@ -204,8 +212,8 @@ fn describe(result: &Result<[u8; 32], &'static str>) -> alloc::string::String {
     }
 }
 
-#[cfg(feature = "chip-s3")]
-mod s3 {
+#[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+mod hmac_up {
     /// Clocks on and resets released for HMAC, SHA and DS, as ESP-IDF does
     /// before an HMAC: DS otherwise holds SHA in reset.
     fn enable() {
@@ -229,7 +237,7 @@ mod s3 {
 
     /// Afterwards: SHA (and DS, which would hold it in reset) clocked and out
     /// of reset, whatever the ROM left; the PIN key derivation uses SHA.
-    fn restore_sha() {
+    pub fn restore_sha() {
         let system = esp_hal::peripherals::SYSTEM::regs();
         system.perip_clk_en1().modify(|_, w| {
             w.crypto_sha_clk_en().set_bit();
@@ -247,9 +255,12 @@ mod s3 {
         type Plain = unsafe extern "C" fn();
         type Calculate = unsafe extern "C" fn(u32, *const u8, usize, *mut u8) -> i32;
         // esp32s3.rom.ld
-        const ETS_HMAC_ENABLE: usize = 0x4000_1d58;
-        const ETS_HMAC_DISABLE: usize = 0x4000_1d64;
-        const ETS_HMAC_CALCULATE_MESSAGE: usize = 0x4000_1d70;
+        #[cfg(feature = "chip-s3")]
+        const ROM: [usize; 3] = [0x4000_1d58, 0x4000_1d64, 0x4000_1d70];
+        // esp32c3.rom.ld
+        #[cfg(feature = "chip-c3")]
+        const ROM: [usize; 3] = [0x4000_0668, 0x4000_066c, 0x4000_0670];
+        let [ets_hmac_enable, ets_hmac_disable, ets_hmac_calculate_message] = ROM;
         // ets_efuse_block_t: ETS_EFUSE_BLOCK_KEY0 is 4.
         const BLOCK_KEY0: u32 = 4;
         if block > 5 {
@@ -258,9 +269,9 @@ mod s3 {
         let mut out = [0u8; 32];
         enable();
         let status = unsafe {
-            let rom_enable: Plain = core::mem::transmute(ETS_HMAC_ENABLE);
-            let rom_disable: Plain = core::mem::transmute(ETS_HMAC_DISABLE);
-            let calculate: Calculate = core::mem::transmute(ETS_HMAC_CALCULATE_MESSAGE);
+            let rom_enable: Plain = core::mem::transmute(ets_hmac_enable);
+            let rom_disable: Plain = core::mem::transmute(ets_hmac_disable);
+            let calculate: Calculate = core::mem::transmute(ets_hmac_calculate_message);
             rom_enable();
             let status = calculate(BLOCK_KEY0 + u32::from(block), message.as_ptr(), message.len(), out.as_mut_ptr());
             rom_disable();

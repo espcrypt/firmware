@@ -46,7 +46,28 @@ unsafe fn finish(midstate: &State, block: &[u32]) -> State {
     }
 }
 
-pub async fn derive_key(pin: &[u8], salt: &[u8; 16], rounds: u32) -> Option<[u8; 32]> {
+/// What the last key derivation used, for `status`: 0 none yet, 1 and 2 the
+/// SHA accelerator (`Blocks::Tail`, `Blocks::Full`), 3 software.
+pub static KDF_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub fn kdf_name() -> &'static str {
+    match KDF_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => "none yet",
+        1 | 2 => "hardware",
+        _ => "software",
+    }
+}
+
+/// How the message block is written in every round: `Tail` writes the padding
+/// once and counts on the chip keeping it, `Full` writes it every time. The
+/// caller compares a short run with software first and takes what is right.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Blocks {
+    Tail,
+    Full,
+}
+
+pub async fn derive_key(pin: &[u8], salt: &[u8; 16], rounds: u32, blocks: Blocks) -> Option<[u8; 32]> {
     if pin.len() > 64 {
         return None;
     }
@@ -82,7 +103,13 @@ pub async fn derive_key(pin: &[u8], salt: &[u8; 16], rounds: u32) -> Option<[u8;
             MODE.write_volatile(SHA256);
             write(MESSAGE, &block);
             for _ in 0..chunk {
+                if blocks == Blocks::Full {
+                    write(MESSAGE.add(8), &block[8..]);
+                }
                 let digest = finish(&inner, &u);
+                if blocks == Blocks::Full {
+                    write(MESSAGE.add(8), &block[8..]);
+                }
                 u = finish(&outer, &digest);
                 for (total, word) in result.iter_mut().zip(u) {
                     *total ^= word;

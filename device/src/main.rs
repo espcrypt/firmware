@@ -264,6 +264,8 @@ async fn main(spawner: Spawner) {
     rsa_hw::install(peripherals.RSA);
     // Before anything else uses SHA: the HMAC peripheral computes with it.
     let chip_key = devkey::derive();
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+    devkey::enable_sha();
     let timers = TimerGroup::new(peripherals.TIMG0);
 
     #[cfg(feature = "chip-s2")]

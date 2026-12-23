@@ -1,5 +1,5 @@
-//! Hardening an ESP32-S3 from the running firmware, in two steps. Each one
-//! is permanent and runs only when every check passes:
+//! Hardening an ESP32-S3 or ESP32-C3 from the running firmware, in two steps.
+//! Each one is permanent and runs only when every check passes:
 //!
 //! 1. Chip key: a random secret is burned into eFuse KEY1 with purpose
 //!    HMAC_UP, read- and write-protected, the same way `espefuse burn-key`
@@ -12,7 +12,7 @@
 //! Nothing here turns off download mode or USB, so a board can always be
 //! reached with esptool (in secure download mode once secure boot is on).
 
-#![cfg_attr(not(feature = "chip-s3"), allow(dead_code))]
+#![cfg_attr(not(any(feature = "chip-s3", feature = "chip-c3")), allow(dead_code))]
 
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -53,11 +53,12 @@ const CHIP_KEY_BLOCK: u8 = 1;
 /// WR_DIS bits the chip key sets: KEY_PURPOSE_1 (bit 9) and BLOCK_KEY1 (bit 24).
 const CHIP_KEY_WR_DIS: u32 = (1 << 9) | (1 << 24);
 /// WR_DIS bits the secure boot bootloader needs to be free: the fuses it burns
-/// for secure download mode (bit 2) and the secure boot flags themselves
-/// (SECURE_BOOT_EN bit 15, AGGRESSIVE_REVOKE bit 16), and SPI_BOOT_CRYPT_CNT
-/// (bit 4). Other protections, such as the ones Espressif sets on new chips for
-/// the MAC address and calibration data, do not matter.
-const SECURE_BOOT_NEEDS_FREE: u32 = (1 << 2) | (1 << 4) | (1 << 15) | (1 << 16);
+/// against JTAG (bit 2), for secure download mode (bit 18) and the secure boot
+/// flags themselves (SECURE_BOOT_EN bit 15, AGGRESSIVE_REVOKE bit 16), and
+/// SPI_BOOT_CRYPT_CNT (bit 4). The same bits on the S3 and the C3. Other
+/// protections, such as the ones Espressif sets on new chips for the MAC
+/// address and calibration data, do not matter.
+const SECURE_BOOT_NEEDS_FREE: u32 = (1 << 2) | (1 << 4) | (1 << 15) | (1 << 16) | (1 << 18);
 
 /// What the app shows before it offers a step, and why a step is refused.
 pub struct Readiness {
@@ -69,7 +70,7 @@ pub struct Readiness {
 /// Checks for step 1, the chip key. `storage_ready`: the firmware's storage
 /// opened, so it can seal its secrets after the restart.
 pub fn chip_key_blockers(storage_ready: bool) -> Result<(), &'static str> {
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         use efuse::*;
         if !over_usb() {
@@ -92,17 +93,17 @@ pub fn chip_key_blockers(storage_ready: bool) -> Result<(), &'static str> {
         }
         Ok(())
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         let _ = storage_ready;
-        Err("only an ESP32-S3 can have a chip key")
+        Err("this chip cannot have a chip key")
     }
 }
 
 /// Checks for step 2, before any bootloader is looked at. `chip_key_on`: the
 /// chip key works and every secret is sealed with it.
 pub fn secure_boot_blockers(chip_key_on: bool, ota_active: bool) -> Result<(), &'static str> {
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         use efuse::*;
         let fuses = crate::devkey::fuses();
@@ -111,6 +112,10 @@ pub fn secure_boot_blockers(chip_key_on: bool, ota_active: bool) -> Result<(), &
         }
         if fuses.secure_boot {
             return Err("secure boot is already on");
+        }
+        #[cfg(feature = "chip-c3")]
+        if chip_revision() < 3 {
+            return Err("this ESP32-C3 is older than revision 0.3 and has no secure boot for these keys");
         }
         if !chip_key_on
             || crate::devkey::key_block() != Some(CHIP_KEY_BLOCK)
@@ -145,20 +150,31 @@ pub fn secure_boot_blockers(chip_key_on: bool, ota_active: bool) -> Result<(), &
         selected_app_signed()?;
         Ok(())
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         let _ = (chip_key_on, ota_active);
-        Err("secure boot is only offered for the ESP32-S3")
+        Err("secure boot is not offered for this chip")
     }
+}
+
+/// Chip revision as major * 100 + minor, like ESP-IDF counts it. The secure
+/// boot bootloader does not start on an ESP32-C3 before 0.3.
+#[cfg(feature = "chip-c3")]
+fn chip_revision() -> u32 {
+    use esp_hal::efuse::{Efuse, WAFER_VERSION_MAJOR, WAFER_VERSION_MINOR_HI, WAFER_VERSION_MINOR_LO};
+    let major = Efuse::read_field_le::<u8>(WAFER_VERSION_MAJOR) & 0x3;
+    let high = Efuse::read_field_le::<u8>(WAFER_VERSION_MINOR_HI) & 0x1;
+    let low = Efuse::read_field_le::<u8>(WAFER_VERSION_MINOR_LO) & 0x7;
+    u32::from(major) * 100 + u32::from(high << 3 | low)
 }
 
 /// The WR_DIS register, for diagnosis (0 on chips without these eFuses).
 pub fn wr_dis_value() -> u32 {
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         efuse::wr_dis()
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         0
     }
@@ -166,7 +182,7 @@ pub fn wr_dis_value() -> u32 {
 
 pub fn readiness(storage_ready: bool, chip_key_on: bool, ota_active: bool) -> Readiness {
     Readiness {
-        supported: cfg!(feature = "chip-s3"),
+        supported: cfg!(any(feature = "chip-s3", feature = "chip-c3")),
         chip_key_ready: chip_key_blockers(storage_ready),
         secure_boot_ready: secure_boot_blockers(chip_key_on, ota_active),
     }
@@ -176,7 +192,7 @@ pub fn readiness(storage_ready: bool, chip_key_on: bool, ota_active: bool) -> Re
 /// mixed with more before use and wiped afterwards. Call only after
 /// `chip_key_blockers` passed and the owner pressed BOOT.
 pub fn burn_chip_key(random: &mut dyn FnMut(&mut [u8])) -> Result<(), &'static str> {
-    #[cfg(feature = "chip-s3")]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     {
         use efuse::*;
         use zeroize::Zeroize;
@@ -229,10 +245,10 @@ pub fn burn_chip_key(random: &mut dyn FnMut(&mut [u8])) -> Result<(), &'static s
             crate::devkey::DeviceKey::Absent => Err("the chip does not see its key"),
         }
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
     {
         let _ = random;
-        Err("only an ESP32-S3 can have a chip key")
+        Err("this chip cannot have a chip key")
     }
 }
 
@@ -246,9 +262,10 @@ pub fn check_bootloader(image: &[u8]) -> Result<(), &'static str> {
     if image[0] != 0xe9 {
         return Err("this is not a bootloader image");
     }
-    // Extended header: chip id at 12..14, ESP32-S3 is 9.
-    if u16::from_le_bytes([image[12], image[13]]) != 9 {
-        return Err("this bootloader is not for the ESP32-S3");
+    // Extended header: chip id at 12..14, ESP32-S3 is 9, ESP32-C3 is 5.
+    let chip_id = if cfg!(feature = "chip-c3") { 5 } else { 9 };
+    if u16::from_le_bytes([image[12], image[13]]) != chip_id {
+        return Err("this bootloader is for another chip");
     }
     let mut current = [0u8; 4];
     read_flash(0, &mut current)?;
@@ -281,7 +298,8 @@ pub fn check_bootloader(image: &[u8]) -> Result<(), &'static str> {
 /// writes again; if that fails too it puts the old bootloader back.
 pub fn write_bootloader(image: &[u8]) -> Result<(), &'static str> {
     let mut old = Vec::new();
-    old.try_reserve_exact(image.len()).map_err(|_| "not enough memory")?;
+    old.try_reserve_exact(image.len())
+        .map_err(|_| "not enough memory; turn Wi-Fi off on the board, restart it and try again")?;
     old.resize(image.len(), 0);
     read_flash(0, &mut old)?;
     if old == image {
@@ -360,7 +378,7 @@ fn image_end_with(mut read: impl FnMut(usize, &mut [u8]) -> Result<(), ()>) -> R
 
 /// The app the bootloader starts next must be signed with the release key:
 /// once secure boot is on, nothing else starts.
-#[cfg(feature = "chip-s3")]
+#[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 fn selected_app_signed() -> Result<(), &'static str> {
     use esp_bootloader_esp_idf::{
         ota_updater::OtaUpdater,
@@ -414,13 +432,17 @@ fn selected_app_signed() -> Result<(), &'static str> {
         .map_err(|_| "the app that starts is not signed with the espcrypt release key; update the firmware first")
 }
 
-/// Raw eFuse access for the ESP32-S3, after ESP-IDF 5.4's efuse_hal and
-/// esp_efuse_utility (register addresses from soc/efuse_reg.h).
-#[cfg(feature = "chip-s3")]
+/// Raw eFuse access for the ESP32-S3 and ESP32-C3, after ESP-IDF 5.4's
+/// efuse_hal and esp_efuse_utility (register addresses from soc/efuse_reg.h).
+/// Block 0 has the same layout on both for every field used here.
+#[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 mod efuse {
     use core::ptr::{read_volatile, write_volatile};
 
+    #[cfg(feature = "chip-s3")]
     const BASE: usize = 0x6000_7000;
+    #[cfg(feature = "chip-c3")]
+    const BASE: usize = 0x6000_8800;
     const PGM_DATA0: usize = BASE + 0x000;
     const PGM_CHECK_VALUE0: usize = BASE + 0x020;
     const RD_WR_DIS: usize = BASE + 0x02c;
@@ -431,8 +453,8 @@ mod efuse {
     const CONF: usize = BASE + 0x1cc;
     const CMD: usize = BASE + 0x1d4;
     const DAC_CONF: usize = BASE + 0x1e8;
-    const WR_TIM_CONF1: usize = BASE + 0x1f4;
-    const WR_TIM_CONF2: usize = BASE + 0x1f8;
+    const WR_TIM_CONF1: usize = BASE + if cfg!(feature = "chip-c3") { 0x1f0 } else { 0x1f4 };
+    const WR_TIM_CONF2: usize = BASE + if cfg!(feature = "chip-c3") { 0x1f4 } else { 0x1f8 };
 
     const WRITE_OP_CODE: u32 = 0x5a5a;
     const READ_OP_CODE: u32 = 0x5aa5;
@@ -475,6 +497,17 @@ mod efuse {
     }
 
     /// RS error count or failure for key block `key` (eFuse block 4 + key).
+    #[cfg(feature = "chip-c3")]
+    fn key_rs_error(key: u8) -> bool {
+        // Only on the C3 the fail bit of a block sits one place further than
+        // its error count (efuse_hal_is_coding_error_in_block).
+        let block = 4 + key as usize;
+        let nibble = |index: usize| reg(RD_RS_ERR0 + 4 * (index / 8)) >> (4 * (index % 8));
+        nibble(block) & 0x8 != 0 || nibble(block - 1) & 0x7 != 0
+    }
+
+    /// RS error count or failure for key block `key` (eFuse block 4 + key).
+    #[cfg(feature = "chip-s3")]
     fn key_rs_error(key: u8) -> bool {
         let index = 3 + key as usize; // block number minus one
         let word = reg(RD_RS_ERR0 + 4 * (index / 8));
@@ -501,7 +534,7 @@ mod efuse {
     }
 
     fn set_timing() {
-        // efuse_hal_set_timing for the ESP32-S3: fixed values.
+        // efuse_hal_set_timing: the same fixed values on both chips.
         let dac = reg(DAC_CONF) & !(0xff | (0xff << 9));
         set(DAC_CONF, dac | 0x28 | (0xff << 9));
         let on = reg(WR_TIM_CONF1) & !(0xffff << 8);
@@ -559,7 +592,8 @@ mod efuse {
     /// Reed-Solomon check bytes for a 32-byte key block, by the ROM.
     fn rs_calculate(words: &[u32; 8]) -> [u32; 3] {
         type Calculate = unsafe extern "C" fn(*const u8, *mut u8);
-        const ETS_EFUSE_RS_CALCULATE: usize = 0x4000_1ef0; // esp32s3.rom.ld
+        // esp32s3.rom.ld, esp32c3.rom.ld
+        const ETS_EFUSE_RS_CALCULATE: usize = if cfg!(feature = "chip-c3") { 0x4000_06f0 } else { 0x4000_1ef0 };
         let mut rs = [0u32; 3];
         unsafe {
             let calculate: Calculate = core::mem::transmute(ETS_EFUSE_RS_CALCULATE);

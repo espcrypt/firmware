@@ -14,7 +14,7 @@ TARGETS = ("esp32c3", "esp32c6", "esp32s3")
 # Chips that also get a bootloader with secure boot v2. It is a separate
 # release file, never part of a factory image: on its first start it burns
 # the signing key's digest into eFuses and turns secure boot on for good.
-SECURE_TARGETS = ("esp32s3",)
+SECURE_TARGETS = ("esp32c3", "esp32s3")
 APP_OFFSET = tomllib.loads((ROOT.parent / "config" / "firmware.toml").read_text())["layout"]["app_offset"]
 PARTITION_OFFSET = 0x8000
 
@@ -73,6 +73,10 @@ def main() -> None:
                      "CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y", "CONFIG_SECURE_ENABLE_SECURE_ROM_DL_MODE=y"):
             if line not in config.splitlines():
                 raise SystemExit(f"{target} secure bootloader config lacks {line}")
+        # Secure boot v2 with RSA needs revision 0.3 of the ESP32-C3; the
+        # firmware refuses older chips before it writes this bootloader.
+        if target == "esp32c3" and "CONFIG_ESP32C3_REV_MIN_FULL=3" not in config.splitlines():
+            raise SystemExit("esp32c3 secure bootloader must be for chip revision 0.3 and up")
         for line in ("CONFIG_SECURE_BOOT_ALLOW_JTAG=y", "CONFIG_SECURE_BOOT_V2_ALLOW_EFUSE_RD_DIS=y",
                      "CONFIG_SECURE_FLASH_ENC_ENABLED=y", "CONFIG_SECURE_DISABLE_ROM_DL_MODE=y",
                      "CONFIG_SECURE_BOOT_ENABLE_AGGRESSIVE_KEY_REVOKE=y"):

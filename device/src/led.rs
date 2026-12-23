@@ -76,6 +76,12 @@ pub fn rgb_present() -> bool {
     RGB_PRESENT.load(Ordering::Relaxed)
 }
 
+/// A single one-colour LED instead of an RGB one: a level of 0 keeps it off
+/// in that state, any other level lets it blink.
+pub fn single_present() -> bool {
+    led_config::ENABLED && !cfg!(feature = "chip-s2") && !rgb_present()
+}
+
 pub fn set_state(state: u8) {
     STATE.store(state, Ordering::Relaxed);
 }
@@ -155,7 +161,7 @@ async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut ms = 0u32;
     let mut wink_ticks = 0u8;
     loop {
-        let (config, _) = action();
+        let (config, slot) = action();
         let requested = WINK_TICKS.load(Ordering::Relaxed);
         if requested > 0 {
             WINK_TICKS.store(0, Ordering::Relaxed);
@@ -166,7 +172,7 @@ async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
             wink_ticks -= 1;
             pulse
         } else {
-            digital_on(config.pattern, ms)
+            LEVELS[slot].load(Ordering::Relaxed) > 0 && digital_on(config.pattern, ms)
         };
         if on {
             led.set_low();
@@ -279,7 +285,7 @@ async fn run_single_active_high<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
     let mut ms = 0u32;
     let mut wink_ticks = 0u8;
     loop {
-        let (config, _) = action();
+        let (config, slot) = action();
         let requested = WINK_TICKS.load(Ordering::Relaxed);
         if requested > 0 {
             WINK_TICKS.store(0, Ordering::Relaxed);
@@ -290,7 +296,7 @@ async fn run_single_active_high<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
             wink_ticks -= 1;
             pulse
         } else {
-            digital_on(config.pattern, ms)
+            LEVELS[slot].load(Ordering::Relaxed) > 0 && digital_on(config.pattern, ms)
         };
         if on {
             led.set_high();

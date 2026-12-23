@@ -157,12 +157,25 @@ pub struct PersistentStore<T: Platform> {
 impl<T: Platform> VaultStorage for PersistentStore<T> {
     #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     async fn accelerated_key(&mut self, pin: &[u8], salt: &[u8; 16]) -> Option<[u8; 32]> {
+        use crate::sha_hw::{Blocks, KDF_MODE, derive_key};
+        use core::sync::atomic::Ordering;
+        use zeroize::Zeroize;
         const TRIAL_ROUNDS: u32 = 200;
-        let trial = crate::sha_hw::derive_key(pin, salt, TRIAL_ROUNDS).await?;
-        if trial != espcrypt_vault_core::derive_key_rounds_async(pin, salt, TRIAL_ROUNDS).await {
-            return None;
+        let mut expected = espcrypt_vault_core::derive_key_rounds_async(pin, salt, TRIAL_ROUNDS).await;
+        let mut found = None;
+        for (blocks, mode) in [(Blocks::Tail, 1), (Blocks::Full, 2)] {
+            let mut trial = derive_key(pin, salt, TRIAL_ROUNDS, blocks).await;
+            let same = trial == Some(expected);
+            trial.zeroize();
+            if same {
+                found = Some((blocks, mode));
+                break;
+            }
         }
-        crate::sha_hw::derive_key(pin, salt, espcrypt_vault_core::PBKDF2_ROUNDS).await
+        expected.zeroize();
+        KDF_MODE.store(found.map_or(3, |(_, mode)| mode), Ordering::Relaxed);
+        let (blocks, _) = found?;
+        derive_key(pin, salt, espcrypt_vault_core::PBKDF2_ROUNDS, blocks).await
     }
 
     fn sealed(&mut self) -> Result<Option<alloc::vec::Vec<u8>>, StoreError> {

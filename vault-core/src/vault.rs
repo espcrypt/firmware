@@ -67,6 +67,21 @@ impl From<ContainerError> for VaultError {
     }
 }
 
+/// The key for data that is written now. There is nothing to check it against
+/// yet, and a wrong key would lose the data: the accelerator has to give the
+/// same key twice, otherwise software makes it.
+async fn new_key<S: VaultStorage>(store: &mut S, pin: &[u8], salt: &[u8; SALT_BYTES]) -> [u8; 32] {
+    let mut first = store.accelerated_key(pin, salt).await;
+    let mut second = if first.is_some() { store.accelerated_key(pin, salt).await } else { None };
+    let key = if first == second { first } else { None };
+    first.zeroize();
+    second.zeroize();
+    match key {
+        Some(key) => key,
+        None => derive_key_async(pin, salt).await,
+    }
+}
+
 async fn unlock_key<S: VaultStorage>(
     store: &mut S,
     blob: &[u8],
@@ -376,7 +391,7 @@ impl Vault {
         let mut nonce = [0u8; NONCE_BYTES];
         rng.fill_random(&mut salt);
         rng.fill_random(&mut nonce);
-        let mut key = derive_key_async(pin, &salt).await;
+        let mut key = new_key(store, pin, &salt).await;
         let blob = match seal_container(&salt, &nonce, plaintext, &key) {
             Ok(blob) => blob,
             Err(error) => {
