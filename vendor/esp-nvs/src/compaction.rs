@@ -2,6 +2,7 @@
 //!
 //! This module contains defragmentation, cleanup, and page reclamation logic.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -14,6 +15,7 @@ use defmt::{
 use crate::blob::{
     BlobIndex,
     BlobIndexEntryBlobIndexData,
+    BlobIndexValue,
     BlobObservedData,
 };
 use crate::error::Error;
@@ -50,45 +52,9 @@ impl<T> Nvs<T>
 where
     T: Platform,
 {
-    pub(crate) fn cleanup_dirty_blobs(&mut self, blob_index: BlobIndex) -> Result<(), Error> {
+    pub(crate) fn cleanup_dirty_blobs(&mut self, mut blob_index: BlobIndex) -> Result<(), Error> {
         #[cfg(feature = "defmt")]
         trace!("cleanup_dirty_blobs");
-
-        // Blob indices whose chunks add up, by (namespace, key), with the version they belong to.
-        let mut consistent =
-            BTreeMap::<(NamespaceIndex, Key), Vec<(VersionOffset, BlobIndexEntryBlobIndexData)>>::new();
-
-        for ((namespace_index, chunk_start, key), (index, observed)) in blob_index {
-            let Some(index) = index else {
-                // Orphaned blob data (chunks without an index) can occur when:
-                // 1. Writing the blob index failed after data chunks were written
-                // 2. The index was deleted but data deletion failed
-                #[cfg(feature = "debug-logs")]
-                println!(
-                    "internal: load_sectors: found orphaned blob data. key: '{}', chunk_start: {}",
-                    slice_with_nullbytes_to_str(&key.0),
-                    chunk_start.clone() as u8
-                );
-                self.delete_blob_data(namespace_index.0, &key, chunk_start)?;
-                continue;
-            };
-
-            let BlobObservedData { chunk_count, data_size } = observed;
-            if index.chunk_count as u32 != chunk_count || index.size as u64 != data_size {
-                #[cfg(feature = "debug-logs")]
-                println!(
-                    "internal: load_sectors: blob index data doesn't match observed data {index:?} (expected: chunk_count={}, data_size={}, got: chunk_count={}, data_size={})",
-                    index.chunk_count, index.size, chunk_count, data_size
-                );
-                self.erase_blob_version(namespace_index, &key, chunk_start, &index)?;
-                continue;
-            }
-
-            consistent
-                .entry((namespace_index, key))
-                .or_default()
-                .push((chunk_start, index));
-        }
 
         // Both versions of a blob survive a power loss between writing the new one and erasing the
         // old one. Keep the newer, by page sequence first, then by position on the same page.
@@ -96,23 +62,61 @@ where
         // The one to go is erased where it was found. Deleting "the" blob index of the key instead
         // takes whichever one `load_item` comes across first, which follows the order of the pages
         // in flash rather than their age, and so could just as well throw away the newer version.
-        for ((namespace_index, key), mut versions) in consistent {
-            if versions.len() < 2 {
-                continue;
-            }
-            versions.sort_by_key(|(_, index)| (index.page_sequence, index.item_index));
-            let newest = versions.len() - 1;
-            for (chunk_start, index) in versions.into_iter().take(newest) {
+        //
+        // The versions are taken out of the map in pairs, first V0 and then V1, rather than put in
+        // a second map: this is where starting up needs the most memory.
+        while let Some(((namespace_index, chunk_start, key), found)) = blob_index.pop_first() {
+            let other = match chunk_start {
+                VersionOffset::V0 => blob_index.remove(&(namespace_index, VersionOffset::V1, key)),
+                VersionOffset::V1 => None,
+            };
+            let first = self.settle_blob(namespace_index, &key, chunk_start, found)?;
+            let second = match other {
+                Some(found) => self.settle_blob(namespace_index, &key, VersionOffset::V1, found)?,
+                None => None,
+            };
+            if let (Some(first), Some(second)) = (first, second) {
                 #[cfg(feature = "debug-logs")]
-                println!(
-                    "internal: load_sectors: found two blob indices for the same key, deleting the older one (seq: {})",
-                    index.page_sequence
-                );
-                self.erase_blob_version(namespace_index, &key, chunk_start, &index)?;
+                println!("internal: load_sectors: found two blob indices for the same key, deleting the older one");
+                if (first.page_sequence, first.item_index) < (second.page_sequence, second.item_index) {
+                    self.erase_blob_version(namespace_index, &key, VersionOffset::V0, &first)?;
+                } else {
+                    self.erase_blob_version(namespace_index, &key, VersionOffset::V1, &second)?;
+                }
             }
         }
 
         Ok(())
+    }
+
+    /// The index of a blob version whose chunks add up; one whose chunks do not is erased.
+    fn settle_blob(
+        &mut self,
+        namespace_index: NamespaceIndex,
+        key: &Key,
+        chunk_start: VersionOffset,
+        (index, observed): BlobIndexValue,
+    ) -> Result<Option<BlobIndexEntryBlobIndexData>, Error> {
+        let Some(index) = index else {
+            // Orphaned blob data (chunks without an index) can occur when:
+            // 1. Writing the blob index failed after data chunks were written
+            // 2. The index was deleted but data deletion failed
+            self.delete_blob_data(namespace_index.0, key, chunk_start)?;
+            return Ok(None);
+        };
+
+        let BlobObservedData { chunk_count, data_size } = observed;
+        if index.chunk_count as u32 != chunk_count || index.size as u64 != data_size {
+            #[cfg(feature = "debug-logs")]
+            println!(
+                "internal: load_sectors: blob index data doesn't match observed data {index:?} (expected: chunk_count={}, data_size={}, got: chunk_count={}, data_size={})",
+                index.chunk_count, index.size, chunk_count, data_size
+            );
+            self.erase_blob_version(namespace_index, key, chunk_start, &index)?;
+            return Ok(None);
+        }
+
+        Ok(Some(index))
     }
 
     /// Erases the blob index at the location given by `index`, and the chunks of its version.
@@ -237,7 +241,7 @@ where
             return Ok(true);
         }
 
-        let Some(mut target) = self.free_pages.pop().map(FreePage::page) else {
+        let Some(mut target) = self.take_free_page() else {
             // Nowhere to copy to. The source still holds all of its items, so it simply stays, as
             // the full page it was before the defragmentation started; the next one reclaims it.
             let mut source_page = source_page;
@@ -249,7 +253,7 @@ where
             self.hal
                 .erase(target.address as _, (target.address + FLASH_SECTOR_SIZE) as _)
                 .map_err(|_| Error::FlashError)?;
-            target = ThinPage::uninitialized(target.address);
+            target = Box::new(ThinPage::uninitialized(target.address));
         }
         // The source is out of `self.pages` but its sequence counts all the same.
         let next_sequence = self
@@ -523,8 +527,66 @@ where
         (used, all.saturating_sub(used))
     }
 
+    /// A free page: the first after the one that was taken last, so that all sectors get their turn.
+    pub(crate) fn take_free_page(&mut self) -> Option<Box<ThinPage>> {
+        let last = self
+            .pages
+            .iter()
+            .max_by_key(|page| page.header.sequence)
+            .map_or(0, |page| page.address as u32);
+        let next = self
+            .free_pages
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, page)| page.address.wrapping_sub(last))
+            .map(|(idx, _)| idx)?;
+        Some(Box::new(self.free_pages.swap_remove(next).page()))
+    }
+
+    /// Gives back pages of old values while there is still room. Waiting until every page is taken
+    /// kept all pages of a large partition in memory, whatever little was stored on them.
+    ///
+    /// Runs where `defragment` does: when no page is `Active` and a free page is there to copy to.
+    /// A page that is copied is at least half empty, so the copy always takes something new.
+    pub(crate) fn tidy(&mut self) -> Result<(), Error> {
+        const SPARE_PAGES: u32 = 8;
+        for _ in 0..2 {
+            let empty = self
+                .pages
+                .iter()
+                .position(|page| page.header.state == ThinPageState::Full && page.used_entry_count == 0);
+            let Some(empty) = empty else { break };
+            let page = self.pages.swap_remove(empty);
+            self.erase_page(page)?;
+        }
+
+        let used: u32 = self.pages.iter().map(|page| u32::from(page.used_entry_count)).sum();
+        let all = self.pages.len() as u32 * ENTRIES_PER_PAGE as u32;
+        if all <= used * 2 + SPARE_PAGES * ENTRIES_PER_PAGE as u32 {
+            return Ok(());
+        }
+        let emptiest = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.header.state == ThinPageState::Full)
+            .min_by_key(|(_, page)| page.used_entry_count)
+            .filter(|(_, page)| usize::from(page.used_entry_count) * 2 <= ENTRIES_PER_PAGE)
+            .map(|(idx, _)| idx);
+        let Some(emptiest) = emptiest else {
+            return Ok(());
+        };
+        let next_sequence = self.get_next_sequence();
+        let page = self.pages.swap_remove(emptiest);
+        if let Err(e) = self.free_page(&page, next_sequence) {
+            self.pages.insert(0, page);
+            return Err(e);
+        }
+        self.erase_page(page)
+    }
+
     /// Quickly reclaim a page that has no valid entries
-    pub(crate) fn erase_page(&mut self, page: ThinPage) -> Result<(), Error> {
+    pub(crate) fn erase_page(&mut self, page: Box<ThinPage>) -> Result<(), Error> {
         #[cfg(feature = "defmt")]
         trace!("erase_page");
 
@@ -555,7 +617,7 @@ where
         write_aligned(&mut self.hal, source.address as u32, &raw).map_err(|_| Error::FlashError)?;
 
         // When free_page is called, we should always we have on page in reserve.
-        let mut target = self.free_pages.pop().ok_or(Error::FlashFull)?.page();
+        let mut target = self.take_free_page().ok_or(Error::FlashFull)?;
         if target.header.state != ThinPageState::Uninitialized {
             self.hal
                 .erase(target.address as _, (target.address + FLASH_SECTOR_SIZE) as _)
@@ -581,7 +643,7 @@ where
     /// An entry that does not read back as an item, or whose span does not fit the page, is not
     /// copied. It is not anything a read could return, and failing the copy over it would fail
     /// every defragmentation of this page from now on.
-    pub(crate) fn copy_items(&mut self, source: &ThinPage, mut target: ThinPage) -> Result<(), Error> {
+    pub(crate) fn copy_items(&mut self, source: &ThinPage, mut target: Box<ThinPage>) -> Result<(), Error> {
         #[cfg(feature = "defmt")]
         trace!("copy_items");
 

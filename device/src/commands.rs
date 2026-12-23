@@ -124,8 +124,8 @@ const LOCK_RETRY_MILLIS: u64 = 5;
 const NO_PASSPHRASE: &[u8] = b"espvault:no-passphrase:v1";
 const NO_PASSPHRASE_FLAG: &str = "nopass";
 const SKIP_CONFIRM_FLAG: &str = "noconfirm";
-/// Entries in the encrypted storage; their ids go up to 255.
-const MAX_OBJECTS: usize = 250;
+/// Memory that has to stay free next to the list of items.
+const FREE_MEMORY: usize = 28 * 1024;
 /// A list longer than this goes in parts: a reply is 12 KB at most.
 const LIST_BYTES: usize = 11_000;
 const ALL: &[u8] = &[KIND_FILE, KIND_SSH, KIND_KEY, KIND_TOTP];
@@ -2360,15 +2360,32 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         self.vault.items().position(|(found, kind)| found == id && kinds.contains(&kind))
     }
 
-    /// An id for a new entry; None when all places are in use.
-    fn free_object_id(&self) -> Option<u64> {
-        let mut used = [false; 256];
+    /// An id for a new entry. After 255 come the multiples of 256: apps up to
+    /// 0.0.104 keep the last byte of an id only. That is 0 for these, which no
+    /// item has, so such an app never takes one item for another.
+    fn free_object_id(&self) -> Result<u64, &'static str> {
+        const PLACES: usize = 256 + espcrypt_vault_core::MAX_ITEMS;
+        let limit = crate::storage::item_limit();
+        if self.vault.count() >= limit {
+            return Err(PLACES_FULL);
+        }
+        // Saving takes the memory of the list once more.
+        if esp_alloc::HEAP.free() < self.vault.count() * espcrypt_vault_core::ENTRY_BYTES + FREE_MEMORY {
+            return Err("not enough free memory for more items");
+        }
+        let id_of = |place: usize| if place < 256 { place } else { (place - 255) * 256 };
+        let mut used = [0u32; PLACES.div_ceil(32)];
         for (id, _) in self.vault.items() {
-            if let Some(used) = used.get_mut(id as usize) {
-                *used = true;
+            let id = id as usize;
+            let place = if id < 256 { id } else if id % 256 == 0 { id / 256 + 255 } else { continue };
+            if let Some(bits) = used.get_mut(place / 32) {
+                *bits |= 1 << (place % 32);
             }
         }
-        (self.vault.count() < MAX_OBJECTS).then(|| (1..=255u64).find(|id| !used[*id as usize])).flatten()
+        (1..PLACES)
+            .find(|place| used[place / 32] & (1 << (place % 32)) == 0)
+            .map(|place| id_of(place) as u64)
+            .ok_or(PLACES_FULL)
     }
 
     /// Changes one item and saves it.
@@ -2510,7 +2527,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "partitionBytes": crate::storage::nvs_size(),
             "containerBytes": container_bytes,
             "maxContainerBytes": crate::storage::container_limit(),
-            "maxObjects": MAX_OBJECTS,
+            "maxObjects": crate::storage::item_limit(),
             "maxObjectBytes": 4096,
             "objects": self.vault.count(),
             // Flash wear: pages taken into use since the storage was made, and
@@ -2679,8 +2696,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
-        let Some(id) = self.free_object_id() else {
-            return (false, Some(PLACES_FULL), Value::Null);
+        let id = match self.free_object_id() {
+            Ok(id) => id,
+            Err(error) => return (false, Some(error), Value::Null),
         };
         let label = label.unwrap_or("");
         let encoded = data.unwrap_or("");
@@ -2896,8 +2914,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.vault.is_unlocked() {
             return LOCKED;
         }
-        let Some(id) = self.free_object_id() else {
-            return (false, Some(PLACES_FULL), Value::Null);
+        let id = match self.free_object_id() {
+            Ok(id) => id,
+            Err(error) => return (false, Some(error), Value::Null),
         };
         let public_b64 = STANDARD.encode(&key.public_der);
         let mut private_b64 = key.private_der.as_ref().map(|der| STANDARD.encode(der)).unwrap_or_default();
@@ -3130,8 +3149,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
-        let Some(id) = self.free_object_id() else {
-            return (false, Some(PLACES_FULL), Value::Null);
+        let id = match self.free_object_id() {
+            Ok(id) => id,
+            Err(error) => return (false, Some(error), Value::Null),
         };
         let label = label.unwrap_or("");
         if label.is_empty() {

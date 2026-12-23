@@ -3,9 +3,9 @@
 //! This module contains the [`Nvs`] struct which provides the high-level
 //! interface for reading and writing values to NVS flash storage.
 
+use alloc::boxed::Box;
 use alloc::collections::{
     BTreeMap,
-    BinaryHeap,
 };
 use alloc::vec::Vec;
 
@@ -45,8 +45,9 @@ pub struct Nvs<T: Platform> {
 
     // set after calling self.load_sectors
     pub(crate) namespaces: BTreeMap<Key, u8>,
-    pub(crate) free_pages: BinaryHeap<FreePage>,
-    pub(crate) pages: Vec<ThinPage>,
+    pub(crate) free_pages: Vec<FreePage>,
+    /// Boxed: in one piece the list took a large block, and twice that whenever it grew.
+    pub(crate) pages: Vec<Box<ThinPage>>,
     /// Legacy single-page blobs the scan came across, as (namespace index, key), for
     /// `migrate_legacy_blobs`.
     pub(crate) legacy_blobs: Vec<(u8, Key)>,
@@ -295,7 +296,7 @@ impl<T: Platform> Nvs<T> {
 
         let free_pages: Vec<ThinPage> = self.free_pages.iter().map(|page| page.page()).collect();
         let mut all_pages: Vec<&ThinPage> = Vec::with_capacity(self.sectors as _);
-        all_pages.extend(self.pages.iter());
+        all_pages.extend(self.pages.iter().map(|page| &**page));
         all_pages.extend(free_pages.iter());
         // sorted for stable output as this is also used in tests
         all_pages.sort_by_key(|page| page.address);
@@ -356,12 +357,12 @@ impl<T: Platform> Nvs<T> {
 
 /// Iterator over items across all loaded pages.
 struct IterLoadedItems<'a, T: Platform> {
-    pages: &'a [ThinPage],
+    pages: &'a [Box<ThinPage>],
     current: Option<IterPageItems<'a, T>>,
 }
 
 impl<'a, T: Platform> IterLoadedItems<'a, T> {
-    fn new(mut pages: &'a [ThinPage], hal: &'a mut T) -> Self {
+    fn new(mut pages: &'a [Box<ThinPage>], hal: &'a mut T) -> Self {
         let first = pages.split_off_first();
 
         Self {
@@ -397,7 +398,7 @@ struct IterKeys<'a, T: Platform> {
 }
 
 impl<'a, T: Platform> IterKeys<'a, T> {
-    fn new(pages: &'a [ThinPage], hal: &'a mut T, namespaces: &'a BTreeMap<Key, u8>) -> Self {
+    fn new(pages: &'a [Box<ThinPage>], hal: &'a mut T, namespaces: &'a BTreeMap<Key, u8>) -> Self {
         Self {
             items: IterLoadedItems::new(pages, hal),
             namespaces,
@@ -447,7 +448,7 @@ struct IterTypedEntries<'a, T: Platform> {
 }
 
 impl<'a, T: Platform> IterTypedEntries<'a, T> {
-    fn new(pages: &'a [ThinPage], hal: &'a mut T, namespaces: &'a BTreeMap<Key, u8>) -> Self {
+    fn new(pages: &'a [Box<ThinPage>], hal: &'a mut T, namespaces: &'a BTreeMap<Key, u8>) -> Self {
         Self {
             items: IterLoadedItems::new(pages, hal),
             namespaces,

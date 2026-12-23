@@ -3,6 +3,7 @@
 //! This module contains the logic for reading flash sectors and initializing
 //! the in-memory page structures during [`Nvs`](crate::Nvs) startup.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use core::ops::Not;
 
@@ -137,7 +138,7 @@ where
             let sector_addr = self.base_address + sector_idx * FLASH_SECTOR_SIZE;
             match self.load_sector(sector_addr, &mut blob_index)? {
                 LoadPageResult::Empty(page) => self.free_pages.push(FreePage::new(&page)),
-                LoadPageResult::Used(page) => self.pages.push(page),
+                LoadPageResult::Used(page) => self.pages.push(Box::new(page)),
             };
         }
 

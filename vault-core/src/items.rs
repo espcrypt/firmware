@@ -24,8 +24,17 @@ const LIST_MARK: u32 = 0xffff_ff01;
 const PARTS_MARK: u32 = 0xffff_ff02;
 /// Salt, nonce, mark, container size, container hash, side, zeros.
 const CLEAR_BYTES: usize = 48;
-const ENTRY_BYTES: usize = 28;
+/// An item in the list, in flash and in memory.
+pub const ENTRY_BYTES: usize = 28;
+/// The most items a storage holds on any chip.
+pub const MAX_ITEMS: usize = 1000;
 const FIXED_BYTES: usize = NONCE_BYTES + 32 + 1 + 32 + 2;
+/// Items in flash have a number below this: more than there can be items, as
+/// a changed item is written next to the old one.
+const SLOTS: usize = 2048;
+/// Room at the end of a sealed list, for the storage to seal it once more in
+/// the memory it is in.
+pub const SPARE_BYTES: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Edit {
@@ -113,8 +122,8 @@ pub fn parts_note(start: &[u8], size: usize, hash: &[u8; 8], side: u8) -> [u8; C
     clear(&salt, &nonce, PARTS_MARK, size, hash, side)
 }
 
-/// The list of items, open.
-#[derive(Clone)]
+/// The list of items, open. With many items it takes a good part of the
+/// memory, so it is changed where it is and never copied.
 pub struct List {
     pub entries: Vec<Entry>,
     /// The nonce of the container made of these items. It changes with every
@@ -144,13 +153,29 @@ impl List {
         2 + rows + self.entries.len().saturating_sub(1)
     }
 
-    pub fn free_slot(&self, except: &[u16]) -> Option<u16> {
-        (0..1000u16).find(|slot| !except.contains(slot) && !self.entries.iter().any(|entry| entry.slot == *slot))
+    pub fn free_slot(&self, except: &[(usize, Entry)]) -> Option<u16> {
+        let mut taken = [0u32; SLOTS / 32];
+        for entry in self.entries.iter().chain(except.iter().map(|(_, entry)| entry)) {
+            if let Some(bits) = taken.get_mut(usize::from(entry.slot) / 32) {
+                *bits |= 1 << (entry.slot % 32);
+            }
+        }
+        let word = taken.iter().position(|bits| *bits != u32::MAX)?;
+        Some((word * 32) as u16 + taken[word].trailing_ones() as u16)
+    }
+
+    /// Makes room for one more item, in small steps: growing on its own the
+    /// list would double.
+    pub fn reserve(&mut self) -> Option<()> {
+        if self.entries.len() == self.entries.capacity() {
+            self.entries.try_reserve_exact(16).ok()?;
+        }
+        Some(())
     }
 
     pub fn seal(&self, key: &[u8; 32], salt: &[u8; SALT_BYTES], nonce: &[u8; NONCE_BYTES]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        out.try_reserve_exact(CLEAR_BYTES + FIXED_BYTES + self.entries.len() * ENTRY_BYTES + TAG_BYTES).ok()?;
+        out.try_reserve_exact(CLEAR_BYTES + FIXED_BYTES + self.entries.len() * ENTRY_BYTES + TAG_BYTES + SPARE_BYTES).ok()?;
         out.extend_from_slice(&clear(salt, nonce, LIST_MARK, self.size, &self.hash, 0));
         out.extend_from_slice(&self.nonce);
         out.extend_from_slice(&self.key);
@@ -177,16 +202,19 @@ impl List {
         Some(out)
     }
 
-    /// None when the key is wrong or the list was changed.
-    pub fn open(blob: &[u8], key: &[u8; 32]) -> Option<Self> {
+    /// None when the key is wrong or the list was changed; `blob` is then as
+    /// it was, and otherwise empty. It is opened in the memory it is in.
+    pub fn open(blob: &mut Vec<u8>, key: &[u8; 32]) -> Option<Self> {
         let body = blob.len().checked_sub(CLEAR_BYTES + TAG_BYTES).filter(|len| *len >= FIXED_BYTES)?;
-        let (start, rest) = blob.split_at(CLEAR_BYTES);
-        let mut text = rest[..body].to_vec();
-        let opened = Aes256Gcm::new(key.into())
-            .decrypt_in_place_detached(Nonce::from_slice(&start[16..28]), start, &mut text, Tag::from_slice(&rest[body..]))
-            .is_ok();
-        let list = if opened { Self::read(start, &text) } else { None };
-        text.zeroize();
+        let (start, rest) = blob.split_at_mut(CLEAR_BYTES);
+        let (text, tag) = rest.split_at_mut(body);
+        // The tag is checked before anything is written.
+        Aes256Gcm::new(key.into())
+            .decrypt_in_place_detached(Nonce::from_slice(&start[16..28]), start, text, Tag::from_slice(tag))
+            .ok()?;
+        let list = Self::read(start, text);
+        blob.zeroize();
+        *blob = Vec::new();
         list
     }
 
@@ -206,6 +234,7 @@ impl List {
         if rows.len() != count * ENTRY_BYTES {
             return None;
         }
+        list.entries.try_reserve_exact(count + 1).ok()?;
         for row in rows.chunks_exact(ENTRY_BYTES) {
             let mut tag = [0u8; TAG_BYTES];
             tag.copy_from_slice(&row[12..28]);

@@ -108,6 +108,16 @@ fn part_key(side: u8, index: usize) -> Key {
     Key::from_slice(alloc::format!("b{side}{index}").as_bytes())
 }
 
+/// How many items this board takes. The list of them is in memory while the
+/// storage is open, and once more while it is saved.
+pub fn item_limit() -> usize {
+    match nvs_size() {
+        crate::layout::LARGE.. if cfg!(feature = "chip-c3") => 500,
+        crate::layout::LARGE.. => espcrypt_vault_core::MAX_ITEMS,
+        _ => 250,
+    }
+}
+
 fn store_error(error: Error) -> StoreError {
     match error {
         Error::FlashFull => StoreError::Full,
@@ -227,8 +237,8 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
             .map_err(|_| StoreError::Flash)
     }
 
-    fn write_sealed_and_revision(&mut self, blob: &[u8], revision: u32) -> Result<(), StoreError> {
-        self.write_blob(&VAULT_NAMESPACE, &SEALED_KEY, blob)
+    fn write_sealed_and_revision(&mut self, blob: Vec<u8>, revision: u32) -> Result<(), StoreError> {
+        self.write_owned(&VAULT_NAMESPACE, &SEALED_KEY, blob)
             .and_then(|()| self.write_u32(&VAULT_NAMESPACE, &REVISION_KEY, revision))
             .map_err(store_error)
     }
@@ -252,6 +262,10 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
 
     fn container_limit(&self) -> usize {
         container_limit()
+    }
+
+    fn item_limit(&self) -> usize {
+        item_limit()
     }
 
     fn room(&mut self) -> usize {
@@ -437,22 +451,38 @@ impl<T: Platform> PersistentStore<T> {
         aad
     }
 
-    /// Seals `plain` for entry `key`. The nonce is made from the content,
-    /// so it never repeats for different data, whatever the random source.
-    fn seal(&self, namespace: &Key, key: &Key, plain: &[u8]) -> Result<Vec<u8>, Error> {
-        let Guard::On { seal, nonce } = &self.guard else {
+    fn digest(&self, namespace: &Key, key: &Key, plain: &[u8]) -> Result<[u8; 32], Error> {
+        let Guard::On { nonce, .. } = &self.guard else {
             return Err(Error::CorruptedData);
         };
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(nonce).map_err(|_| Error::CorruptedData)?;
         mac.update(namespace.as_bytes());
         mac.update(key.as_bytes());
         mac.update(plain);
-        let mut digest: [u8; 32] = mac.finalize().into_bytes().into();
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    /// Seals `plain` for entry `key`. The nonce is made from the content,
+    /// so it never repeats for different data, whatever the random source.
+    fn seal(&self, namespace: &Key, key: &Key, plain: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = Vec::with_capacity(SEAL_HEADER + plain.len() + SEAL_TAG);
-        out.push(SEAL_VERSION);
-        out.extend_from_slice(&digest[..12]);
-        digest.zeroize();
         out.extend_from_slice(plain);
+        self.seal_owned(namespace, key, out)
+    }
+
+    /// The same in the memory the data is in, when that has room for it.
+    fn seal_owned(&self, namespace: &Key, key: &Key, mut out: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let mut digest = self.digest(namespace, key, &out)?;
+        let Guard::On { seal, .. } = &self.guard else {
+            return Err(Error::CorruptedData);
+        };
+        let len = out.len();
+        out.reserve_exact(SEAL_HEADER + SEAL_TAG);
+        out.resize(len + SEAL_HEADER, 0);
+        out.copy_within(..len, SEAL_HEADER);
+        out[0] = SEAL_VERSION;
+        out[1..SEAL_HEADER].copy_from_slice(&digest[..12]);
+        digest.zeroize();
         let cipher = Aes256Gcm::new_from_slice(seal).map_err(|_| Error::CorruptedData)?;
         let (header, body) = out.split_at_mut(SEAL_HEADER);
         let tag = cipher
@@ -540,23 +570,39 @@ impl<T: Platform> PersistentStore<T> {
             },
             Guard::Fault => Err(Error::CorruptedData),
             Guard::On { .. } => {
-                let mut sealed = self.seal(namespace, key, value)?;
-                let name = sealed_name(key);
-                let written = self.nvs.set(namespace, &name, sealed.as_slice());
-                sealed.zeroize();
-                drop(sealed);
-                written?;
-                // Read it back before the plain copy goes.
-                let back = self.read_raw_blob(namespace, &name)?.ok_or(Error::CorruptedData)?;
-                let mut opened = self.open_sealed(namespace, key, back)?;
-                let same = opened.as_slice() == value;
-                opened.zeroize();
-                if !same {
-                    return Err(Error::CorruptedData);
-                }
-                self.nvs.delete(namespace, key)
+                let mut plain = Vec::with_capacity(SEAL_HEADER + value.len() + SEAL_TAG);
+                plain.extend_from_slice(value);
+                self.write_owned(namespace, key, plain)
             }
         }
+    }
+
+    /// Writes a blob in the memory it is in, sealed where that is done.
+    fn write_owned(&mut self, namespace: &Key, key: &Key, mut value: Vec<u8>) -> Result<(), Error> {
+        if !matches!(self.guard, Guard::On { .. }) {
+            let written = self.write_secret(namespace, key, Kind::Blob, &value);
+            value.zeroize();
+            return written;
+        }
+        let mut digest = self.digest(namespace, key, &value)?;
+        let mut sealed = self.seal_owned(namespace, key, value)?;
+        let name = sealed_name(key);
+        let written = self.nvs.set(namespace, &name, sealed.as_slice());
+        sealed.zeroize();
+        drop(sealed);
+        written?;
+        // Read it back before the plain copy goes.
+        let back = self.read_raw_blob(namespace, &name)?.ok_or(Error::CorruptedData)?;
+        let mut opened = self.open_sealed(namespace, key, back)?;
+        let mut again = self.digest(namespace, key, &opened)?;
+        opened.zeroize();
+        let same = again == digest;
+        digest.zeroize();
+        again.zeroize();
+        if !same {
+            return Err(Error::CorruptedData);
+        }
+        self.nvs.delete(namespace, key)
     }
 
     /// Seals what is still kept plain. Each entry is written sealed, read

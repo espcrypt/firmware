@@ -3,6 +3,7 @@
 //! This module contains the internal implementation for reading, writing,
 //! and deleting items (primitives, strings, blobs) from NVS storage.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -842,7 +843,7 @@ where
         Ok(())
     }
 
-    pub(crate) fn get_active_page(&mut self) -> Result<ThinPage, Error> {
+    pub(crate) fn get_active_page(&mut self) -> Result<Box<ThinPage>, Error> {
         #[cfg(feature = "defmt")]
         trace!("get_active_page");
 
@@ -860,6 +861,8 @@ where
         // Only try reclamation if we have no free pages left
         if self.free_pages.len() == 1 {
             self.defragment()?;
+        } else {
+            self.tidy()?;
         }
 
         let page = self.pages.pop_if(|page| page.header.state == ThinPageState::Active);
@@ -873,7 +876,7 @@ where
         }
 
         // at this point we have at least 2 free pages
-        let page = self.free_pages.pop().ok_or(Error::FlashFull)?.page();
+        let page = self.take_free_page().ok_or(Error::FlashFull)?;
 
         // On failure the page goes back to the free pages, which it has not left on flash.
         if page.header.state != ThinPageState::Uninitialized
@@ -885,7 +888,7 @@ where
             self.free_pages.push(FreePage::new(&page));
             return Err(Error::FlashError);
         }
-        let mut page = ThinPage::uninitialized(page.address);
+        let mut page = Box::new(ThinPage::uninitialized(page.address));
 
         let next_sequence = self.get_next_sequence();
         if let Err(e) = page.initialize(&mut self.hal, next_sequence) {
