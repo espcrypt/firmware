@@ -88,34 +88,6 @@ esp32s3 = [
 name = "esp_nvs"
 path = "src/lib.rs"
 
-[[test]]
-name = "benchmark"
-path = "tests/benchmark.rs"
-
-[[test]]
-name = "common"
-path = "tests/common.rs"
-
-[[test]]
-name = "legacy_blob"
-path = "tests/legacy_blob.rs"
-
-[[test]]
-name = "memory"
-path = "tests/memory.rs"
-
-[[test]]
-name = "read"
-path = "tests/read.rs"
-
-[[test]]
-name = "recovery"
-path = "tests/recovery.rs"
-
-[[test]]
-name = "write"
-path = "tests/write.rs"
-
 [dependencies.defmt]
 version = "1.0.1"
 optional = true
@@ -140,5 +112,3 @@ default-features = false
 version = "2.0.0"
 default-features = false
 
-[dev-dependencies.pretty_assertions]
-version = "1.4.1"

@@ -11,6 +11,23 @@ installs and updates it for you.
 | `espcrypt` | Vault, passkeys, SSH keys and security features | ESP32-S3 |
 | `espcrypt lite` | Vault and SSH keys | ESP32-C3 and ESP32-C6 |
 
+## Updates and storage
+
+The app updates a board over USB, only with firmware signed by espcrypt, and
+everything on the board stays. While an update runs, a small recovery takes
+over; when the update breaks off, the board waits there until the app puts the
+firmware back. From version 0.1.70 this recovery replaces the second copy of the
+firmware, which leaves 2.4 MB for your data instead of 0.4. Older boards change
+over by themselves at that update.
+
+| Folder | What it is |
+| --- | --- |
+| `device` | The firmware |
+| `recovery` | The recovery that writes the firmware |
+| `slots` | Where everything is in flash, and the signature check |
+| `protocol`, `vault-core` | The commands of the app, and the encrypted storage |
+| `bootloader`, `config`, `vendor` | Bootloader, settings, and libraries with changes |
+
 ## LED
 
 | LED | Meaning |
