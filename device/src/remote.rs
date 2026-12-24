@@ -53,6 +53,7 @@ impl SessionHandler {
                 key.zeroize();
                 match accepted {
                     Ok((session, reply)) => {
+                        self.inner.from(kid);
                         self.phase = Phase::Finish(session);
                         Ok(reply)
                     }

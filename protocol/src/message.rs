@@ -68,6 +68,8 @@ pub enum Command {
     SetupPin,
     Unlock,
     Lock,
+    /// Nobody is at this computer anymore: locks when no other one uses it.
+    Leave,
     ChangePin,
     List,
     Random,
@@ -145,6 +147,7 @@ impl Command {
             "setup_pin" => Self::SetupPin,
             "unlock" => Self::Unlock,
             "lock" => Self::Lock,
+            "leave" => Self::Leave,
             "change_pin" => Self::ChangePin,
             "list" => Self::List,
             "random" => Self::Random,
