@@ -2079,6 +2079,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "ssid": ssid,
             "wifiConnected": crate::wifi::connected(),
             "wifiActive": crate::wifi::active(),
+            "rssi": crate::wifi::signal(),
+            "txPower": crate::wifi::power(),
             "radioOff": crate::wifi::powered_off(),
             "ip": crate::wifi::address(),
             "port": crate::wifi::PORT,

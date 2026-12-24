@@ -1,15 +1,23 @@
 use alloc::string::String;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+};
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either3, select3};
 use embassy_net::{
     Runner, Stack, StackResources,
-    tcp::TcpSocket,
+    tcp::{Error, TcpSocket, TcpWriter},
     udp::{PacketMetadata, UdpSocket},
 };
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::{Duration, Timer};
+use embassy_sync::{
+    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
+    signal::Signal,
+};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embedded_io_async::{ErrorType, Write};
+use espcrypt_protocol::pace::{LATE_MS, Pace, WHOLE};
 use esp_hal::rng::Rng;
 use esp_wifi::{
     EspWifiController,
@@ -29,7 +37,10 @@ static CONNECTED: AtomicBool = AtomicBool::new(false);
 static ADDRESS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRAFFIC: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-const MAX_TX_POWER: i8 = 34;
+static PACE: Mutex<CriticalSectionRawMutex, Cell<Pace>> = Mutex::new(Cell::new(Pace::new()));
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+const PATIENCE: Duration = Duration::from_secs(6);
+const POWER_AFTER: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 // After a restart the router often still has the old connection and refuses the
 // first attempts: these follow each other quickly, only later ones wait longer.
@@ -61,6 +72,83 @@ pub fn address() -> String {
     }
     let [a, b, c, d] = ADDRESS.load(Ordering::Relaxed).to_be_bytes();
     alloc::format!("{a}.{b}.{c}.{d}")
+}
+
+pub fn signal() -> i32 {
+    if connected() { SIGNAL.load(Ordering::Relaxed) } else { 0 }
+}
+
+pub fn power() -> i8 {
+    pace(|pace| pace.power())
+}
+
+fn pace<R>(change: impl FnOnce(&mut Pace) -> R) -> R {
+    PACE.lock(|cell| {
+        let mut pace = cell.get();
+        let result = change(&mut pace);
+        cell.set(pace);
+        result
+    })
+}
+
+struct Steady<'a> {
+    inner: TcpWriter<'a>,
+    waiting: usize,
+}
+
+impl Steady<'_> {
+    async fn settle(&mut self) -> Result<(), Error> {
+        let sent = core::mem::take(&mut self.waiting);
+        if sent == 0 {
+            return self.inner.flush().await;
+        }
+        let began = Instant::now();
+        let mut flush = core::pin::pin!(self.inner.flush());
+        if let Ok(done) = with_timeout(Duration::from_millis(LATE_MS), flush.as_mut()).await {
+            pace(|pace| pace.arrived(sent, began.elapsed().as_millis(), Instant::now().as_millis()));
+            return done;
+        }
+        late(sent);
+        with_timeout(PATIENCE, flush).await.unwrap_or(Err(Error::ConnectionReset))
+    }
+}
+
+fn late(sent: usize) {
+    pace(|pace| pace.late(sent, Instant::now().as_millis()));
+    TRAFFIC.signal(());
+}
+
+impl ErrorType for Steady<'_> {
+    type Error = Error;
+}
+
+impl Write for Steady<'_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        let piece = pace(|pace| pace.piece());
+        if piece >= WHOLE {
+            let Ok(sent) = with_timeout(PATIENCE, self.inner.write(buf)).await else {
+                late(WHOLE);
+                return Err(Error::ConnectionReset);
+            };
+            let sent = sent?;
+            self.waiting += sent;
+            return Ok(sent);
+        }
+        if self.waiting >= piece {
+            self.settle().await?;
+        }
+        let room = piece.saturating_sub(self.waiting).max(1).min(buf.len());
+        let sent = self.inner.write(&buf[..room]).await?;
+        self.waiting += sent;
+        if self.waiting >= piece {
+            self.settle().await?;
+        }
+        Ok(sent)
+    }
+
+    async fn flush(&mut self) -> Result<(), Error> {
+        self.settle().await
+    }
 }
 
 static COMMAND_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -206,6 +294,7 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
     }
     drop(configuration);
     let mut failed = 0u32;
+    let mut power = 0i8;
     loop {
         if esp_wifi::wifi::sta_state() == WifiState::StaConnected {
             failed = 0;
@@ -219,8 +308,18 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 Timer::after_millis(100).await;
             }
             let _ = wifi.set_power_saving(PowerSaveMode::Minimum);
+            pace(|pace| pace.joined());
             let mut awake = false;
+            let mut heard = None::<Instant>;
             while esp_wifi::wifi::sta_state() == WifiState::StaConnected {
+                if heard.is_none_or(|at| at.elapsed() >= LINK_CHECK) {
+                    heard = Some(Instant::now());
+                    if let Ok(rssi) = wifi.rssi() {
+                        SIGNAL.store(rssi, Ordering::Relaxed);
+                        pace(|pace| pace.heard(rssi));
+                    }
+                }
+                set_power(&mut wifi, &mut power);
                 let next = select3(
                     wifi.wait_for_event(WifiEvent::StaDisconnected),
                     TRAFFIC.wait(),
@@ -246,7 +345,8 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 Timer::after_secs(retry_after(failed)).await;
                 continue;
             }
-            let _ = wifi.set_max_tx_power(MAX_TX_POWER);
+            power = 0;
+            set_power(&mut wifi, &mut power);
         }
         let _ = wifi.set_power_saving(PowerSaveMode::None);
         match embassy_time::with_timeout(CONNECT_TIMEOUT, wifi.connect_async()).await {
@@ -256,10 +356,20 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
             Ok(Ok(())) => Timer::after_millis(250).await,
             _ => {
                 failed += 1;
+                if failed % POWER_AFTER == 0 {
+                    pace(|pace| pace.refused());
+                }
                 let _ = wifi.stop_async().await;
                 Timer::after_secs(retry_after(failed)).await;
             }
         }
+    }
+}
+
+fn set_power(wifi: &mut WifiController<'static>, now: &mut i8) {
+    let wanted = power();
+    if wanted != *now && wifi.set_max_tx_power(wanted).is_ok() {
+        *now = wanted;
     }
 }
 
@@ -399,7 +509,8 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
             CROWDED.store(true, Ordering::Relaxed);
         }
         {
-            let (mut reader, mut writer) = socket.split();
+            let (mut reader, writer) = socket.split();
+            let mut writer = Steady { inner: writer, waiting: 0 };
             alloc::boxed::Box::pin(crate::ws::serve(
                 shared,
                 &mut reader,
