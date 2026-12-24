@@ -61,6 +61,7 @@ mod storage;
 ))]
 mod usb_jtag;
 mod usage;
+mod presence;
 #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 mod sha_hw;
 #[cfg(all(

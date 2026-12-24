@@ -113,6 +113,9 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     usage: crate::usage::Usage,
     /// The connection of the request being handled (crate::usage::VIA_*).
     via: u8,
+    /// The computer it comes from.
+    who: [u8; 8],
+    presence: crate::presence::Presence,
 }
 
 pub type SharedDeviceCommands<T> = Mutex<CriticalSectionRawMutex, DeviceCommands<T>>;
@@ -149,19 +152,25 @@ pub async fn lock_shared<T: esp_nvs::platform::Platform>(
 pub struct SharedDeviceHandler<'a, T: esp_nvs::platform::Platform> {
     shared: &'a SharedDeviceCommands<T>,
     via: u8,
+    who: [u8; 8],
     #[cfg_attr(not(feature = "passkey-store"), allow(dead_code))]
     passkey_ready: bool,
 }
 
 impl<'a, T: esp_nvs::platform::Platform> SharedDeviceHandler<'a, T> {
     pub fn new(shared: &'a SharedDeviceCommands<T>, passkey_ready: bool) -> Self {
-        Self { shared, passkey_ready, via: crate::usage::VIA_USB }
+        Self { shared, passkey_ready, via: crate::usage::VIA_USB, who: crate::presence::CABLE }
     }
 
     /// The connection this handler serves, for the usage log and status.
     pub fn over(mut self, via: u8) -> Self {
         self.via = via;
         self
+    }
+
+    /// The computer on the other side, once it is known.
+    pub fn from(&mut self, who: [u8; 8]) {
+        self.who = who;
     }
 }
 
@@ -221,6 +230,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             ctap,
             usage: crate::usage::Usage::new(),
             via: crate::usage::VIA_USB,
+            who: crate::presence::CABLE,
+            presence: crate::presence::Presence::new(),
         }
     }
 
@@ -945,6 +956,13 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.pw_clear();
                 self.vault.lock();
                 (true, None, Value::Null)
+            }
+            Command::Leave => {
+                if !self.presence.others(self.who, embassy_time::Instant::now().as_secs()) {
+                    self.pw_clear();
+                    self.vault.lock();
+                }
+                (true, None, serde_json::json!({ "locked": !self.vault.is_unlocked() }))
             }
             Command::ChangePin => {
                 let new_pin = request.new_pin.as_deref().unwrap_or("").as_bytes();
@@ -4087,11 +4105,14 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             crate::wifi::wake_radio(request.command() != Some(Command::OtaWrite)).await;
         }
         let command = request.command().filter(|_| request.peek != Some(true));
+        if let Some(command) = request.command() {
+            self.presence.heard(self.who, command, request.peek == Some(true), embassy_time::Instant::now().as_secs());
+        }
         let object_id = request.object_id;
         let passkey = (command == Some(Command::PasskeyDelete))
             .then(|| request.data.as_deref().and_then(decode_credential_id))
             .flatten();
-        if !matches!(request.command(), Some(Command::Lock | Command::PassphraseMode)) {
+        if !matches!(request.command(), Some(Command::Lock | Command::Leave | Command::PassphraseMode)) {
             self.auto_unlock().await;
         }
         let (ok, error, result) = self.dispatch(request).await;
@@ -4132,6 +4153,7 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for SharedDeviceHa
     async fn handle(&mut self, request: &[u8]) -> Result<FixedVec<u8, 12_288>, Self::Error> {
         let mut commands = lock_shared(self.shared).await;
         commands.via = self.via;
+        commands.who = self.who;
         commands.handle(request).await
     }
 
