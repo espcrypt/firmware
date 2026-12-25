@@ -15,7 +15,7 @@ use p256::ecdsa::{SigningKey, signature::hazmat::PrehashSigner};
 use rsa::RsaPublicKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::storage::PersistentStore;
 
@@ -2661,7 +2661,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "sshKeyTypes": ["ed25519", "p256", "p384", "rsa"],
             "hardening": cfg!(any(feature = "chip-s3", feature = "chip-c3")),
             "factoryReset": true,
-            "send": true,
+            // The keys to receive files with; 0.1.77 had another kind ("send").
+            "send2": true,
             "pss": true,
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
@@ -2797,31 +2798,28 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// somebody who wants to send something. With an id and the public key of
     /// the sender: the key of that one file.
     async fn send_key(&mut self, data: Option<&str>) -> (bool, Option<&'static str>, Value) {
-        use espcrypt_protocol::send::{ID_BYTES, file_key, public_key};
+        use espcrypt_protocol::send::{ID_BYTES, PUBLIC_BYTES};
         if !self.vault.is_unlocked() {
             return LOCKED;
         }
         let known = self.send_secret();
         if let Some(data) = data.filter(|data| !data.is_empty()) {
-            let mut ask = [0u8; ID_BYTES + 32 + 3];
-            if STANDARD.decode_slice(data, &mut ask) != Ok(ID_BYTES + 32) {
+            let mut ask = Vec::new();
+            if STANDARD.decode_vec(data, &mut ask).is_err() || ask.len() != ID_BYTES + PUBLIC_BYTES {
                 return (false, Some("invalid base64 data"), Value::Null);
             }
             let Some(mut secret) = known else {
                 return (false, Some("nothing was ever asked for with this board"), Value::Null);
             };
             let mut id = [0u8; ID_BYTES];
-            let mut sender = [0u8; 32];
             id.copy_from_slice(&ask[..ID_BYTES]);
-            sender.copy_from_slice(&ask[ID_BYTES..ID_BYTES + 32]);
-            let key = file_key(&secret, &id, &sender);
+            let sender = ask.split_off(ID_BYTES);
+            let key = crate::receive::ask(Zeroizing::new(secret), id, Some(sender)).await;
             secret.zeroize();
-            let Some(mut key) = key else {
+            let Some(key) = key else {
                 return (false, Some("invalid public key"), Value::Null);
             };
-            let reply = serde_json::json!({ "key": STANDARD.encode(key) });
-            key.zeroize();
-            return (true, None, reply);
+            return (true, None, serde_json::json!({ "key": STANDARD.encode(&*key) }));
         }
         let mut secret = match known {
             Some(secret) => secret,
@@ -2840,9 +2838,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         };
         let mut id = [0u8; ID_BYTES];
         self.rng.fill_random(&mut id);
-        let public = public_key(&secret, &id);
+        let public = crate::receive::ask(Zeroizing::new(secret), id, None).await;
         secret.zeroize();
-        (true, None, serde_json::json!({ "id": STANDARD.encode(id), "public": STANDARD.encode(public) }))
+        let Some(public) = public else {
+            return (false, Some("could not make a key"), Value::Null);
+        };
+        (true, None, serde_json::json!({ "id": STANDARD.encode(id), "public": STANDARD.encode(&*public) }))
     }
 
     fn chip_key_on(&self) -> bool {

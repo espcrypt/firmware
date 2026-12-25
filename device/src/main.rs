@@ -103,6 +103,7 @@ mod wifi;
 mod mdns;
 mod remote;
 mod pwstore;
+mod receive;
 mod ws;
 #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
 
@@ -367,6 +368,7 @@ async fn run(spawner: Spawner) {
     ))]
     spawner.spawn(totp::trigger_task(shared_commands)).unwrap();
     spawner.spawn(watchdog_task(shared_commands)).unwrap();
+    spawner.spawn(receive::task()).unwrap();
     crash::stage(crash::Stage::Usb);
     if let Some(radio_mode) = radio_mode {
         spawner
