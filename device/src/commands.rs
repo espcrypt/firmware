@@ -2106,6 +2106,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "rssi": crate::wifi::signal(),
             "txPower": crate::wifi::power(),
             "radioOff": crate::wifi::powered_off(),
+            "tooWarm": crate::wifi::too_warm(),
             "ip": crate::wifi::address(),
             "port": crate::wifi::PORT,
             "safeMode": safe_mode,
@@ -4135,9 +4136,11 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             _ => {}
         }
         let working = request.command() != Some(Command::Status);
-        if working {
-            crate::wifi::wake_radio(request.command() != Some(Command::OtaWrite)).await;
-        }
+        let awake = if working {
+            Some(crate::wifi::wake_radio(request.command() != Some(Command::OtaWrite)).await)
+        } else {
+            None
+        };
         let command = request.command().filter(|_| request.peek != Some(true));
         if let Some(command) = request.command() {
             self.presence.heard(self.who, command, request.peek == Some(true), embassy_time::Instant::now().as_secs());
@@ -4156,9 +4159,7 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         if let Some(store) = self.store.as_mut() {
             self.usage.flush(store, false);
         }
-        if working {
-            crate::wifi::rest_radio();
-        }
+        drop(awake);
         if self.ota_active {
             crate::led::set_state(crate::led::UPDATING);
         } else if self.import.is_some() {
@@ -4215,10 +4216,8 @@ impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for SharedDevic
 
     async fn ctap(&mut self, request: &[u8]) -> Vec<u8> {
         let mut commands = lock_shared(self.shared).await;
-        crate::wifi::wake_radio(true).await;
-        let response = commands.ctap(request).await;
-        crate::wifi::rest_radio();
-        response
+        let _awake = crate::wifi::wake_radio(true).await;
+        commands.ctap(request).await
     }
 }
 

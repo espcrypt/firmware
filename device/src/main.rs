@@ -70,6 +70,8 @@ mod sha_hw;
 ))]
 mod totp;
 mod claim;
+#[cfg(feature = "chip-s3")]
+mod clock;
 mod led_config {
     #[derive(Clone, Copy)]
     pub enum Pattern {
@@ -232,6 +234,8 @@ async fn radio_task(
     crash::stage(crash::Stage::RadioInit);
     crash::start_radio_log();
     let Some(radio) = wifi::init_radio(TimerGroup::new(timer_group).timer0, rng) else {
+        #[cfg(feature = "chip-s3")]
+        clock::keep_fast(false);
         return;
     };
     let (ssid, password, name, device_id) = wifi_settings;
@@ -255,8 +259,19 @@ async fn radio_task(
     crash::stage(crash::Stage::Stable);
 }
 
-#[esp_hal_embassy::main]
-async fn main(spawner: Spawner) {
+#[esp_hal::main]
+fn main() -> ! {
+    static EXECUTOR: StaticCell<esp_hal_embassy::Executor> = StaticCell::new();
+    let executor = EXECUTOR.init(esp_hal_embassy::Executor::new());
+    let begin = |spawner: Spawner| spawner.must_spawn(run(spawner));
+    #[cfg(feature = "chip-s3")]
+    executor.run_with_callbacks(begin, clock::Idle::new());
+    #[cfg(not(feature = "chip-s3"))]
+    executor.run(begin)
+}
+
+#[embassy_executor::task]
+async fn run(spawner: Spawner) {
     stack::paint();
     esp_println::println!("ESPCRYPT_BOOT:main");
     let peripherals =
@@ -366,6 +381,8 @@ async fn main(spawner: Spawner) {
             .unwrap();
     } else {
         wifi::keep_off(rng, peripherals.ADC1);
+        #[cfg(feature = "chip-s3")]
+        clock::keep_fast(false);
     }
     let mut command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
     #[cfg(all(any(feature = "chip-s2", feature = "chip-s3"), feature = "passkey-store"))]

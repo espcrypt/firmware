@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 #[cfg(feature = "chip-s3")]
-fn chip_temperature() -> Option<f32> {
+pub fn chip_temperature() -> Option<f32> {
     const CONTROL: *mut u32 = 0x6000_8850 as *mut u32;
     const CLOCK_GATE: *mut u32 = 0x6000_8904 as *mut u32;
     const READY: u32 = 1 << 8;

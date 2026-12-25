@@ -4,6 +4,7 @@ pub const LATE_MS: u64 = 1500;
 const SMALLEST: usize = 192;
 const QUICK_MS: u64 = 300;
 const HOLD_MS: u64 = 30_000;
+const EASE_MS: u64 = 600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pace {
@@ -11,6 +12,9 @@ pub struct Pace {
     level: usize,
     lates: u32,
     hold_until: u64,
+    ease_at: u64,
+    eased: bool,
+    relapses: u32,
 }
 
 impl Default for Pace {
@@ -21,7 +25,15 @@ impl Default for Pace {
 
 impl Pace {
     pub const fn new() -> Self {
-        Self { piece: SMALLEST, level: 0, lates: 0, hold_until: 0 }
+        Self {
+            piece: SMALLEST,
+            level: 0,
+            lates: 0,
+            hold_until: 0,
+            ease_at: 0,
+            eased: false,
+            relapses: 0,
+        }
     }
 
     pub fn piece(&self) -> usize {
@@ -38,11 +50,19 @@ impl Pace {
 
     pub fn heard(&mut self, rssi: i32) {
         if self.lates == 0 {
-            self.level = self.level.max(match rssi {
-                -69..=0 => 0,
-                -77..=-70 => 1,
-                _ => 2,
-            });
+            self.level = self.level.max(needed(rssi));
+        }
+    }
+
+    /// Back to less power, one step per ten minutes in which every reply
+    /// arrived. When a step back was too much, the next one takes longer.
+    pub fn ease(&mut self, rssi: i32, now_ms: u64) {
+        if self.level <= needed(rssi) || self.ease_at == 0 {
+            self.ease_at = now_ms + EASE_MS;
+        } else if now_ms >= self.ease_at {
+            self.level -= 1;
+            self.eased = true;
+            self.ease_at = now_ms + EASE_MS;
         }
     }
 
@@ -70,6 +90,19 @@ impl Pace {
         self.piece = SMALLEST;
         self.hold_until = now_ms + (HOLD_MS << self.lates.min(6));
         self.lates += 1;
+        if core::mem::replace(&mut self.eased, false) {
+            self.relapses += 1;
+        }
+        self.ease_at = now_ms + (EASE_MS << self.relapses.min(6));
+    }
+}
+
+/// The lowest power that will do with this much signal.
+fn needed(rssi: i32) -> usize {
+    match rssi {
+        -69..=0 => 0,
+        -77..=-70 => 1,
+        _ => 2,
     }
 }
 

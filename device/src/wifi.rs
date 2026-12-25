@@ -48,6 +48,15 @@ const QUICK_ATTEMPTS: u32 = 6;
 const ADDRESS_WAIT: Duration = Duration::from_secs(10);
 const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_millis(300);
 const LINK_CHECK: Duration = Duration::from_secs(5);
+/// In degrees, of the chip itself: a plastic case around it stays some ten
+/// degrees cooler, and PLA gets soft from about 55. From WARM on the radio
+/// sleeps longer. From HOT on it is off until the chip is COOL again.
+const WARM: f32 = 58.0;
+const HOT: f32 = 68.0;
+const COOL: f32 = 60.0;
+/// One odd reading of the sensor changes nothing.
+const HOT_CHECKS: u32 = 3;
+const SHORTEST_REST: Duration = Duration::from_secs(60);
 static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
 static RESOURCES: StaticCell<StackResources<{ SESSIONS + 4 }>> = StaticCell::new();
 
@@ -153,7 +162,17 @@ impl Write for Steady<'_> {
 
 static COMMAND_RUNNING: AtomicBool = AtomicBool::new(false);
 
-pub async fn wake_radio(settle: bool) {
+/// The radio does not sleep as long as this exists.
+pub struct Awake;
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        COMMAND_RUNNING.store(false, Ordering::Relaxed);
+    }
+}
+
+pub async fn wake_radio(settle: bool) -> Awake {
+    let awake = Awake;
     COMMAND_RUNNING.store(true, Ordering::Relaxed);
     if active() {
         TRAFFIC.signal(());
@@ -161,10 +180,68 @@ pub async fn wake_radio(settle: bool) {
             Timer::after_millis(20).await;
         }
     }
+    awake
 }
 
-pub fn rest_radio() {
-    COMMAND_RUNNING.store(false, Ordering::Relaxed);
+static TOO_WARM: AtomicBool = AtomicBool::new(false);
+
+/// Wi-Fi is off for a while because the chip got too hot, for `status`.
+pub fn too_warm() -> bool {
+    TOO_WARM.load(Ordering::Relaxed)
+}
+
+/// Only the ESP32-S3 has its sensor in use, and gets this hot.
+fn temperature() -> Option<f32> {
+    #[cfg(feature = "chip-s3")]
+    {
+        crate::diag::chip_temperature().filter(|degrees| (5.0..125.0).contains(degrees))
+    }
+    #[cfg(not(feature = "chip-s3"))]
+    {
+        None
+    }
+}
+
+#[derive(Default)]
+struct Heat {
+    warm: bool,
+    hot: u32,
+}
+
+impl Heat {
+    fn check(&mut self) {
+        if let Some(degrees) = temperature() {
+            self.warm = degrees >= if self.warm { WARM - 5.0 } else { WARM };
+            self.hot = if degrees >= HOT { self.hot + 1 } else { 0 };
+        }
+    }
+
+    fn too_much(&self) -> bool {
+        self.hot >= HOT_CHECKS
+    }
+
+    fn sleep(&self) -> PowerSaveMode {
+        if self.warm { PowerSaveMode::Maximum } else { PowerSaveMode::Minimum }
+    }
+}
+
+/// Wi-Fi off until the chip has cooled down. Over USB everything goes on.
+async fn cool_down(wifi: &mut WifiController<'static>, heat: &mut Heat) {
+    TOO_WARM.store(true, Ordering::Relaxed);
+    let _ = with_timeout(CONNECT_TIMEOUT, wifi.stop_async()).await;
+    CONNECTED.store(false, Ordering::Relaxed);
+    keep_fast(false);
+    let since = Instant::now();
+    while since.elapsed() < SHORTEST_REST || temperature().is_some_and(|degrees| degrees > COOL) {
+        Timer::after(LINK_CHECK).await;
+    }
+    *heat = Heat::default();
+    TOO_WARM.store(false, Ordering::Relaxed);
+}
+
+fn keep_fast(_keep: bool) {
+    #[cfg(feature = "chip-s3")]
+    crate::clock::keep_fast(_keep);
 }
 
 /// With Wi-Fi off the radio gets no power at all. The random numbers of the
@@ -295,6 +372,7 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
     drop(configuration);
     let mut failed = 0u32;
     let mut power = 0i8;
+    let mut heat = Heat::default();
     loop {
         if esp_wifi::wifi::sta_state() == WifiState::StaConnected {
             failed = 0;
@@ -307,17 +385,30 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
             {
                 Timer::after_millis(100).await;
             }
-            let _ = wifi.set_power_saving(PowerSaveMode::Minimum);
+            keep_fast(false);
+            let mut warm = heat.warm;
+            let mut awake = wifi.set_power_saving(heat.sleep()).is_err();
             pace(|pace| pace.joined());
-            let mut awake = false;
             let mut heard = None::<Instant>;
             while esp_wifi::wifi::sta_state() == WifiState::StaConnected {
                 if heard.is_none_or(|at| at.elapsed() >= LINK_CHECK) {
                     heard = Some(Instant::now());
                     if let Ok(rssi) = wifi.rssi() {
                         SIGNAL.store(rssi, Ordering::Relaxed);
-                        pace(|pace| pace.heard(rssi));
+                        pace(|pace| {
+                            pace.heard(rssi);
+                            pace.ease(rssi, Instant::now().as_millis());
+                        });
                     }
+                    heat.check();
+                    if heat.too_much() {
+                        cool_down(&mut wifi, &mut heat).await;
+                        break;
+                    }
+                    if !awake && heat.warm != warm {
+                        awake = wifi.set_power_saving(heat.sleep()).is_err();
+                    }
+                    warm = heat.warm;
                 }
                 set_power(&mut wifi, &mut power);
                 let next = select3(
@@ -331,7 +422,7 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                         awake = wifi.set_power_saving(PowerSaveMode::None).is_ok();
                     }
                     Either3::Third(()) if awake && !COMMAND_RUNNING.load(Ordering::Relaxed) => {
-                        awake = wifi.set_power_saving(PowerSaveMode::Minimum).is_err();
+                        awake = wifi.set_power_saving(heat.sleep()).is_err();
                     }
                     _ => {}
                 }
@@ -339,9 +430,15 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
             CONNECTED.store(false, Ordering::Relaxed);
             Timer::after_secs(1).await;
         }
+        heat.check();
+        if heat.too_much() {
+            cool_down(&mut wifi, &mut heat).await;
+        }
+        keep_fast(true);
         if !matches!(wifi.is_started(), Ok(true)) {
             if wifi.start_async().await.is_err() {
                 failed += 1;
+                keep_fast(false);
                 Timer::after_secs(retry_after(failed)).await;
                 continue;
             }
@@ -360,6 +457,7 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                     pace(|pace| pace.refused());
                 }
                 let _ = wifi.stop_async().await;
+                keep_fast(false);
                 Timer::after_secs(retry_after(failed)).await;
             }
         }
@@ -373,11 +471,12 @@ fn set_power(wifi: &mut WifiController<'static>, now: &mut i8) {
     }
 }
 
-/// Seconds to wait after this many failed attempts in a row.
+/// Seconds to wait after this many failed attempts in a row. Every attempt has
+/// the radio on for seconds, so without a router in reach they get rare.
 fn retry_after(failed: u32) -> u64 {
     match failed.saturating_sub(QUICK_ATTEMPTS) {
         0 => 1,
-        more => (1u64 << more.min(4)).min(15),
+        more => (1u64 << more.min(6)).min(60),
     }
 }
 
