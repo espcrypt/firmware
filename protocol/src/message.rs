@@ -78,6 +78,8 @@ pub enum Command {
     Read,
     Delete,
     Rename,
+    /// The key for a file that somebody sends to this board.
+    SendKey,
     SshList,
     SshGenerate,
     SshSign,
@@ -158,6 +160,7 @@ impl Command {
             "read" => Self::Read,
             "delete" => Self::Delete,
             "rename" => Self::Rename,
+            "send_key" => Self::SendKey,
             "ssh_list" => Self::SshList,
             "ssh_generate" => Self::SshGenerate,
             "ssh_sign" => Self::SshSign,

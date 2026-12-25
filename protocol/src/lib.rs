@@ -5,6 +5,7 @@ extern crate alloc;
 mod line;
 mod message;
 pub mod pace;
+pub mod send;
 mod session;
 mod transport;
 

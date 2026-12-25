@@ -259,11 +259,46 @@ fn encode(digest: &[u8], k: usize) -> Option<Vec<u8>> {
     Some(em)
 }
 
+/// EMSA-PSS encoding (RFC 8017, 9.1.1) of a SHA-256 digest with a salt of 32
+/// bytes, for a modulus of `k` bytes whose highest bit is set.
+fn encode_pss(digest: &[u8], salt: &[u8; 32], k: usize) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    if digest.len() != 32 || k < 66 {
+        return None;
+    }
+    let hash = Sha256::new().chain_update([0u8; 8]).chain_update(digest).chain_update(salt).finalize();
+    let masked = k - 33;
+    let mut em = alloc::vec![0u8; k];
+    em[masked - 33] = 1;
+    em[masked - 32..masked].copy_from_slice(salt);
+    for (counter, part) in em[..masked].chunks_mut(32).enumerate() {
+        let mask = Sha256::new().chain_update(hash).chain_update((counter as u32).to_be_bytes()).finalize();
+        for (byte, mask) in part.iter_mut().zip(mask) {
+            *byte ^= mask;
+        }
+    }
+    em[0] &= 0x7f;
+    em[masked..k - 1].copy_from_slice(&hash);
+    em[k - 1] = 0xbc;
+    Some(em)
+}
+
+/// RSA-PSS signature of a SHA-256 digest, as secure boot of the ESP32 wants it.
+pub fn sign_pss(key: &RsaPrivateKey, digest: &[u8], salt: &[u8; 32]) -> Result<Vec<u8>, &'static str> {
+    if key.n().bits() != key.size() * 8 {
+        return Err("signing failed");
+    }
+    sign_encoded(key, &encode_pss(digest, salt, key.size()).ok_or("expected a SHA-256 digest")?)
+}
+
 /// PKCS#1 v1.5 signature of a SHA-256, SHA-384 or SHA-512 digest. The two
 /// CRT halves run in hardware; the result is checked with the public key.
 pub fn sign(key: &RsaPrivateKey, digest: &[u8]) -> Result<Vec<u8>, &'static str> {
+    sign_encoded(key, &encode(digest, key.size()).ok_or("expected a SHA-256, SHA-384 or SHA-512 digest")?)
+}
+
+fn sign_encoded(key: &RsaPrivateKey, em: &[u8]) -> Result<Vec<u8>, &'static str> {
     let k = key.size();
-    let em = encode(digest, k).ok_or("expected a SHA-256, SHA-384 or SHA-512 digest")?;
     let primes = key.primes();
     if primes.len() != 2 {
         return Err("only keys with two primes are supported");
@@ -272,7 +307,7 @@ pub fn sign(key: &RsaPrivateKey, digest: &[u8]) -> Result<Vec<u8>, &'static str>
     let (Some(dp), Some(dq), Some(qinv)) = (key.dp(), key.dq(), key.crt_coefficient()) else {
         return Err("the key is incomplete");
     };
-    let m = BigUint::from_bytes_be(&em);
+    let m = BigUint::from_bytes_be(em);
     let mut m1 = modexp(&(&m % p), dp, p).ok_or("the RSA accelerator is busy")?;
     let mut m2 = modexp(&(&m % q), dq, q).ok_or("the RSA accelerator is busy")?;
     let mut h = (&qinv * ((&m1 + p) - (&m2 % p))) % p;
@@ -286,7 +321,7 @@ pub fn sign(key: &RsaPrivateKey, digest: &[u8]) -> Result<Vec<u8>, &'static str>
     }
     // A signature that does not verify must never leave: a faulty CRT result
     // would give the factors of the key away.
-    if verify(&key.to_public_key(), digest, &out).is_err() {
+    if verify_encoded(&key.to_public_key(), em, &out).is_err() {
         out.zeroize();
         return Err("signing failed");
     }
@@ -294,8 +329,11 @@ pub fn sign(key: &RsaPrivateKey, digest: &[u8]) -> Result<Vec<u8>, &'static str>
 }
 
 pub fn verify(key: &RsaPublicKey, digest: &[u8], signature: &[u8]) -> Result<(), &'static str> {
+    verify_encoded(key, &encode(digest, key.size()).ok_or("bad digest")?, signature)
+}
+
+fn verify_encoded(key: &RsaPublicKey, em: &[u8], signature: &[u8]) -> Result<(), &'static str> {
     let k = key.size();
-    let em = encode(digest, k).ok_or("bad digest")?;
     if signature.len() != k {
         return Err("signing failed");
     }

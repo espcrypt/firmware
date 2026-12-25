@@ -134,6 +134,8 @@ const LIST_BYTES: usize = 11_000;
 const ALL: &[u8] = &[KIND_FILE, KIND_SSH, KIND_KEY, KIND_TOTP];
 /// The kinds that count as a keyfile.
 const FILES: &[u8] = &[KIND_FILE, KIND_TOTP];
+/// The item with the secret for files that others send to this board.
+const SEND_APP: &str = "SEND";
 const PLACES_FULL: &str = "all storage places are in use; delete an item first";
 const LOCKED: (bool, Option<&str>, Value) = (false, Some("locked"), Value::Null);
 const PW_CHUNK: usize = crate::pwstore::CHUNK;
@@ -1033,6 +1035,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 .await
             }
             Command::Read => self.read_keyfile(request.object_id),
+            Command::SendKey => self.send_key(request.data.as_deref()).await,
             Command::Delete => self.delete_object(request.object_id).await,
             Command::Rename => {
                 self.rename_object(request.object_id, request.label.as_deref())
@@ -1066,7 +1069,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
             Command::KeySetCert => self.key_set_cert(request.object_id, request.data.as_deref()).await,
             Command::KeySetSsh => self.key_set_ssh(request.object_id, request.label.as_deref()).await,
-            Command::RsaSign => self.rsa_sign(request.object_id, request.data.as_deref()),
+            Command::RsaSign => self.rsa_sign(request.object_id, request.data.as_deref(), request.app.as_deref() == Some("pss")),
             Command::RsaExport => self.rsa_export(request.object_id).await,
             Command::HardenCheck => (true, None, self.harden_status()),
             Command::ChipKeyBurn => self.chip_key_burn().await,
@@ -2658,6 +2661,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "sshKeyTypes": ["ed25519", "p256", "p384", "rsa"],
             "hardening": cfg!(any(feature = "chip-s3", feature = "chip-c3")),
             "factoryReset": true,
+            "send": true,
+            "pss": true,
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
             "diag": crate::diag::report(),
@@ -2758,8 +2763,86 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some((_, mut item)) = self.find_id(object_id, FILES) else {
             return (false, Some("keyfile not found"), Value::Null);
         };
+        if item.get("app").and_then(Value::as_str) == Some(SEND_APP) {
+            wipe_value(&mut item);
+            return (false, Some("this key never leaves the board"), Value::Null);
+        }
         let data = item.get_mut("data").map(Value::take).filter(Value::is_string);
         (true, None, serde_json::json!({ "data": data.unwrap_or_else(|| Value::from("")) }))
+    }
+
+    /// The secret for files that others send here, as it is kept.
+    fn send_secret(&mut self) -> Option<[u8; 32]> {
+        for (index, _) in self.places(&[KIND_FILE]) {
+            let Some(mut item) = self.item(index) else { continue };
+            // Decoding wants room for whole groups of four characters.
+            let mut room = [0u8; 36];
+            let found = item.get("app").and_then(Value::as_str) == Some(SEND_APP)
+                && item
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(|data| STANDARD.decode_slice(data, &mut room) == Ok(32));
+            wipe_value(&mut item);
+            let mut secret = [0u8; 32];
+            secret.copy_from_slice(&room[..32]);
+            room.zeroize();
+            if found {
+                return Some(secret);
+            }
+        }
+        None
+    }
+
+    /// Without data: a new id and the public key that goes with it, for
+    /// somebody who wants to send something. With an id and the public key of
+    /// the sender: the key of that one file.
+    async fn send_key(&mut self, data: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        use espcrypt_protocol::send::{ID_BYTES, file_key, public_key};
+        if !self.vault.is_unlocked() {
+            return LOCKED;
+        }
+        let known = self.send_secret();
+        if let Some(data) = data.filter(|data| !data.is_empty()) {
+            let mut ask = [0u8; ID_BYTES + 32 + 3];
+            if STANDARD.decode_slice(data, &mut ask) != Ok(ID_BYTES + 32) {
+                return (false, Some("invalid base64 data"), Value::Null);
+            }
+            let Some(mut secret) = known else {
+                return (false, Some("nothing was ever asked for with this board"), Value::Null);
+            };
+            let mut id = [0u8; ID_BYTES];
+            let mut sender = [0u8; 32];
+            id.copy_from_slice(&ask[..ID_BYTES]);
+            sender.copy_from_slice(&ask[ID_BYTES..ID_BYTES + 32]);
+            let key = file_key(&secret, &id, &sender);
+            secret.zeroize();
+            let Some(mut key) = key else {
+                return (false, Some("invalid public key"), Value::Null);
+            };
+            let reply = serde_json::json!({ "key": STANDARD.encode(key) });
+            key.zeroize();
+            return (true, None, reply);
+        }
+        let mut secret = match known {
+            Some(secret) => secret,
+            None => {
+                let mut secret = [0u8; 32];
+                self.rng.fill_random(&mut secret);
+                let mut text = STANDARD.encode(secret);
+                let made = self.create_keyfile(Some("Receiving files"), Some(SEND_APP), Some(&text)).await;
+                text.zeroize();
+                if !made.0 {
+                    secret.zeroize();
+                    return made;
+                }
+                secret
+            }
+        };
+        let mut id = [0u8; ID_BYTES];
+        self.rng.fill_random(&mut id);
+        let public = public_key(&secret, &id);
+        secret.zeroize();
+        (true, None, serde_json::json!({ "id": STANDARD.encode(id), "public": STANDARD.encode(public) }))
     }
 
     fn chip_key_on(&self) -> bool {
@@ -3091,7 +3174,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// and ECDSA a SHA-256/384/512 digest, for Ed25519 the message itself.
     /// The signature is checked before it is returned. ECDSA signatures are
     /// DER, Ed25519 64 bytes.
-    fn rsa_sign(&mut self, object_id: Option<i64>, data_b64: Option<&str>) -> (bool, Option<&'static str>, Value) {
+    fn rsa_sign(&mut self, object_id: Option<i64>, data_b64: Option<&str>, pss: bool) -> (bool, Option<&'static str>, Value) {
         let (alg, mut private_text) = match self.key_private(object_id) {
             Ok(found) => found,
             Err(error) => return (false, Some(error), Value::Null),
@@ -3104,7 +3187,13 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             der.zeroize();
             return (false, Some("nothing to sign"), Value::Null);
         }
-        let signed = KeyMaterial::sign(alg, &der, &data);
+        let signed = if pss {
+            let mut salt = [0u8; 32];
+            self.rng.fill_random(&mut salt);
+            KeyMaterial::sign_pss(alg, &der, &data, &salt)
+        } else {
+            KeyMaterial::sign(alg, &der, &data)
+        };
         der.zeroize();
         match signed {
             Ok(signature) => (true, None, serde_json::json!({ "signature": STANDARD.encode(signature) })),
@@ -4345,6 +4434,16 @@ impl KeyMaterial {
             return Ok(public_only("p384", 384, der.to_vec()));
         }
         Err("this is not a key the board understands (RSA, Ed25519, P-256 or P-384)")
+    }
+
+    /// RSA-PSS with SHA-256, for the secure boot of ESP32 firmware.
+    fn sign_pss(alg: &str, private_der: &[u8], digest: &[u8], salt: &[u8; 32]) -> Result<Vec<u8>, &'static str> {
+        use rsa::pkcs8::DecodePrivateKey;
+        if alg != "rsa" {
+            return Err("only an RSA key can sign this");
+        }
+        let key = rsa::RsaPrivateKey::from_pkcs8_der(private_der).map_err(|_| "signing failed")?;
+        crate::rsa_hw::sign_pss(&key, digest, salt)
     }
 
     /// Signs and checks the signature before it leaves.
