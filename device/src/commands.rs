@@ -715,6 +715,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// Like confirm_danger, also when the owner turned confirmation off:
     /// for eFuse burns and for the board's own security settings.
     async fn confirm_danger_always(&mut self, seconds: u64) -> bool {
+        self.confirm_hold(seconds, 2000).await
+    }
+
+    async fn confirm_hold(&mut self, seconds: u64, hold_ms: u64) -> bool {
         let _claim = crate::claim::BootClaim::new();
         if !self.confirm_boot(seconds).await {
             return false;
@@ -729,12 +733,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Timer::after_millis(10).await;
             elapsed_ms += 10;
         }
-        // ...then held down for 2 s in one go.
+        // ...then held down in one go.
         let mut held_ms = 0u64;
         while elapsed_ms < seconds * 1000 {
             if self.boot_button.is_low() {
                 held_ms += 10;
-                if held_ms >= 2000 {
+                if held_ms >= hold_ms {
                     return true;
                 }
             } else {
@@ -861,6 +865,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             command,
             Command::Status
                 | Command::Recovery
+                | Command::FactoryReset
                 | Command::InitStorage
                 | Command::SetTime
                 | Command::OtaBegin
@@ -1073,6 +1078,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.boot_expected = 0;
                 (true, None, Value::Null)
             }
+            Command::FactoryReset => self.factory_reset().await,
             Command::SshList if cfg!(feature = "ssh") => self.list_ssh_keys(request.offset),
             Command::SshGenerate if cfg!(feature = "ssh") => {
                 self.generate_ssh_key(request.label.as_deref()).await
@@ -2650,6 +2656,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "passkeyRename": true,
             "sshKeyTypes": ["ed25519", "p256", "p384", "rsa"],
             "hardening": cfg!(any(feature = "chip-s3", feature = "chip-c3")),
+            "factoryReset": true,
             "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
             "radio": radio,
             "diag": crate::diag::report(),
@@ -2810,6 +2817,31 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
             Err(reason) => (false, Some(reason), Value::Null),
         }
+    }
+
+    /// Makes the board as good as new for its next owner: everything on it is
+    /// erased, the firmware stays. No passphrase needed, as nobody can read
+    /// anything this way, but somebody has to be at the board: it takes the
+    /// cable and a longer hold than anything else asks for, whatever the
+    /// confirm setting. Secure boot and the chip key are eFuses and stay.
+    async fn factory_reset(&mut self) -> (bool, Option<&'static str>, Value) {
+        if self.via != crate::usage::VIA_USB {
+            return (false, Some("a reset only goes over USB: connect the board with a cable"), Value::Null);
+        }
+        if self.ota_active {
+            return (false, Some("a firmware update is running"), Value::Null);
+        }
+        if !self.confirm_hold(30, 5000).await {
+            return (false, Some("not confirmed: press BOOT, then hold BOOT for 5 seconds"), Value::Null);
+        }
+        // The storage is erased as the board starts, before anything uses it.
+        if let Err(reason) = crate::settle::request_wipe() {
+            return (false, Some(reason), Value::Null);
+        }
+        self.pw_clear();
+        self.vault.lock();
+        self.restart_after_response = true;
+        (true, None, serde_json::json!({ "restarting": true }))
     }
 
     fn secure_boot_begin(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {

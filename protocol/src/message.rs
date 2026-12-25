@@ -97,6 +97,8 @@ pub enum Command {
     SecureBootWrite,
     SecureBootEnd,
     SecureBootAbort,
+    /// Erases everything on the board, for its next owner.
+    FactoryReset,
     BackupExport,
     BackupImportBegin,
     BackupImportWrite,
@@ -175,6 +177,7 @@ impl Command {
             "secure_boot_write" => Self::SecureBootWrite,
             "secure_boot_end" => Self::SecureBootEnd,
             "secure_boot_abort" => Self::SecureBootAbort,
+            "factory_reset" => Self::FactoryReset,
             "backup_export" => Self::BackupExport,
             "backup_import_begin" => Self::BackupImportBegin,
             "backup_import_write" => Self::BackupImportWrite,

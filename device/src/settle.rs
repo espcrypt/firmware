@@ -55,12 +55,27 @@ fn usual_table(flash: &mut esp_storage::FlashStorage) -> bool {
         && at(PartitionType::Data(DataPartitionSubType::Nvs), crate::storage::NVS_PARTITION_OFFSET, crate::layout::SMALL)
 }
 
+/// Has the next start erase everything kept on this board.
+pub fn request_wipe() -> Result<(), &'static str> {
+    let mut flash = Chip(esp_storage::FlashStorage::new());
+    if !usual_table(&mut flash.0) {
+        return Err("this board has an older layout: erase it with a new install over USB");
+    }
+    espcrypt_slots::request_wipe(&mut flash).map_err(|()| "could not start the reset; nothing was erased")
+}
+
 /// The size of the storage, with the board settled as far as it goes.
 #[inline(never)]
 pub fn run(flash: &mut Chip) -> Option<usize> {
     core::hint::black_box(&MARKER.0);
     if !usual_table(&mut flash.0) {
         return None;
+    }
+    if espcrypt_slots::wipe_requested(flash) {
+        espcrypt_slots::wipe(flash);
+        if espcrypt_slots::wipe_requested(flash) {
+            esp_hal::system::software_reset();
+        }
     }
     if espcrypt_slots::settle(flash, &RECOVERY_IMAGE, &RELEASE_KEY) == Next::Restart {
         esp_hal::system::software_reset();

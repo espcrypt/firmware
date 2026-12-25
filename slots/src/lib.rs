@@ -5,7 +5,8 @@
 //! ```text
 //! 0x009000  storage, part 1
 //! 0x070000  otadata: which of the two starts
-//! 0x073000  request: the recovery has to wait for an update
+//! 0x073000  request: the recovery has to wait for an update, or the firmware
+//!           has to erase the storage as it starts
 //! 0x080000  firmware (ota_0)
 //! 0x1f0000  storage, part 2
 //! 0x240000  recovery (ota_1)
@@ -243,6 +244,52 @@ pub fn update_requested(flash: &mut impl Flash) -> bool {
 
 pub fn clear_request(flash: &mut impl Flash) -> Result<(), ()> {
     if update_requested(flash) { flash.erase_sector(REQUEST) } else { Ok(()) }
+}
+
+const WIPE_MAGIC: [u8; 16] = *b"espcrypt:reset!!";
+
+/// Has the firmware erase the whole storage as it starts next.
+pub fn request_wipe(flash: &mut impl Flash) -> Result<(), ()> {
+    flash.write_sector(REQUEST, &WIPE_MAGIC)
+}
+
+pub fn wipe_requested(flash: &mut impl Flash) -> bool {
+    marked(flash, REQUEST, &WIPE_MAGIC)
+}
+
+/// Erases everything the owner kept on the board, for the next one. What
+/// starts the board stays: with secure boot on nothing else can be put there.
+/// The request goes last, so after a power cut the next start goes on with it.
+/// Do not go on starting while `wipe_requested` still holds after this: what
+/// is stored from then on would be erased too.
+pub fn wipe(flash: &mut impl Flash) {
+    let parts = [
+        STORAGE..STORAGE + STORAGE_SIZE,
+        MAIN + MAIN_SIZE..RECOVERY,
+        RECOVERY + RECOVERY_SIZE..STORAGE_END,
+    ];
+    // Without the layout the other parts belong to the two firmware slots, and
+    // this may be running from one of them.
+    let used = if large_storage(flash) { parts.len() } else { 1 };
+    for sector in parts.into_iter().take(used).flat_map(|part| part.step_by(SECTOR)) {
+        for _ in 0..3 {
+            if blank(flash, sector) {
+                break;
+            }
+            let _ = flash.erase_sector(sector);
+        }
+    }
+    for _ in 0..3 {
+        if !wipe_requested(flash) {
+            break;
+        }
+        let _ = flash.erase_sector(REQUEST);
+    }
+}
+
+fn blank(flash: &mut impl Flash, at: usize) -> bool {
+    let mut sector = [0u8; SECTOR];
+    flash.read(at, &mut sector).is_ok() && sector.iter().all(|byte| *byte == 0xff)
 }
 
 /// Whether the storage uses all of its parts. Once set this stays: what is

@@ -28,6 +28,15 @@ over by themselves at that update.
 | `protocol`, `vault-core` | The commands of the app, and the encrypted storage |
 | `bootloader`, `config`, `vendor` | Bootloader, settings, and libraries with changes |
 
+## Reset
+
+`Reset this espvault` in the app erases everything on a board, for its next
+owner or when the passphrase is lost: keys, passwords, passkeys, Wi-Fi and the
+passphrase itself. It goes over USB, and asks to press BOOT and then hold it for
+five seconds. The firmware stays, so it also works with secure boot on. Secure
+boot and the chip key are burned into the chip and cannot be turned off again,
+by anybody; a board with both is as good as new for its next owner.
+
 ## LED
 
 | LED | Meaning |
@@ -40,7 +49,7 @@ over by themselves at that update.
 | Light blue, fast blinking | Firmware update |
 | Blue, pulsing | Locked, reachable over Wi-Fi only |
 | White, blinking | Press BOOT to confirm (`espcrypt` and `espcrypt lite`) |
-| White, fast blinking | Now hold BOOT for two seconds |
+| White, fast blinking | Now hold BOOT for two seconds, or five for a reset |
 | Red, three times | Wrong passphrase |
 
 RGB LEDs fade smoothly. Single-color LEDs use the same timing as on/off pulses.
