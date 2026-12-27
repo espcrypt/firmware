@@ -1,5 +1,5 @@
-//! Bluetooth LE instead of Wi-Fi: the radio does one of the two. It is slower,
-//! but the radio sleeps nearly all the time, so the chip stays cooler.
+//! Bluetooth LE instead of Wi-Fi: the radio does one of the two. It is slower
+//! and the chip stays cooler. The radio sleeps while no computer is connected.
 //!
 //! Bluetooth only carries bytes. What goes over it is the same session as over
 //! Wi-Fi (`remote::serve`): only a computer that was paired with this board
@@ -22,7 +22,7 @@ use embassy_futures::{
     join::{join, join_array},
     select::select4,
 };
-use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex, pipe::Pipe, signal::Signal};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex, pipe::Pipe};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
 use trouble_host::att::{AttClient, AttReq};
@@ -46,12 +46,6 @@ const CHUNK: usize = 244;
 
 /// How long the board is easy to find after a start or a lost connection.
 const EASY_TO_FIND: Duration = Duration::from_secs(30);
-/// A single question, such as whether the board is still there, does not make
-/// the link quick; more of them within this time do.
-const SINGLE: Duration = Duration::from_secs(1);
-/// Quiet this long, and the radio sleeps again between the moments at which
-/// the board listens.
-const QUIET: Duration = Duration::from_secs(5);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -368,16 +362,10 @@ async fn accept<'a>(air: &Air<'a>) -> GattConnection<'a, 'a, Pool> {
 struct Bytes {
     inbox: Pipe<NoopRawMutex, 1024>,
     outbox: Pipe<NoopRawMutex, 1024>,
-    /// The computer sent something.
-    traffic: Signal<NoopRawMutex, ()>,
-    /// It still waits for the answer.
-    asked: Cell<bool>,
 }
 
 impl Bytes {
     async fn arrived(&self, mut data: &[u8]) {
-        self.asked.set(true);
-        self.traffic.signal(());
         // A full inbox holds the radio back: the computer then waits until
         // its write is answered.
         while !data.is_empty() {
@@ -389,7 +377,7 @@ impl Bytes {
 
 /// One connection, until the computer goes or its session ends.
 async fn serve(air: &Air<'_>, conn: &GattConnection<'_, '_, Pool>, shared: &'static Shared) {
-    let bytes = Box::new(Bytes { inbox: Pipe::new(), outbox: Pipe::new(), traffic: Signal::new(), asked: Cell::new(false) });
+    let bytes = Box::new(Bytes { inbox: Pipe::new(), outbox: Pipe::new() });
     let session = async {
         let (mut reader, mut writer) = (&bytes.inbox, &bytes.outbox);
         Box::pin(crate::remote::serve(shared, &mut reader, &mut writer, crate::remote::BLUETOOTH)).await;
@@ -407,7 +395,7 @@ async fn serve(air: &Air<'_>, conn: &GattConnection<'_, '_, Pool>, shared: &'sta
         conn.raw().disconnect();
         Timer::after_secs(5).await;
     };
-    select4(receive(air, conn, &bytes), session, send(air, conn, &bytes), pace(air, conn.raw(), &bytes)).await;
+    select4(receive(air, conn, &bytes), session, send(air, conn, &bytes), pace(air, conn.raw())).await;
 }
 
 async fn receive(air: &Air<'_>, conn: &GattConnection<'_, '_, Pool>, bytes: &Bytes) {
@@ -469,54 +457,35 @@ async fn send(air: &Air<'_>, conn: &GattConnection<'_, '_, Pool>, bytes: &Bytes)
             }
             Timer::after_millis(20).await;
         }
-        if value.last() == Some(&b'\n') {
-            bytes.asked.set(false);
-        }
     }
 }
 
-/// 15 ms is the shortest macOS takes.
-const QUICK: ConnectParams = params(15, 15, 0);
-/// The computer keeps its pace, but the board only has to listen every eighth
-/// time. It can still answer at once.
-const CALM: ConnectParams = params(30, 45, 7);
+/// One pace for as long as a computer is connected. The board used to listen
+/// only every eighth time, and to change the pace for every question: a
+/// question then took long, and a change or a sleep that went wrong cost the
+/// connection. 15 ms is the shortest macOS takes.
+const PACE: ConnectParams = ConnectParams {
+    min_connection_interval: Duration::from_millis(15),
+    max_connection_interval: Duration::from_millis(15),
+    max_latency: 0,
+    event_length: Duration::from_millis(0),
+    supervision_timeout: Duration::from_secs(6),
+};
 
-const fn params(least: u64, most: u64, latency: u16) -> ConnectParams {
-    ConnectParams {
-        min_connection_interval: Duration::from_millis(least),
-        max_connection_interval: Duration::from_millis(most),
-        max_latency: latency,
-        event_length: Duration::from_millis(0),
-        supervision_timeout: Duration::from_secs(6),
-    }
-}
-
-/// Makes the link quick while it is in use, and lets the radio sleep when it
-/// is not. The computer may turn each of these down; the link works anyway.
-async fn pace(air: &Air<'_>, conn: &Connection<'_, Pool>, bytes: &Bytes) {
-    let mut awake = Awake::new();
-    // More bytes in one radio packet, each sent in half the time.
+/// Keeps the radio awake and the link quick as long as it is there. The radio
+/// still sleeps while no computer is connected.
+async fn pace(air: &Air<'_>, conn: &Connection<'_, Pool>) {
+    let _awake = Awake::new();
+    // More bytes in one radio packet. Not the radio of twice the speed: that
+    // does not reach as far, and it is not what the link waits for.
     let _ = air.host.command(LeSetDataLength::new(conn.handle(), 251, 2120)).await;
-    let _ = conn.set_phy(air.host, PhyKind::Le2M).await;
-    let _ = conn.update_connection_params(air.host, &QUICK).await;
-    let mut quick = true;
+    // The computer first looks at what the board has.
+    Timer::after_secs(1).await;
+    let _ = conn.update_connection_params(air.host, &PACE).await;
     loop {
-        let more = with_timeout(if quick { QUIET } else { SINGLE }, bytes.traffic.wait()).await.is_ok();
-        if more && !quick {
-            let _ = conn.update_connection_params(air.host, &QUICK).await;
-            quick = true;
-        }
-        if more || bytes.asked.get() {
-            continue;
-        }
-        if core::mem::replace(&mut quick, false) {
-            let _ = conn.update_connection_params(air.host, &CALM).await;
-        }
         if let Ok(rssi) = conn.rssi(air.host).await {
             SIGNAL.store(i32::from(rssi), Ordering::Relaxed);
         }
-        drop(awake);
-        bytes.traffic.wait().await;
-        awake = Awake::new();
+        Timer::after_secs(10).await;
     }
 }
