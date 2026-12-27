@@ -7,6 +7,25 @@ use zeroize::Zeroize;
 
 use crate::commands::{SharedDeviceCommands, SharedDeviceHandler, lock_shared};
 
+/// The connection a session came in over.
+#[derive(Clone, Copy)]
+pub struct Way {
+    /// One of `crate::usage::VIA_*`.
+    via: u8,
+    /// Whether this session has to give up its place.
+    crowded: fn() -> bool,
+}
+
+pub const WIFI: Way = Way { via: crate::usage::VIA_WIFI, crowded: crate::wifi::give_up_place };
+pub const BLUETOOTH: Way = Way { via: crate::usage::VIA_BLUETOOTH, crowded: crate::ble::give_up_place };
+
+/// The session ends when the computer sends nothing for this long. One that
+/// left without closing (killed, asleep, another network) is otherwise only
+/// noticed late, and its session keeps a place the next one needs. The app
+/// asks for status more often, and connects again by itself.
+const IDLE: embassy_time::Duration = embassy_time::Duration::from_secs(120);
+/// The same before it has shown who it is.
+const UNKNOWN: embassy_time::Duration = embassy_time::Duration::from_secs(30);
 /// A session that was quiet this long can make place for another computer.
 const QUIET: embassy_time::Duration = embassy_time::Duration::from_secs(15);
 const QUIET_CHECK: embassy_time::Duration = embassy_time::Duration::from_secs(2);
@@ -96,11 +115,11 @@ impl SessionHandler {
         }
     }
 
-    async fn new(shared: &'static Shared) -> Self {
+    async fn new(shared: &'static Shared, via: u8) -> Self {
         let passkey_ready = lock_shared(shared).await.passkey_ready();
         Self {
             shared,
-            inner: SharedDeviceHandler::new(shared, passkey_ready).over(crate::usage::VIA_WIFI),
+            inner: SharedDeviceHandler::new(shared, passkey_ready).over(via),
             phase: Phase::Hello,
         }
     }
@@ -115,37 +134,29 @@ impl SessionHandler {
 /// and the reply is built in a boxed future, so a request does not need tens
 /// of KB of stack: the stack is shared by every task, and running past its end
 /// corrupted the tasks stored below it.
-///
-/// `idle`: end the session when the computer sends nothing for this long.
-/// Over Wi-Fi a computer that left without closing (killed, asleep, another
-/// network) is otherwise only noticed by TCP, and its session keeps a place
-/// the next one needs. The app and the TUI ask for status every few seconds
-/// and connect again by themselves when a session has ended.
 pub async fn serve<R: Read, W: Write>(
     shared: &'static Shared,
     reader: &mut R,
     writer: &mut W,
-    idle: Option<embassy_time::Duration>,
+    way: Way,
 ) {
-    let mut handler = SessionHandler::new(shared).await;
+    let mut handler = SessionHandler::new(shared, way.via).await;
     let mut request: Vec<u8> = Vec::new();
     let mut input = [0u8; 128];
     'session: loop {
-        let read = match idle {
-            Some(limit) => {
-                let since = embassy_time::Instant::now();
-                let mut read = core::pin::pin!(reader.read(&mut input));
-                loop {
-                    if let Ok(read) = embassy_time::with_timeout(QUIET_CHECK, read.as_mut()).await {
-                        break read;
-                    }
-                    let quiet = since.elapsed();
-                    if quiet >= limit || (quiet >= QUIET && crate::wifi::give_up_place()) {
-                        break 'session;
-                    }
+        let limit = if handler.ready() { IDLE } else { UNKNOWN };
+        let since = embassy_time::Instant::now();
+        let read = {
+            let mut read = core::pin::pin!(reader.read(&mut input));
+            loop {
+                if let Ok(read) = embassy_time::with_timeout(QUIET_CHECK, read.as_mut()).await {
+                    break read;
+                }
+                let quiet = since.elapsed();
+                if quiet >= limit || (quiet >= QUIET && (way.crowded)()) {
+                    break 'session;
                 }
             }
-            None => reader.read(&mut input).await,
         };
         let count = match read {
             Ok(0) | Err(_) => break,

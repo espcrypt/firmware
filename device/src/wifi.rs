@@ -163,7 +163,9 @@ impl Write for Steady<'_> {
 static COMMAND_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// The radio does not sleep as long as this exists.
-pub struct Awake;
+pub struct Awake {
+    _bluetooth: crate::ble::Awake,
+}
 
 impl Drop for Awake {
     fn drop(&mut self) {
@@ -172,7 +174,7 @@ impl Drop for Awake {
 }
 
 pub async fn wake_radio(settle: bool) -> Awake {
-    let awake = Awake;
+    let awake = Awake { _bluetooth: crate::ble::Awake::new() };
     COMMAND_RUNNING.store(true, Ordering::Relaxed);
     if active() {
         TRAFFIC.signal(());
@@ -244,21 +246,27 @@ fn keep_fast(_keep: bool) {
     crate::clock::keep_fast(_keep);
 }
 
-/// With Wi-Fi off the radio gets no power at all. The random numbers of the
-/// chip then get their noise from another source than the radio.
+/// The random numbers of the ESP32-S3 also get noise from its free running
+/// 8 MHz clock, enough by itself according to Espressif: the radio gives none
+/// while it sleeps or is off. Its ADC would put the temperature sensor off.
+#[cfg(feature = "chip-s3")]
+fn noise_from_clock() {
+    const RNG_CLOCK: u32 = 1 << 15;
+    esp_hal::peripherals::APB_CTRL::regs()
+        .wifi_clk_en()
+        .modify(|r, w| unsafe { w.bits(r.bits() | RNG_CLOCK) });
+    esp_hal::peripherals::LPWR::regs()
+        .clk_conf()
+        .modify(|_, w| w.dig_clk8m_en().set_bit());
+}
+
+/// With wireless off the radio gets no power at all. The random numbers of
+/// the chip then get their noise from another source than the radio.
 pub fn keep_off(rng: Rng, adc: esp_hal::peripherals::ADC1<'static>) {
-    // The ESP32-S3: its free running 8 MHz clock, enough by itself according
-    // to Espressif. Its ADC would put the temperature sensor off.
     #[cfg(feature = "chip-s3")]
     {
         let _ = adc;
-        const RNG_CLOCK: u32 = 1 << 15;
-        esp_hal::peripherals::APB_CTRL::regs()
-            .wifi_clk_en()
-            .modify(|r, w| unsafe { w.bits(r.bits() | RNG_CLOCK) });
-        esp_hal::peripherals::LPWR::regs()
-            .clk_conf()
-            .modify(|_, w| w.dig_clk8m_en().set_bit());
+        noise_from_clock();
     }
     // The others: that clock and the ADC. `rng` just reads the register.
     #[cfg(not(feature = "chip-s3"))]
@@ -307,6 +315,8 @@ pub fn init_radio(
     rng: Rng,
 ) -> Option<&'static EspWifiController<'static>> {
     let controller = esp_wifi::init(timer, rng).ok()?;
+    #[cfg(feature = "chip-s3")]
+    noise_from_clock();
     Some(CONTROLLER.init(controller))
 }
 
@@ -614,7 +624,6 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
                 shared,
                 &mut reader,
                 &mut writer,
-                Some(Duration::from_secs(120)),
             ))
             .await;
         }

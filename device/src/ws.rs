@@ -256,7 +256,6 @@ pub async fn serve<R: Read, W: Write>(
     shared: &'static Shared,
     reader: &mut R,
     writer: &mut W,
-    idle: Option<embassy_time::Duration>,
 ) {
     let mut head = [0u8; 8];
     let first = match embassy_time::with_timeout(GREETING, reader.read(&mut head[..4])).await {
@@ -265,7 +264,7 @@ pub async fn serve<R: Read, W: Write>(
     };
     let mut replay = Replay { head, pos: 0, len: first, inner: reader };
     if head[0] != b'G' {
-        crate::remote::serve(shared, &mut replay, writer, idle).await;
+        crate::remote::serve(shared, &mut replay, writer, crate::remote::WIFI).await;
         return;
     }
     let mut request: Vec<u8> = Vec::new();
@@ -303,5 +302,5 @@ pub async fn serve<R: Read, W: Write>(
     }
     let mut ws_reader = WsRead::new(replay);
     let mut ws_writer = WsWrite { inner: writer };
-    crate::remote::serve(shared, &mut ws_reader, &mut ws_writer, idle).await;
+    crate::remote::serve(shared, &mut ws_reader, &mut ws_writer, crate::remote::WIFI).await;
 }

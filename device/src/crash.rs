@@ -23,16 +23,43 @@ pub enum Stage {
     RadioInit,
     Wifi,
     Stable,
+    BleInit,
+    BleHost,
+    BleAdvertise,
 }
 
-const STAGE_NAMES: [&str; 6] = [
+const STAGE_NAMES: [&str; 9] = [
     "",
     "boot",
     "usb",
     "radio init",
     "wifi start",
     "stable",
+    "bluetooth controller start",
+    "bluetooth host start",
+    "bluetooth start",
 ];
+
+/// The start of the Bluetooth controller in steps: a hang there is somewhere
+/// in code of Espressif, and this says where.
+const BLE_STEP_BASE: u32 = 20;
+const BLE_STEP_NAMES: [&str; 9] = [
+    "",
+    "bluetooth rom data init",
+    "bluetooth osi register",
+    "bluetooth controller init",
+    "bluetooth after controller init",
+    "bluetooth phy enable",
+    "bluetooth controller enable",
+    "bluetooth vhci register",
+    "bluetooth init done",
+];
+
+/// Called by the esp-wifi in vendor/.
+#[unsafe(no_mangle)]
+pub fn espcrypt_ble_step(step: u8) {
+    unsafe { core::ptr::addr_of_mut!(STAGE).write_volatile(STAGE_MAGIC | (BLE_STEP_BASE + u32::from(step))) }
+}
 
 pub fn stage(stage: Stage) {
     unsafe { core::ptr::addr_of_mut!(STAGE).write_volatile(STAGE_MAGIC | stage as u32) }
@@ -44,7 +71,8 @@ fn previous_stage() -> &'static str {
         return "";
     }
     let code = (raw & 0xff) as usize;
-    STAGE_NAMES.get(code).copied().unwrap_or("")
+    let step = code.checked_sub(BLE_STEP_BASE as usize).and_then(|step| BLE_STEP_NAMES.get(step));
+    step.or(STAGE_NAMES.get(code)).copied().unwrap_or("")
 }
 
 static LAST: spin::Once<String> = spin::Once::new();

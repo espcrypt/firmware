@@ -20,7 +20,7 @@ use core::cell::Cell;
 use critical_section::Mutex;
 use sha2::{Digest, Sha256};
 
-/// Requests that came in over Wi-Fi and are still being handled. While any
+/// Requests that came in over the air and are still being handled. While any
 /// is, nothing here runs: hardening needs the board on USB and in reach.
 /// (A counter under a critical section: the ESP32-C3 has no atomic add.)
 static REMOTE_REQUESTS: Mutex<Cell<usize>> = Mutex::new(Cell::new(0));
@@ -74,7 +74,7 @@ pub fn chip_key_blockers(storage_ready: bool) -> Result<(), &'static str> {
     {
         use efuse::*;
         if !over_usb() {
-            return Err("connect the board with USB: this is not done over Wi-Fi");
+            return Err("connect the board with USB: this is not done over the air");
         }
         if crate::devkey::key_block().is_some() {
             return Err("the chip key is already on");
@@ -108,7 +108,7 @@ pub fn secure_boot_blockers(chip_key_on: bool, ota_active: bool) -> Result<(), &
         use efuse::*;
         let fuses = crate::devkey::fuses();
         if !over_usb() {
-            return Err("connect the board with USB: this is not done over Wi-Fi");
+            return Err("connect the board with USB: this is not done over the air");
         }
         if fuses.secure_boot {
             return Err("secure boot is already on");
@@ -299,7 +299,7 @@ pub fn check_bootloader(image: &[u8]) -> Result<(), &'static str> {
 pub fn write_bootloader(image: &[u8]) -> Result<(), &'static str> {
     let mut old = Vec::new();
     old.try_reserve_exact(image.len())
-        .map_err(|_| "not enough memory; turn Wi-Fi off on the board, restart it and try again")?;
+        .map_err(|_| "not enough memory; turn wireless off on the board and try again")?;
     old.resize(image.len(), 0);
     read_flash(0, &mut old)?;
     if old == image {

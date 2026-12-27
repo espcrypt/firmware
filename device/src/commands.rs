@@ -20,7 +20,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::storage::PersistentStore;
 
 const RADIO_WIFI_MIRROR: u32 = 1 << 1;
-const RADIO_FLAGS: u32 = RADIO_WIFI_MIRROR;
+const RADIO_BLE: u32 = 1 << 2;
+const RADIO_FLAGS: u32 = RADIO_WIFI_MIRROR | RADIO_BLE;
 const WIFI_SAFE_MODE_BOOTS: u8 = 3;
 
 fn device_identifier() -> String {
@@ -332,7 +333,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         Some((key, device_identifier(), secret, nonce))
     }
 
-    pub(crate) fn wifi_settings(&mut self) -> Option<(String, String, String, String)> {
+    /// What the radio does: Wi-Fi, Bluetooth or nothing.
+    pub(crate) fn radio_mode(&mut self) -> Option<crate::RadioMode> {
         let name = self
             .radio_status()
             .get("name")
@@ -345,8 +347,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .ok()
             .flatten()
             .unwrap_or(0);
+        let device_id = device_identifier();
         if flags & RADIO_WIFI_MIRROR == 0 {
-            return None;
+            return (flags & RADIO_BLE != 0).then_some(crate::RadioMode::Bluetooth { name, device_id });
         }
         let ssid = store
             .read_string(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("ssid"))
@@ -361,7 +364,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .ok()
             .flatten()
             .unwrap_or_default();
-        Some((ssid, password, name, device_identifier()))
+        Some(crate::RadioMode::Wifi(crate::wifi::Settings { ssid, password, name, device_id }))
     }
 
     pub(crate) fn radio_permitted(&mut self) -> bool {
@@ -2102,14 +2105,17 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         serde_json::json!({
             "supported": true,
             "name": name,
-            "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0 },
+            "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0, "ble": flags & RADIO_BLE != 0 },
             "ssid": ssid,
             "wifiConnected": crate::wifi::connected(),
             "wifiActive": crate::wifi::active(),
-            "rssi": crate::wifi::signal(),
+            "rssi": if crate::ble::active() { crate::ble::signal() } else { crate::wifi::signal() },
             "txPower": crate::wifi::power(),
             "radioOff": crate::wifi::powered_off(),
             "tooWarm": crate::wifi::too_warm(),
+            "bleActive": crate::ble::active(),
+            "bleConnected": crate::ble::connected(),
+            "bleStats": crate::ble::stats(),
             "ip": crate::wifi::address(),
             "port": crate::wifi::PORT,
             "safeMode": safe_mode,
@@ -2152,14 +2158,18 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 .unwrap_or_default();
             (flags, ssid)
         };
-        let mut flags = old_flags;
-        if let Some(enabled) = config
-            .get("features")
-            .and_then(|v| v.get("wifiMirror"))
-            .and_then(Value::as_bool)
-        {
-            flags = if enabled { flags | RADIO_WIFI_MIRROR } else { flags & !RADIO_WIFI_MIRROR };
-        }
+        let wanted = |feature: &str| config.get("features").and_then(|v| v.get(feature)).and_then(Value::as_bool);
+        let flags = match (wanted("wifiMirror"), wanted("ble")) {
+            (Some(true), Some(true)) => {
+                wipe_value(&mut config);
+                return (false, Some("choose Wi-Fi or Bluetooth: the radio does one of the two"), Value::Null);
+            }
+            (Some(true), _) => RADIO_WIFI_MIRROR,
+            (_, Some(true)) => RADIO_BLE,
+            (wifi, ble) => {
+                old_flags & !(if wifi.is_some() { RADIO_WIFI_MIRROR } else { 0 }) & !(if ble.is_some() { RADIO_BLE } else { 0 })
+            }
+        };
         let ssid = config
             .get("ssid")
             .and_then(Value::as_str)
@@ -2173,8 +2183,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 Value::Null,
             );
         }
-        let escalate = (flags & !old_flags) != 0 || ssid != old_ssid || password.is_some();
-        let _ = escalate;
         let Some(store) = self.store.as_mut() else {
             wipe_value(&mut config);
             return (false, Some("storage is not ready"), Value::Null);

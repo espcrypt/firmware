@@ -53,12 +53,12 @@ pub fn set_usb_data(connected: bool) {
     USB_DATA.store(connected, Ordering::Relaxed);
 }
 
-/// Wi-Fi is on and the USB cable only gives power: the espvault can only
+/// Wi-Fi or Bluetooth is on and the USB cable only gives power: it can only
 /// be reached wirelessly.
 fn wireless() -> bool {
     #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
     {
-        crate::wifi::active() && !USB_DATA.load(Ordering::Relaxed)
+        (crate::wifi::active() || crate::ble::active()) && !USB_DATA.load(Ordering::Relaxed)
     }
     #[cfg(not(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")))]
     {

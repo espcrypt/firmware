@@ -28,6 +28,14 @@ over by themselves at that update.
 | `protocol`, `vault-core` | The commands of the app, and the encrypted storage |
 | `bootloader`, `config`, `vendor` | Bootloader, settings, and libraries with changes |
 
+## Wireless
+
+A board can also be used without a cable: over Wi-Fi or over Bluetooth, one of
+the two, or neither. Bluetooth is slower and does not reach as far, but the
+board stays cooler and uses less power. Everything that goes over Wi-Fi goes
+over Bluetooth too, in the same encrypted session: only a computer that was
+paired over USB gets in.
+
 ## Reset
 
 `Reset this espvault` in the app erases everything on a board, for its next
@@ -47,7 +55,7 @@ by anybody; a board with both is as good as new for its next owner.
 | Yellow, fast blinking | Busy (unlocking, changing the passphrase, making a key) |
 | Purple, fast blinking | Backup or sync |
 | Light blue, fast blinking | Firmware update |
-| Blue, pulsing | Locked, reachable over Wi-Fi only |
+| Blue, pulsing | Locked, reachable over Wi-Fi or Bluetooth only |
 | White, blinking | Press BOOT to confirm (`espcrypt` and `espcrypt lite`) |
 | White, fast blinking | Now hold BOOT for two seconds, or five for a reset |
 | Red, three times | Wrong passphrase |

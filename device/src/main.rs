@@ -99,6 +99,7 @@ mod led;
     all(feature = "chip-s3", feature = "passkey-store")
 ))]
 mod usb_cdc;
+mod ble;
 mod wifi;
 mod mdns;
 mod remote;
@@ -222,13 +223,20 @@ async fn watchdog_task(
     }
 }
 
+/// What the radio does. One at a time.
+pub(crate) enum RadioMode {
+    Wifi(wifi::Settings),
+    Bluetooth { name: alloc::string::String, device_id: alloc::string::String },
+}
+
 #[embassy_executor::task]
 async fn radio_task(
     spawner: Spawner,
     timer_group: esp_hal::peripherals::TIMG1<'static>,
     wifi_radio: esp_hal::peripherals::WIFI<'static>,
     rng: Rng,
-    wifi_settings: (alloc::string::String, alloc::string::String, alloc::string::String, alloc::string::String),
+    bt: esp_hal::peripherals::BT<'static>,
+    mode: RadioMode,
     shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board>,
 ) {
     embassy_time::Timer::after_secs(1).await;
@@ -239,21 +247,15 @@ async fn radio_task(
         clock::keep_fast(false);
         return;
     };
-    let (ssid, password, name, device_id) = wifi_settings;
-    crash::stage(crash::Stage::Wifi);
-    wifi::start(
-        &spawner,
-        radio,
-        rng,
-        wifi_radio,
-        wifi::Settings {
-            ssid,
-            password,
-            name,
-            device_id,
-        },
-        shared_commands,
-    );
+    match mode {
+        RadioMode::Wifi(settings) => {
+            crash::stage(crash::Stage::Wifi);
+            wifi::start(&spawner, radio, rng, wifi_radio, settings, shared_commands);
+        }
+        RadioMode::Bluetooth { name, device_id } => {
+            let _ = spawner.spawn(ble::ble_task(radio, bt, name, device_id, shared_commands));
+        }
+    }
     embassy_time::Timer::after_secs(60).await;
     commands::lock_shared(shared_commands).await.reset_wifi_boots();
     crash::stop_radio_log();
@@ -359,7 +361,7 @@ async fn run(spawner: Spawner) {
         esp_println::println!("ESPCRYPT_BOOT:passkey-store-init-failed");
     }
     let passkey_ready = commands.passkey_ready();
-    let radio_mode = commands.wifi_settings().filter(|_| commands.radio_permitted());
+    let radio_mode = commands.radio_mode().filter(|_| commands.radio_permitted());
     let shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board> =
         SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
     #[cfg(all(
@@ -377,6 +379,7 @@ async fn run(spawner: Spawner) {
                 peripherals.TIMG1,
                 peripherals.WIFI,
                 rng,
+                peripherals.BT,
                 radio_mode,
                 shared_commands,
             ))
