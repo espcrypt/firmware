@@ -1,0 +1,37 @@
+name: where
+
+# Where the work for Linux is done: on the PC of the maker when that answers
+# within half a minute, and otherwise (it is off, or busy) on a computer of
+# GitHub. Pull requests never go to the PC, and it refuses them itself as well:
+# see .github/pc/setup.sh of the manager.
+on:
+  workflow_call:
+    outputs:
+      runner: { value: "${{ jobs.ask.outputs.runner }}" }
+
+jobs:
+  ask:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { actions: write }
+    outputs: { runner: "${{ steps.ask.outputs.runner }}" }
+    steps:
+      # A job for a computer that is off waits a day, and cannot be taken back
+      # on its own. So a run of its own asks first: that one can be cancelled.
+      - id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"; runner=ubuntu-latest
+          case $GITHUB_EVENT_NAME:$GITHUB_REF in push:refs/heads/*|workflow_dispatch:refs/heads/*)
+            if id=$(gh api "$api/workflows/pc.yml/dispatches" -f ref=main --jq .workflow_run_id) && [ -n "$id" ]; then
+              for _ in $(seq 15); do
+                sleep 2
+                state=$(gh api "$api/runs/$id/jobs" --jq '.jobs[0].status // empty') || continue
+                case $state in in_progress|completed) runner=espcrypt-pc; break ;; esac
+              done
+              [ "$runner" = espcrypt-pc ] || gh api -X POST "$api/runs/$id/cancel" || true
+            fi ;;
+          esac
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Linux::$runner"

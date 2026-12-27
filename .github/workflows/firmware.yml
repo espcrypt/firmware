@@ -13,14 +13,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  where:
+    uses: ./.github/workflows/where.yml
+    permissions: { actions: write }
+
   build:
-    runs-on: ubuntu-latest
-    container: espressif/idf:v5.4.2
+    needs: where
+    runs-on: ${{ needs.where.outputs.runner }}
+    # The PC has the same ESP-IDF, without a container.
+    container: ${{ needs.where.outputs.runner == 'ubuntu-latest' && 'espressif/idf:v5.4.2' || '' }}
+    timeout-minutes: 60
+    permissions: { contents: read }
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0, persist-credentials: false }
       - id: v
         shell: bash
         run: |

@@ -1,0 +1,13 @@
+name: pc
+
+# Only an answer: where.yml starts this to see whether the PC is on and free.
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  here:
+    runs-on: espcrypt-pc
+    timeout-minutes: 2
+    steps:
+      - run: nproc
