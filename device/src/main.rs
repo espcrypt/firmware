@@ -444,10 +444,10 @@ async fn run(spawner: Spawner) {
         add_heap(0x3FFB_0000, 0x3FFC_0000);
     }
     #[cfg(feature = "chip-esp32")]
-    let settings = {
-        screen::recall_time();
+    let (clock, settings) = {
+        let clock = screen::recall_time(peripherals.LPWR);
         commands.note_network();
-        commands.screen_settings()
+        (clock, commands.screen_settings())
     };
     let shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board> =
         SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
@@ -461,6 +461,7 @@ async fn run(spawner: Spawner) {
     #[cfg(feature = "chip-esp32")]
     {
         let hardware = screen::Hardware {
+            clock,
             picture: panel::Parts {
                 spi: peripherals.SPI2,
                 dma: peripherals.DMA_SPI2,

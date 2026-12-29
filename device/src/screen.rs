@@ -281,28 +281,28 @@ impl Gauge {
 const TRUSTED: u64 = 2 * 60 * 60;
 const YEAR_2020: u64 = 1_600_000_000;
 
-fn rtc() -> Rtc<'static> {
-    // Safe: the clock is only read and set, by one task.
-    Rtc::new(unsafe { chip::LPWR::steal() })
-}
-
-fn keep_time() {
+fn keep_time(clock: &Rtc<'static>) {
     if let Some(now) = crate::usage::now() {
-        rtc().set_current_time_us(now * 1_000_000);
+        clock.set_current_time_us(now * 1_000_000);
         chip::LPWR::regs().store0().write(|w| unsafe { w.bits(now as u32) });
     }
 }
 
-/// The time of before a restart or a sleep that was not long.
-pub fn recall_time() {
+/// The time of before a restart or a sleep that was not long. This is before the
+/// radio starts and gives the clock to keep: making another one takes the power
+/// from the radio, which then never comes back.
+pub fn recall_time(power: chip::LPWR<'static>) -> Rtc<'static> {
+    let clock = Rtc::new(power);
     let kept = u64::from(chip::LPWR::regs().store0().read().bits());
-    let now = rtc().current_time_us() / 1_000_000;
+    let now = clock.current_time_us() / 1_000_000;
     if kept > YEAR_2020 && now >= kept && now - kept < TRUSTED {
         crate::usage::set_time(now);
     }
+    clock
 }
 
 pub struct Hardware {
+    pub clock: Rtc<'static>,
     pub picture: Parts,
     pub ledc: chip::LEDC<'static>,
     pub light: chip::GPIO21<'static>,
@@ -344,7 +344,7 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
             board.battery = gauge.read();
         }
         if round % 1500 == 0 {
-            keep_time();
+            keep_time(&hardware.clock);
         }
         if ui.light() == 0 {
             light.set(0);
@@ -366,7 +366,7 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     // A command that hangs does not keep the board on. What it did not save is
     // lost, but the storage stays whole.
     let _ = with_timeout(Duration::from_secs(20), READY.wait()).await;
-    keep_time();
+    keep_time(&hardware.clock);
     while touch.is_down() {
         Timer::after_millis(50).await;
     }
