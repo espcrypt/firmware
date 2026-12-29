@@ -10,6 +10,7 @@ installs and updates it for you.
 | --- | --- | --- |
 | `espcrypt` | Vault, passkeys, SSH keys and security features | ESP32-S3 |
 | `espcrypt lite` | Vault and SSH keys | ESP32-C3 and ESP32-C6 |
+| `espcrypt cyd` | Vault, passkeys and SSH keys, all on a touch screen | Freenove FNK0114B: ESP32 with a 2.8 inch screen |
 
 ## Updates and storage
 
@@ -25,8 +26,28 @@ over by themselves at that update.
 | `device` | The firmware |
 | `recovery` | The recovery that writes the firmware |
 | `slots` | Where everything is in flash, and the signature check |
+| `touch` | The pages of `espcrypt cyd` |
 | `protocol`, `vault-core` | The commands of the app, and the encrypted storage |
 | `bootloader`, `config`, `vendor` | Bootloader, settings, and libraries with changes |
+
+## The board with a touch screen
+
+`espcrypt cyd` needs no computer: everything in the vault can be made, seen and
+removed on its screen, and it needs no button. The passphrase is a PIN of 4 to 64
+digits there, because it is typed on the screen. A computer that wants to
+sign in, sign, fill in a password or open a vault gets its answer on the screen:
+yes or no. It can also ask the app on a paired computer to open, close or make a
+vault, over the cable, Wi-Fi or Bluetooth.
+
+A memory card (FAT32) can hold encrypted backups and single items, and the board
+can copy, move, rename and delete what is on the card, or format it. The files
+open with the PIN the board had when it made them, so a short PIN also makes a
+weak backup. It works on its USB port with or without a battery; with a battery
+it turns itself off after a while and a touch turns it on again.
+
+The ESP32 is an older chip than the ESP32-S3. This firmware does not use its
+secure boot or flash encryption, and the board is no security key over USB: its
+passkeys go through the browser extension of the app.
 
 ## Wireless
 
