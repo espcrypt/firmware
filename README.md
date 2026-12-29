@@ -43,7 +43,8 @@ A memory card (FAT32) can hold encrypted backups and single items, and the board
 can copy, move, rename and delete what is on the card, or format it. The files
 open with the PIN the board had when it made them, so a short PIN also makes a
 weak backup. It works on its USB port with or without a battery; with a battery
-it turns itself off after a while and a touch turns it on again.
+it turns itself off after a while without the cable, and a touch turns it on
+again.
 
 The ESP32 is an older chip than the ESP32-S3. This firmware does not use its
 secure boot or flash encryption, and the board is no security key over USB: its

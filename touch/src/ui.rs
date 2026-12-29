@@ -84,6 +84,8 @@ pub struct Ui {
     /// The first row of the list when the finger came down.
     drag: Option<usize>,
     idle: u32,
+    /// How long there is no power on the cable.
+    loose: u32,
     dark: bool,
     /// The board is at work, with what to say meanwhile. Without a text the
     /// page stays as it is.
@@ -123,6 +125,7 @@ impl Ui {
             ignore: held,
             drag: None,
             idle: 0,
+            loose: 0,
             dark: false,
             work: None,
             next: None,
@@ -498,6 +501,8 @@ impl Ui {
     /// Screen off, lock and deep sleep.
     fn power(&mut self, board: &mut dyn Board) {
         self.idle += 1;
+        let cable = self.status.battery.is_some_and(|b| b.cable);
+        self.loose = if cable { 0 } else { self.loose.saturating_add(1) };
         match self.status.battery.map(|b| b.charge) {
             Some(Charge::Empty) => {
                 self.empty += 1;
@@ -525,11 +530,13 @@ impl Ui {
         let idle = self.idle;
         let passed = |time: u16, unit: u32| time > 0 && idle >= u32::from(time) * unit * TICKS;
         let open = self.status.lock == Lock::Open;
-        let off = self.settings.off_after;
-        if passed(if open { off } else { off.min(LOCKED_OFF) }, 60) && !self.status.talking && self.status.battery.is_some() {
+        let off = if open { self.settings.off_after } else { self.settings.off_after.min(LOCKED_OFF) };
+        let done = passed(off, 60) && !self.status.talking && self.status.battery.is_some();
+        // On the cable it stays on, so that a computer finds it, and only locks.
+        if done && self.loose >= u32::from(off) * 60 * TICKS {
             return board.turn_off();
         }
-        if open && passed(self.settings.lock_after, 60) && !self.status.working && self.work.is_none() {
+        if open && (done && cable || passed(self.settings.lock_after, 60)) && !self.status.working && self.work.is_none() {
             self.run(Job::Lock, None, board);
         }
         if !self.dark && !self.setting_up() && passed(self.settings.dark_after, 1) {

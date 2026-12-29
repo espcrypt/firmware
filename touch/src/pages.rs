@@ -792,7 +792,12 @@ fn power(v: &mut View, settings: &Settings, battery: Option<Battery>) {
     v.steps(first, 0, Text::LockAfter, &lock);
     v.steps(second, 1, Text::OffAfter, &off);
     let y = second.1 + 66;
-    v.center(y + 6, &SMALL, MUTE, v.say(if battery.is_some() { Text::OffRule } else { Text::StaysOn }));
+    let rule = match battery {
+        None => Text::StaysOn,
+        Some(b) if b.cable => Text::OnCable,
+        _ => Text::OffRule,
+    };
+    v.center(y + 6, &SMALL, MUTE, v.say(rule));
     if let Some(b) = battery {
         let mut state = format!("{}%   {}.{:02} V", b.percent, b.millivolts / 1000, b.millivolts % 1000 / 10);
         if b.cable {
