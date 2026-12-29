@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["device", "protocol", "recovery", "slots", "vault-core"]
+members = ["device", "protocol", "recovery", "slots", "touch", "vault-core"]
 
 [patch.crates-io]
 esp-nvs = { path = "vendor/esp-nvs" }

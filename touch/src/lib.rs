@@ -1,0 +1,20 @@
+//! The screen of an espcrypt board: what is on it and what a touch does. It
+//! knows no pins and no vault, so it also runs on a computer: `Ui` draws on a
+//! `Canvas` and asks a `Board` for everything else.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod board;
+pub mod canvas;
+pub mod font;
+mod keys;
+mod kit;
+mod pages;
+pub mod pen;
+pub mod text;
+mod time;
+mod ui;
+
+pub use ui::{TICKS, Ui};
