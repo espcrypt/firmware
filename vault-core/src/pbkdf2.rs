@@ -13,6 +13,10 @@ const YIELD_EVERY: u32 = 128;
 /// starts the work sets it back.
 pub static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
+pub fn note_rounds(count: u32) {
+    ROUNDS.store(ROUNDS.load(Ordering::Relaxed) + count, Ordering::Relaxed);
+}
+
 pub async fn derive_key_async(pin: &[u8], salt: &[u8; 16]) -> [u8; 32] {
     derive_key_rounds_async(pin, salt, PBKDF2_ROUNDS).await
 }
@@ -48,7 +52,7 @@ pub async fn derive_key_rounds_async(pin: &[u8], salt: &[u8; 16], rounds: u32) -
             result[i] ^= u[i];
         }
         if round % YIELD_EVERY == 0 {
-            ROUNDS.store(ROUNDS.load(Ordering::Relaxed) + YIELD_EVERY, Ordering::Relaxed);
+            note_rounds(YIELD_EVERY);
             YieldOnce(false).await;
         }
     }

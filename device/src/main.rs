@@ -95,6 +95,9 @@ mod usage;
 mod presence;
 #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
 mod sha_hw;
+#[cfg(feature = "chip-esp32")]
+#[path = "sha_hw_esp32.rs"]
+mod sha_hw;
 #[cfg(all(
     feature = "passkey-store",
     any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
@@ -330,7 +333,7 @@ async fn run(spawner: Spawner) {
         entropy::fill_pool(peripherals.RNG, adc.reborrow());
         Rng::new(unsafe { esp_hal::peripherals::RNG::steal() })
     };
-    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3", feature = "chip-esp32"))]
     core::mem::forget(esp_hal::sha::Sha::new(peripherals.SHA));
     rsa_hw::install(peripherals.RSA);
     // Before anything else uses SHA: the HMAC peripheral computes with it.
@@ -369,11 +372,9 @@ async fn run(spawner: Spawner) {
             static _heap_end: u8;
         }
         add_heap(core::ptr::addr_of!(_heap_start) as usize, core::ptr::addr_of!(_heap_end) as usize);
-        let reclaimed = core::ptr::addr_of!(RECLAIMED_HEAP) as usize;
-        add_heap(reclaimed, reclaimed + RECLAIMED);
-        // The stacks of the ROM, which has no use for them anymore.
-        add_heap(0x3FFE_0440, 0x3FFE_3F20);
-        add_heap(0x3FFE_4350, 0x3FFE_7E30);
+        // Right before this is a stack of the ROM, which has no use for it
+        // anymore.
+        add_heap(0x3FFE_4350, core::ptr::addr_of!(RECLAIMED_HEAP) as usize + RECLAIMED);
     }
     // The rest goes to the stack: making a P-384 key takes about 67 KB of it.
     #[cfg(feature = "chip-c3")]
@@ -423,9 +424,12 @@ async fn run(spawner: Spawner) {
     }
     let passkey_ready = commands.passkey_ready();
     let radio_mode = commands.radio_mode().filter(|_| commands.radio_permitted());
-    // Memory at a fixed place that only Bluetooth needs.
+    // Memory at a fixed place that only Bluetooth needs, or else the other
+    // stack of the ROM. The heap takes no more than three pieces.
     #[cfg(feature = "chip-esp32")]
-    if !matches!(radio_mode, Some(RadioMode::Bluetooth { .. })) {
+    if matches!(radio_mode, Some(RadioMode::Bluetooth { .. })) {
+        add_heap(0x3FFE_0440, 0x3FFE_3F20);
+    } else {
         add_heap(0x3FFB_0000, 0x3FFC_0000);
     }
     #[cfg(feature = "chip-esp32")]

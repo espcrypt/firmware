@@ -158,7 +158,7 @@ pub fn last() -> &'static str {
 fn panic(info: &core::panic::PanicInfo) -> ! {
     record(format_args!("{info}"));
     esp_println::println!("ESPCRYPT_PANIC:{info}");
-    esp_hal::system::software_reset()
+    restart()
 }
 
 #[unsafe(no_mangle)]
@@ -166,6 +166,13 @@ fn custom_halt() -> ! {
     if unsafe { core::ptr::addr_of!(CRASH_MAGIC).read_volatile() } != MAGIC {
         record(format_args!("cpu exception"));
     }
+    restart()
+}
+
+fn restart() -> ! {
+    // The serial port of this one still sends what was printed.
+    #[cfg(feature = "chip-esp32")]
+    esp_hal::delay::Delay::new().delay_millis(30);
     esp_hal::system::software_reset()
 }
 

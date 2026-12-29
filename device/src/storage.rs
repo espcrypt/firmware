@@ -233,6 +233,24 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
         derive_key(pin, salt, espcrypt_vault_core::PBKDF2_ROUNDS, blocks).await
     }
 
+    #[cfg(feature = "chip-esp32")]
+    async fn accelerated_key(&mut self, pin: &[u8], salt: &[u8; 16]) -> Option<[u8; 32]> {
+        use crate::sha_hw::{KDF_MODE, derive_key};
+        use core::sync::atomic::Ordering;
+        use zeroize::Zeroize;
+        const TRIAL_ROUNDS: u32 = 200;
+        let mut expected = espcrypt_vault_core::derive_key_rounds_async(pin, salt, TRIAL_ROUNDS).await;
+        let mut trial = derive_key(pin, salt, TRIAL_ROUNDS).await;
+        let same = trial == Some(expected);
+        expected.zeroize();
+        trial.zeroize();
+        KDF_MODE.store(if same { 1 } else { 3 }, Ordering::Relaxed);
+        if !same {
+            return None;
+        }
+        derive_key(pin, salt, espcrypt_vault_core::PBKDF2_ROUNDS).await
+    }
+
     fn sealed(&mut self) -> Result<Option<alloc::vec::Vec<u8>>, StoreError> {
         self.try_read_blob(&VAULT_NAMESPACE, &SEALED_KEY).map_err(store_error)
     }

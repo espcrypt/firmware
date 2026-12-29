@@ -4352,11 +4352,11 @@ fn led_status() -> Value {
 
 /// Whether the last unlock used the SHA accelerator.
 fn kdf_name() -> &'static str {
-    #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
+    #[cfg(any(feature = "chip-s3", feature = "chip-c3", feature = "chip-esp32"))]
     {
         crate::sha_hw::kdf_name()
     }
-    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3")))]
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-c3", feature = "chip-esp32")))]
     {
         "software"
     }
@@ -4424,7 +4424,12 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         {
             let used = request.command().is_some_and(|command| !crate::presence::by_itself(command, request.peek == Some(true)));
             crate::screen::heard(used);
-            crate::screen::counts(if request.command() == Some(Command::ChangePin) { 2 } else { 1 });
+            crate::screen::counts(match request.command() {
+                // A new key is made twice, to compare.
+                Some(Command::ChangePin) => 3,
+                Some(Command::SetupPin) => 2,
+                _ => 1,
+            });
         }
         if !matches!(request.command(), Some(Command::Lock | Command::Leave | Command::PassphraseMode)) {
             self.auto_unlock().await;

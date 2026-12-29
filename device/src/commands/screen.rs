@@ -300,7 +300,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     async fn job(&mut self, job: Job) -> Reply {
         match job {
-            Job::Setup(pin) => done(self.ask_self("setup_pin", |r| r.pin = Some(Cow::Owned(pin.to_string()))).await),
+            Job::Setup(pin) => {
+                // A new key is made twice, to compare.
+                screen::counts(2);
+                done(self.ask_self("setup_pin", |r| r.pin = Some(Cow::Owned(pin.to_string()))).await)
+            }
             // A backup of a board without a passphrase can be on this one.
             Job::Unlock(_) if self.no_passphrase() => {
                 self.auto_unlock().await;
@@ -312,7 +316,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 done(self.ask_self("passphrase_mode", |r| (r.label, r.new_pin) = (Some("on".into()), Some(new))).await)
             }
             Job::Change { old, new } => {
-                screen::counts(2);
+                screen::counts(3);
                 let (old, new) = (Cow::Owned(old.to_string()), Cow::Owned(new.to_string()));
                 done(self.ask_self("change_pin", |r| (r.pin, r.new_pin) = (Some(old), Some(new))).await)
             }
