@@ -10,6 +10,8 @@ pub static LARGE: Font = Font(include_bytes!("../glyphs/large.bin"));
 /// Only digits, a colon and a percent sign.
 pub static DIGITS: Font = Font(include_bytes!("../glyphs/digits.bin"));
 pub static ICONS: Font = Font(include_bytes!("../glyphs/icons.bin"));
+/// The same icons, larger.
+pub static BIG: Font = Font(include_bytes!("../glyphs/big.bin"));
 
 const HEAD: usize = 4;
 const ENTRY: usize = 8;

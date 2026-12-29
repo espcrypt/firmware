@@ -28,8 +28,6 @@ pub struct Typing<G> {
     pub shift: Shift,
     /// Large digits in place of letters.
     pub digits: bool,
-    /// Letters or digits can be chosen.
-    pub both: bool,
     /// The picture can be put on its side for this page alone.
     pub turns: bool,
     /// The last sign is shown for a moment.
@@ -44,6 +42,8 @@ pub enum Shift {
 }
 
 const PEEK: u8 = 10;
+/// What stays free around the keyboard.
+const RIM: i32 = 4;
 
 impl<G> Typing<G> {
     pub fn new(goal: G, title: Text, least: usize, most: usize) -> Self {
@@ -61,7 +61,6 @@ impl<G> Typing<G> {
             layer: Layer::Letters,
             shift: Shift::Off,
             digits: false,
-            both: false,
             turns: false,
             peek: 0,
         }
@@ -77,8 +76,9 @@ impl<G> Typing<G> {
         typing
     }
 
-    pub fn secret(goal: G, title: Text, digits: bool) -> Self {
-        Self { secret: true, both: true, digits, ..Self::new(goal, title, 4, 64) }
+    /// The passphrase of this board is only digits: those can be large.
+    pub fn secret(goal: G, title: Text) -> Self {
+        Self { secret: true, digits: true, ..Self::new(goal, title, 4, 64) }
     }
 
     /// Only digits, such as a date.
@@ -119,7 +119,6 @@ impl<G> Typing<G> {
                 self.shift = Shift::Off;
             }
             Act::Show => self.show = !self.show,
-            Act::Pad => self.digits = !self.digits,
             _ => {}
         }
     }
@@ -134,15 +133,9 @@ impl<G> Typing<G> {
     }
 
     pub fn view(&self, v: &mut View) {
-        // Letters or digits, and letters on a screen on its side.
         let mut x = v.w;
-        if self.both {
-            x -= 39;
-            let icon = if self.digits { Icon::Keyboard } else { Icon::Pad };
-            v.icon_button(rect(x, 2, 36, 36), Act::Pad, icon, TEXT);
-        }
         if self.turns && !self.digits {
-            x -= 39;
+            x -= 40;
             v.icon_button(rect(x, 2, 36, 36), Act::Turn, Icon::Again, TEXT);
         }
         v.title(v.say(self.title), v.w - x);
@@ -183,7 +176,7 @@ impl<G> Typing<G> {
         if self.secret {
             let icon = if self.show { Icon::Hidden } else { Icon::Eye };
             v.touch(rect(at.right() - 46, y, 46, 42), Act::Show);
-            v.icon(at.right() - 32, y + 10, icon, MUTE);
+            v.icon(at.right() - 34, y + 9, icon, MUTE);
         }
     }
 
@@ -210,14 +203,15 @@ impl<G> Typing<G> {
             (true, true) => (ACCENT_HI, ON_ACCENT),
         };
         v.round(at, 6, under);
-        v.icon(at.x + (at.w - 22) / 2, at.y + (at.h - 22) / 2, Icon::Check, ink);
+        v.icon(at.x + (at.w - 24) / 2, at.y + (at.h - 24) / 2, Icon::Check, ink);
     }
 
     fn keyboard(&self, v: &mut View) {
-        let high = if v.wide() { 34 } else { 44 };
-        let top = v.h - 4 * high;
+        // A finger cannot reach the very edge: the case is higher there.
+        let high = if v.wide() { 33 } else { 43 };
+        let top = v.h - RIM - 4 * high;
         let rows = rows(self.layer, v.language);
-        let wide = v.w / 10;
+        let wide = (v.w - 2 * RIM) / 10;
         for (row, signs) in rows.into_iter().enumerate() {
             let count = signs.chars().count() as i32;
             let left = (v.w - count * wide) / 2;
@@ -237,17 +231,18 @@ impl<G> Typing<G> {
                             Shift::Once => ACCENT,
                             Shift::Stay => WARN,
                         };
-                        v.icon_button(rect(0, y, side, high).smaller(1), Act::Shift, Icon::Shift, color);
+                        v.icon_button(rect(RIM, y, side - RIM, high).smaller(1), Act::Shift, Icon::Shift, color);
                     }
-                    Layer::Signs => word(v, rect(0, y, side, high), Act::Layer(Layer::MoreSigns), "{&}"),
-                    Layer::MoreSigns => word(v, rect(0, y, side, high), Act::Layer(Layer::Signs), "123"),
+                    Layer::Signs => word(v, rect(RIM, y, side - RIM, high), Act::Layer(Layer::MoreSigns), "{&}"),
+                    Layer::MoreSigns => word(v, rect(RIM, y, side - RIM, high), Act::Layer(Layer::Signs), "123"),
                 }
-                v.icon_button(rect(end, y, v.w - end, high).smaller(1), Act::Erase, Icon::Erase, TEXT);
+                v.icon_button(rect(end, y, v.w - RIM - end, high).smaller(1), Act::Erase, Icon::Erase, TEXT);
             }
         }
         let y = top + 3 * high;
-        // In tenths of the width.
-        let at = |from: i32, to: i32| rect(from * v.w / 20, y, (to - from) * v.w / 20, high);
+        // In halves of a key.
+        let left = (v.w - 10 * wide) / 2;
+        let at = |from: i32, to: i32| rect(left + from * wide / 2, y, (to - from) * wide / 2, high);
         let (signs, letters) = (at(0, 3), at(3, 6));
         let (comma, space, dot, enter) = (at(6, 8), at(8, 14), at(14, 16), at(16, 20));
         if matches!(self.layer, Layer::Letters | Layer::Accents) {
@@ -294,7 +289,7 @@ fn word(v: &mut View, at: Rect, act: Act, text: &str) {
 
 /// The middle of a key and its row.
 fn place(layer: Layer, language: Language, sign: char, w: i32) -> Option<(i32, i32)> {
-    let wide = w / 10;
+    let wide = (w - 2 * RIM) / 10;
     rows(layer, language).into_iter().zip(0..).find_map(|(signs, row)| {
         let count = signs.chars().count() as i32;
         let index = signs.chars().position(|s| s == sign)? as i32;

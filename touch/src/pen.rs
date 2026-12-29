@@ -49,6 +49,14 @@ impl Pen {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Calibration([i32; 6]);
 
+/// Measured on a board. The others of its kind are close enough to it to use
+/// at once; whoever wants it to be exact touches the crosses.
+impl Default for Calibration {
+    fn default() -> Self {
+        Self([-19, -4327, 17_009_012, 5371, 104, -744_980])
+    }
+}
+
 /// Where the crosses are, and one in the middle to check with.
 pub const CROSSES: [(i32, i32); 5] = [(28, 28), (211, 28), (211, 291), (28, 291), (120, 160)];
 const CORNERS: usize = 4;

@@ -22,6 +22,11 @@ pub enum Act {
     Down,
     Find,
     Add,
+    /// Starts to choose more things at once, and what to do with them.
+    Choose,
+    Copy,
+    Move,
+    Delete,
     Yes,
     Longer,
     No,
@@ -32,7 +37,6 @@ pub enum Act {
     Shift,
     Layer(Layer),
     Show,
-    Pad,
     Turn,
     Enter,
 }
@@ -75,13 +79,36 @@ pub enum Icon {
     Again,
     Chevron,
     Password,
-    Keyboard,
-    Pad,
     Language,
     Light,
-    Storage,
-    Person,
+    Chip,
+    Finger,
+    Vault,
+    Open,
+    Extension,
+    Action,
+    Card,
+    Folder,
+    Copy,
+    Move,
+    Cancel,
+    Choose,
+    Keep,
     Logo = 0xE100,
+}
+
+impl Icon {
+    /// Things of one group have one colour.
+    pub fn color(self) -> Color {
+        match self {
+            Icon::Clock | Icon::Language | Icon::Wifi | Icon::Bluetooth | Icon::Computer => BLUE,
+            Icon::Key | Icon::Shield | Icon::Light | Icon::Folder => AMBER,
+            Icon::Finger | Icon::Open | Icon::Power => GOOD,
+            Icon::Vault | Icon::Extension => PINK,
+            Icon::Trash | Icon::Warning => BAD_HI,
+            _ => ACCENT,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,6 +128,8 @@ pub const BUTTON: i32 = 46;
 pub const TOOLS: i32 = 54;
 /// The width of the mark of the app.
 const LOGO: i32 = 75;
+const ICON: i32 = 24;
+const BIG_ICON: i32 = 36;
 
 pub struct View<'a> {
     canvas: Option<&'a mut dyn Canvas>,
@@ -167,6 +196,12 @@ impl<'a> View<'a> {
     pub fn icon(&mut self, x: i32, y: i32, icon: Icon, color: Color) {
         if let Some(letter) = char::from_u32(icon as u32) {
             self.text(x, y, &ICONS, color, letter.encode_utf8(&mut [0; 4]));
+        }
+    }
+
+    pub fn big_icon(&mut self, x: i32, y: i32, icon: Icon, color: Color) {
+        if let Some(letter) = char::from_u32(icon as u32) {
+            self.text(x, y, &BIG, color, letter.encode_utf8(&mut [0; 4]));
         }
     }
 
@@ -238,7 +273,34 @@ impl<'a> View<'a> {
     pub fn icon_button(&mut self, at: Rect, act: Act, icon: Icon, color: Color) {
         let down = self.touch(at, act);
         self.round(at, 8, if down { PRESSED } else { CARD });
-        self.icon(at.x + (at.w - 22) / 2, at.y + (at.h - 22) / 2, icon, color);
+        self.icon(at.x + (at.w - ICON) / 2, at.y + (at.h - ICON) / 2, icon, color);
+    }
+
+    /// The same with its text next to the icon.
+    pub fn wide_button(&mut self, at: Rect, act: Act, icon: Icon, text: Text) {
+        let down = self.touch(at, act);
+        self.round(at, 8, if down { PRESSED } else { CARD });
+        let text = self.say(text);
+        let x = at.x + (at.w - ICON - 8 - BODY.width(text)) / 2;
+        self.icon(x, at.y + (at.h - ICON) / 2, icon, TEXT);
+        self.text(x + ICON + 8, at.y + (at.h - BODY.line()) / 2, &BODY, INK, text);
+    }
+
+    /// Things to do, or groups to open, side by side in `at`.
+    pub fn tiles(&mut self, at: Rect, across: i32, tiles: &[(Act, Icon, Text)]) {
+        let down = (tiles.len() as i32 + across - 1) / across;
+        let wide = (at.w - (across - 1) * GAP) / across;
+        let high = ((at.h - (down - 1) * GAP) / down).min(92);
+        for (i, (act, icon, text)) in tiles.iter().enumerate() {
+            let (column, row) = (i as i32 % across, i as i32 / across);
+            let place = rect(at.x + column * (wide + GAP), at.y + row * (high + GAP), wide, high);
+            let down = self.touch(place, *act);
+            let color = icon.color();
+            self.round(place, 12, if down { PRESSED } else { CARD });
+            let top = place.y + (high - BIG_ICON - 20) / 2;
+            self.big_icon(place.x + (wide - BIG_ICON) / 2, top, *icon, color);
+            self.middle(rect(place.x + 1, top + BIG_ICON + 1, wide - 2, 20), &BODY, INK, self.say(*text));
+        }
     }
 
     /// A button that fills up while it is held down; `part` of 100.
@@ -261,10 +323,10 @@ impl<'a> View<'a> {
 
     /// The top of a page: the way back and what the page is.
     pub fn head(&mut self, title: &str, battery: Option<Battery>) {
-        let right = if battery.is_some() { 36 } else { EDGE };
+        let right = if battery.is_some() { 38 } else { EDGE };
         self.title(title, right);
         if let Some(battery) = battery {
-            self.battery(self.w - 32, 15, battery);
+            self.battery(self.w - 34, 15, battery);
         }
     }
 
@@ -273,7 +335,7 @@ impl<'a> View<'a> {
         let back = rect(0, 0, 44, HEAD);
         let down = self.touch(back, Act::Back);
         self.fill(rect(0, HEAD - 1, self.w, 1), LINE);
-        self.icon(10, 9, Icon::Back, if down { ACCENT } else { TEXT });
+        self.icon(10, 8, Icon::Back, if down { ACCENT } else { TEXT });
         let w = self.w - 42 - right;
         let font = if TITLE.width(title) <= w { &TITLE } else { &SMALL };
         self.line(rect(42, 0, w, HEAD), font, INK, title);
@@ -309,29 +371,46 @@ impl<'a> View<'a> {
             Radio::Wifi => Icon::Wifi,
             Radio::Bluetooth => Icon::Bluetooth,
         };
-        self.icon(x - 30, 9, icon, if status.linked { ACCENT } else { MUTE });
+        self.icon(x - 30, 8, icon, if status.linked { ACCENT } else { MUTE });
     }
 
     /// One of a list of things to choose from.
-    pub fn row(&mut self, y: i32, act: Act, icon: Option<Icon>, title: &str, detail: &str) {
+    pub fn row(&mut self, y: i32, act: Act, icon: Icon, title: &str, detail: &str) {
+        self.marked_row(y, act, icon, (title, detail), None);
+    }
+
+    /// The same, with a mark when more of them can be chosen.
+    pub fn marked_row(&mut self, y: i32, act: Act, icon: Icon, text: (&str, &str), chosen: Option<bool>) {
         let (at, high) = (rect(0, y, self.right, self.row), self.row);
-        if self.touch(at, act) {
+        let down = self.touch(at, act);
+        if down {
             self.fill(at, CARD);
         }
-        let mut x = EDGE;
-        if let Some(icon) = icon {
-            self.icon(x, y + (high - 22) / 2, icon, ACCENT);
-            x += 32;
-        }
-        let w = self.right - x - 26;
+        let badge = rect(EDGE - 2, y + (high - 36) / 2, 34, 34);
+        self.round(badge, 9, icon.color().over(BG, 2));
+        self.icon(badge.x + 5, badge.y + 5, icon, icon.color());
+        let (title, detail) = text;
+        let x = EDGE + 42;
+        let w = self.right - x - 28;
         if detail.is_empty() {
             self.line(rect(x, y, w, high), &BODY, INK, title);
         } else {
             self.line(rect(x, y + high / 2 - 18, w, 19), &BODY, INK, title);
             self.line(rect(x, y + high / 2 + 1, w, 16), &SMALL, MUTE, detail);
         }
-        self.icon(self.right - 24, y + (high - 22) / 2, Icon::Chevron, MUTE);
-        self.fill(rect(EDGE, y + high - 1, self.right - 2 * EDGE, 1), LINE);
+        match chosen {
+            None => self.icon(self.right - 26, y + (high - ICON) / 2, Icon::Chevron, MUTE),
+            Some(on) => {
+                let mark = rect(self.right - 28, y + (high - 22) / 2, 22, 22);
+                self.round(mark, 6, if on { ACCENT } else { MUTE });
+                if on {
+                    self.icon(mark.x - 1, mark.y - 1, Icon::Check, ON_ACCENT);
+                } else {
+                    self.round(mark.smaller(2), 5, if down { CARD } else { BG });
+                }
+            }
+        }
+        self.fill(rect(x, y + high - 1, self.right - x - EDGE, 1), LINE);
     }
 
     /// One of a few choices, with a mark on the one that is taken.
@@ -348,7 +427,7 @@ impl<'a> View<'a> {
             self.line(rect(EDGE, y + high / 2 + 1, w, 16), &SMALL, MUTE, detail);
         }
         if chosen {
-            self.icon(self.right - 32, y + (high - 22) / 2, Icon::Check, ACCENT);
+            self.icon(self.right - 34, y + (high - ICON) / 2, Icon::Check, ACCENT);
         }
         self.fill(rect(EDGE, y + high - 1, self.right - 2 * EDGE, 1), LINE);
     }
@@ -374,11 +453,11 @@ impl<'a> View<'a> {
     pub fn tools(&mut self, buttons: &[Option<(Act, Icon)>]) {
         let count = buttons.len() as i32;
         if self.wide() {
-            let high = (self.h - HEAD - 2) / 4;
+            let high = (self.h - HEAD - 2) / count.max(4);
             for (i, button) in buttons.iter().enumerate() {
                 if let Some((act, icon)) = button {
                     let y = self.h - (count - i as i32) * high;
-                    self.icon_button(rect(self.w - TOOLS + 2, y, TOOLS - 6, high - 4), *act, *icon, INK);
+                    self.icon_button(rect(self.w - TOOLS + 2, y, TOOLS - 6, high - 4), *act, *icon, tint(*icon));
                 }
             }
             return;
@@ -387,10 +466,14 @@ impl<'a> View<'a> {
         for (i, button) in buttons.iter().enumerate() {
             if let Some((act, icon)) = button {
                 let at = rect(EDGE + i as i32 * (wide + GAP), self.h - 44, wide, 40);
-                self.icon_button(at, *act, *icon, INK);
+                self.icon_button(at, *act, *icon, tint(*icon));
             }
         }
     }
+}
+
+fn tint(icon: Icon) -> Color {
+    if icon == Icon::Trash { icon.color() } else { INK }
 }
 
 /// Breaks text between words, or inside a word that is longer than a line.

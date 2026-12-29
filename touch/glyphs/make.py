@@ -13,40 +13,59 @@ from svgelements import Path as Drawing
 HERE = Path(__file__).resolve().parent
 LETTERS = [*range(0x20, 0x7F), *range(0xA1, 0x100), *map(ord, "ŒœŸ–—‘’“”„•…€←→")]
 DIGITS = [ord(c) for c in " 0123456789:%"]
-# The drawings of the app (ui/src/icon.rs there), 24 by 24, all lines.
+# The drawings of Lucide (LUCIDE.txt), 24 by 24, all lines. What the second
+# text draws is lightly filled as well.
+BOX = "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"
+ROUND = "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z"
+BODY = "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z"
+CARD = "M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"
+GLASS = "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z"
+EYE = "M2.062 12.348a1 1 0 0 1 0-.696 10.750 10.750 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.750 10.750 0 0 1-19.876 0z"
+SUN = "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"
+CHIP = "M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"
+SHEET = "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"
 ICONS = [
-    "M15 6l-6 6 6 6",  # back
-    "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v9H5z",  # lock
-    "M14 10a4 4 0 1 1-4-4 4 4 0 0 1 4 4zm-1 3l7 7m-3-3l2-2m-5-1l2-2",  # key
-    "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zm0-13v4l3 2",  # clock
-    "M14 3H6v18h12V7zm0 0v4h4",  # file
-    "M12 3l8 3v6c0 4.5-3.5 7.8-8 9-4.5-1.2-8-4.5-8-9V6z",  # shield
-    "M4 7h9m4 0h3M4 17h3m4 0h9M13 4v6M7 14v6",  # settings
-    "M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 19h.01",  # wifi
-    "M7 8l10 8-5 4V4l5 4L7 16",  # bluetooth
-    "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zm5-2l4 4",  # search
-    "M12 5v14M5 12h14",  # plus
-    "M12 19V5m0 0l-6 6m6-6l6 6",  # up
-    "M12 5v14m0 0l-6-6m6 6l6-6",  # down
-    "M5 12l5 5L20 7",  # check
-    "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",  # eye
-    "M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4M6.5 6.6C3.6 8.5 2 12 2 12s3.5 7 10 7a9.8 9.8 0 0 0 5-1.4M9.9 9.9a3 3 0 0 0 4.2 4.2",  # hidden
-    "M9 5h12v14H9l-6-7zM12 9l6 6M18 9l-6 6",  # erase
-    "M12 4l-8 8h5v7h6v-7h5z",  # shift
-    "M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3",  # trash
-    "M4 20h4L19 9l-4-4L4 16zM13 7l4 4",  # edit
-    "M12 3v9M7 6.5a8 8 0 1 0 10 0",  # power
-    "M12 4L2 20h20zm0 6v4m0 3h.01",  # warning
-    "M3 5h18v11H3zM8 20h8M12 16v4",  # computer
-    "M4 4v6h6M20 20v-6h-6M5 14a8 8 0 0 0 14 3M19 10A8 8 0 0 0 5 7",  # again
-    "M9 6l6 6-6 6",  # chevron
-    "M3 7h18v10H3zM7 12h.01M11 12h.01M15 12h.01",  # password
-    "M4 14h16M8 10h.01M12 10h.01M16 10h.01M3 6h18v12H3zM8 14h8",  # keyboard
-    "M6 3h.01M12 3h.01M18 3h.01M6 9h.01M12 9h.01M18 9h.01M6 15h.01M12 15h.01M18 15h.01M12 21h.01",  # pad
-    "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18",  # language
-    "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2",  # light
-    "M4 5h16v14H4zM4 14h16M8 17h.01",  # storage
-    "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c0-5 3.500-7 8-7s8 2 8 7",  # person
+    ("M15 18l-6-6 6-6", ""),  # back
+    ("M7 11V7a5 5 0 0 1 10 0v4M12 15.500v2", BODY),  # lock
+    ("M16.500 7.500h.01", "M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.500 6.500 0 1 0-4-4z"),  # key
+    ("M12 6v6l4 2", ROUND),  # clock
+    ("M14 2v5a1 1 0 0 0 1 1h5M8 13h8M8 17h5", SHEET),  # file
+    ("M9 12l2 2 4-4", "M20 13c0 5-3.500 7.500-7.660 8.950a1 1 0 0 1-.670-.010C7.500 20.500 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.500-1.200 6.240-2.720a1.170 1.170 0 0 1 1.520 0C14.510 3.810 17 5 19 5a1 1 0 0 1 1 1z"),  # shield
+    ("M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M12.220 2h-.440a2 2 0 0 0-2 2v.180a2 2 0 0 1-1 1.730l-.430.250a2 2 0 0 1-2 0l-.150-.080a2 2 0 0 0-2.730.730l-.220.380a2 2 0 0 0 .730 2.730l.150.100a2 2 0 0 1 1 1.720v.510a2 2 0 0 1-1 1.740l-.150.090a2 2 0 0 0-.730 2.730l.220.380a2 2 0 0 0 2.730.730l.150-.080a2 2 0 0 1 2 0l.430.250a2 2 0 0 1 1 1.730V20a2 2 0 0 0 2 2h.440a2 2 0 0 0 2-2v-.180a2 2 0 0 1 1-1.730l.430-.250a2 2 0 0 1 2 0l.150.080a2 2 0 0 0 2.730-.730l.220-.390a2 2 0 0 0-.730-2.730l-.150-.080a2 2 0 0 1-1-1.740v-.500a2 2 0 0 1 1-1.740l.150-.090a2 2 0 0 0 .730-2.730l-.220-.380a2 2 0 0 0-2.730-.730l-.150.080a2 2 0 0 1-2 0l-.430-.250a2 2 0 0 1-1-1.730V4a2 2 0 0 0-2-2z"),  # settings
+    ("M2 8.820a15 15 0 0 1 20 0M5 12.859a10 10 0 0 1 14 0M8.500 16.429a5 5 0 0 1 7 0M12 20h.01", ""),  # wifi
+    ("M7 7l10 10-5 5V2l5 5L7 17", ""),  # bluetooth
+    ("M21 21l-4.340-4.340", GLASS),  # search
+    ("M12 5v14M5 12h14", ""),  # plus
+    ("M12 19V5M5 12l7-7 7 7", ""),  # up
+    ("M12 5v14M19 12l-7 7-7-7", ""),  # down
+    ("M20 6L9 17l-5-5", ""),  # check
+    ("M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", EYE),  # eye
+    ("M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.490M14.084 14.158a3 3 0 0 1-4.242-4.242M17.479 17.499a10.750 10.750 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.750 10.750 0 0 1 4.446-5.143M2 2l20 20", ""),  # hidden
+    ("M12 9l6 6M18 9l-6 6", "M10 5a2 2 0 0 0-1.344.519l-6.328 5.740a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"),  # erase
+    ("", "M9 13a1 1 0 0 0-1-1H5.061a1 1 0 0 1-.750-1.811l6.836-6.835a1.207 1.207 0 0 1 1.707 0l6.835 6.835a1 1 0 0 1-.750 1.811H16a1 1 0 0 0-1 1v6a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1z"),  # shift
+    ("M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6", "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6z"),  # trash
+    ("M15 5l4 4", "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.500.830l-1.321 4.352a.500.500 0 0 0 .623.622l4.353-1.320a2 2 0 0 0 .830-.497z"),  # edit
+    ("M12 2v10M18.400 6.600a9 9 0 1 1-12.770.040", ""),  # power
+    ("M12 9v4M12 17h.01", "M21.730 18l-8-14a2 2 0 0 0-3.480 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.730-3z"),  # warning
+    ("M8 21h8M12 17v4", "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"),  # computer
+    ("M3 12a9 9 0 0 1 9-9 9.750 9.750 0 0 1 6.740 2.740L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.750 9.750 0 0 1-6.740-2.740L3 16M8 16H3v5", ""),  # again
+    ("M9 18l6-6-6-6", ""),  # chevron
+    ("M7 12h.01M12 12h.01M17 12h.01", CARD),  # password
+    ("M12 2a14.500 14.500 0 0 0 0 20 14.500 14.500 0 0 0 0-20M2 12h20", ROUND),  # language
+    ("M12 2v2M12 20v2M4.930 4.930l1.410 1.410M17.660 17.660l1.410 1.410M2 12h2M20 12h2M6.340 17.660l-1.410 1.410M19.070 4.930l-1.410 1.410", SUN),  # light
+    ("M9 9h6v6H9zM15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2", CHIP),  # chip
+    ("M12 10a2 2 0 0 0-2 2c0 1.020-.100 2.510-.260 4M14 13.120c0 2.380 0 6.380-1 8.880M17.290 21.020c.120-.600.430-2.300.500-3.020M2 12a10 10 0 0 1 18-6M2 16h.01M21.800 16c.200-2 .131-5.354 0-6M5 19.500C5.500 18 6 15 6 12a6 6 0 0 1 .340-2M8.650 22c.210-.660.450-1.320.570-2M9 6.800a6 6 0 0 1 9 5.200v2", ""),  # finger
+    ("M7.500 7.500h.01M7.900 7.900l2.700 2.700M16.500 7.500h.01M13.400 10.600l2.700-2.700M7.500 16.500h.01M7.900 16.100l2.700-2.700M16.500 16.500h.01M13.400 13.400l2.700 2.700M12 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4z", BOX),  # vault
+    ("M7 11V7a5 5 0 0 1 9.900-1", BODY),  # open
+    ("", "M15.390 4.390a1 1 0 0 0 1.680-.474 2.500 2.500 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.680l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.610 15.390a1 1 0 0 1-1.680-.474 2.500 2.500 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.680l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.610 19.610a1 1 0 0 0-1.680.474 2.500 2.500 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.680l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.390 8.610a1 1 0 0 1 1.680.474 2.500 2.500 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.680l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"),  # extension
+    ("", "M4 14a1 1 0 0 1-.780-1.630l9.900-10.200a.500.500 0 0 1 .860.460l-1.920 6.020A1 1 0 0 0 13 10h7a1 1 0 0 1 .780 1.630l-9.900 10.200a.500.500 0 0 1-.860-.460l1.920-6.020A1 1 0 0 0 11 14z"),  # action
+    ("M8 6v4M12 6v4M16 6v4", "M10 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8z"),  # card
+    ("", "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.900a2 2 0 0 1-1.690-.900L9.600 3.900A2 2 0 0 0 7.930 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"),  # folder
+    ("M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2", "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z"),  # copy
+    ("M5 12h14M12 5l7 7-7 7", ""),  # move
+    ("M18 6L6 18M6 6l12 12", ""),  # cancel
+    ("M9 12l2 2 4-4", BOX),  # choose
+    ("M12 3v12M7 10l5 5 5-5", "M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"),  # keep
 ]
 ICON = 0xE000
 LOGO = 0xE100
@@ -91,18 +110,23 @@ def letters(name, font, advance, line, codes):
     save(name, advance, line, glyphs)
 
 
-def lines(path, size, width):
+def points(part, scale):
+    """Places along one line, close to each other."""
+    count = max(2, int(part.length() * 12))
+    return [(p.x * scale, p.y * scale) for p in (part.point(i / count) for i in range(count + 1))]
+
+
+def icon(lines, filled, size, width):
     """A drawing of 24 by 24 in lines of one width."""
     big = 8 * size
     image = Image.new("L", (big, big))
     draw = ImageDraw.Draw(image)
     scale, r = big / 24, width * big / 48
-    for part in Drawing(path).as_subpaths():
-        part = Drawing(part)
-        count = max(2, int(part.length() * 12))
-        for i in range(count + 1):
-            p = part.point(i / count)
-            draw.ellipse((p.x * scale - r, p.y * scale - r, p.x * scale + r, p.y * scale + r), fill=255)
+    if filled:
+        draw.polygon(points(Drawing(filled), scale), fill=64)
+    for part in Drawing(lines + filled).as_subpaths():
+        for x, y in points(Drawing(part), scale):
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=255)
     return image.resize((size, size), Image.LANCZOS)
 
 
@@ -128,5 +152,11 @@ letters("body.bin", medium, 8, 18, LETTERS)
 letters("title.bin", bold, 9, 20, LETTERS)
 letters("large.bin", medium, 11, 24, LETTERS)
 letters("digits.bin", bold, 20, 40, DIGITS)
-icons = [(ICON + i, lines(path, 22, 1.75)) for i, path in enumerate(ICONS)]
-save("icons.bin", 22, 22, [*icons, (LOGO, logo(mark, 52))])
+
+
+def icons(size, width):
+    return [(ICON + i, icon(*drawing, size, width)) for i, drawing in enumerate(ICONS)]
+
+
+save("icons.bin", 24, 24, [*icons(24, 2), (LOGO, logo(mark, 52))])
+save("big.bin", 36, 36, icons(36, 1.75))

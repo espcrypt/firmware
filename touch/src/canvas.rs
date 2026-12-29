@@ -59,10 +59,14 @@ pub const WARN: Color = rgb(0xecaf45);
 pub const BAD: Color = rgb(0xee6262);
 pub const BAD_HI: Color = rgb(0xff9a9a);
 pub const GOOD: Color = rgb(0x4fd694);
+/// More colours of the app, to tell groups of things apart.
+pub const BLUE: Color = rgb(0x5cb8ff);
+pub const AMBER: Color = rgb(0xf0a94a);
+pub const PINK: Color = rgb(0xff8fb0);
 
 impl Color {
     /// `part` of 15 of this colour over another one.
-    fn over(self, under: Color, part: u32) -> Color {
+    pub fn over(self, under: Color, part: u32) -> Color {
         let mix = |shift: u32, mask: u32| {
             let (a, b) = (u32::from(self.0) >> shift & mask, u32::from(under.0) >> shift & mask);
             ((a * part + b * (15 - part) + 7) / 15) << shift

@@ -101,6 +101,15 @@ pub enum Ask {
     Danger,
     /// Another computer may use the board without a cable.
     Pair,
+    /// The extension of a browser wants to use the board.
+    Extension,
+    /// It fills in a password on a website.
+    Fill,
+    VaultOpen,
+    VaultMake,
+    VaultDelete,
+    /// Something else that a computer wants to do.
+    Action,
     PasskeysErase,
     EraseAll,
 }
@@ -168,7 +177,7 @@ pub enum Job {
     AddCode { label: String, secret: Secret },
     AddSsh { label: String },
     Rename { id: i64, kind: Kind, label: String },
-    Delete { id: i64, kind: Kind },
+    Delete(Vec<(i64, Kind)>),
     Networks,
     /// With a network and its password when that changes.
     Radio { radio: Radio, network: Option<(String, Secret)> },
@@ -180,6 +189,30 @@ pub enum Job {
     About,
     SetTime(u64),
     Erase,
+    /// The vaults on the computers that use this board.
+    Vaults,
+    /// Asks the computer to open it, or to close it.
+    Vault { computer: String, id: String, open: bool },
+    CloseVaults,
+    MakeVault { computer: String, name: String, megabytes: u32 },
+    /// What is in a folder of the memory card, `count` from `first` on.
+    /// Places on the card start with a /.
+    Files { folder: String, first: usize, count: usize },
+    /// Copies, or moves when `keep` is false.
+    Carry { files: Vec<String>, to: String, keep: bool },
+    DeleteFiles(Vec<String>),
+    MakeFolder(String),
+    RenameFile { file: String, name: String },
+    ReadFile(String),
+    /// Items go to the card in an encrypted file; without `keep` they leave
+    /// the vault. No items means all there are.
+    Export { items: Vec<(i64, Kind)>, keep: bool },
+    /// Such a file, or another small one, goes into the vault. The passphrase
+    /// is for a file of another board.
+    Import { file: String, passphrase: Option<Secret> },
+    /// How much there is on the card.
+    Space,
+    Format,
 }
 
 pub enum Reply {
@@ -196,6 +229,11 @@ pub enum Reply {
     Computers(Vec<Computer>),
     PairCode(Secret),
     About(About),
+    /// The vaults, and the computers that can make one.
+    Vaults { rows: Vec<Vault>, computers: Vec<String> },
+    Files { rows: Vec<File>, total: usize },
+    /// In megabytes.
+    Space { free: u32, total: u32 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -211,6 +249,12 @@ pub enum Problem {
     NotText,
     NoNetwork,
     Damaged,
+    NoCard,
+    /// There is a card, with something on it that is not FAT.
+    OtherCard,
+    /// Something with this name is there already.
+    Exists,
+    TooLarge,
     Other,
 }
 
@@ -226,6 +270,33 @@ pub struct Network {
 pub struct Computer {
     pub id: [u8; 8],
     pub label: String,
+}
+
+/// A vault on a computer.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Vault {
+    pub computer: String,
+    pub id: String,
+    pub name: String,
+    pub state: VaultState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VaultState {
+    Closed,
+    Open,
+    /// The computer did not do yet what was asked.
+    Busy,
+    /// It tried, and it did not work.
+    Failed,
+}
+
+/// Something on the memory card.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct File {
+    pub name: String,
+    pub folder: bool,
+    pub bytes: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -256,11 +327,9 @@ pub struct Settings {
     pub wide: bool,
     /// Only while somebody types letters, so the keys are wider.
     pub wide_keys: bool,
-    /// The passphrase is typed on large digits.
-    pub digits: bool,
     /// Quarters of an hour from UTC.
     pub zone: i8,
-    pub calibration: Option<Calibration>,
+    pub calibration: Calibration,
 }
 
 /// Bits of `Settings::panel`.
@@ -282,12 +351,11 @@ impl Default for Settings {
             dark_after: 30,
             lock_after: 5,
             off_after: 10,
-            panel: panel::BGR,
+            panel: panel::BGR | panel::TURNED,
             wide: false,
             wide_keys: false,
-            digits: false,
             zone: 4,
-            calibration: None,
+            calibration: Calibration::default(),
         }
     }
 }
@@ -313,10 +381,10 @@ impl Settings {
     /// For the storage of the board.
     pub fn to_bytes(&self) -> Vec<u8> {
         let [dark, lock, off] = [self.dark_after, self.lock_after, self.off_after].map(u16::to_le_bytes);
-        let switches = u8::from(self.wide_keys) | u8::from(self.digits) << 1 | u8::from(self.wide) << 2;
+        let switches = u8::from(self.wide_keys) | u8::from(self.wide) << 1;
         let mut out = Vec::from([self.language as u8, self.light, dark[0], dark[1], lock[0], lock[1], off[0], off[1]]);
         out.extend([self.panel, switches, self.zone as u8]);
-        out.extend(self.calibration.iter().flat_map(Calibration::to_bytes));
+        out.extend(self.calibration.to_bytes());
         out
     }
 
@@ -334,11 +402,10 @@ impl Settings {
             lock_after: two(4),
             off_after: two(6),
             panel: s[8] & 15,
-            wide: s[9] & 4 != 0,
+            wide: s[9] & 2 != 0,
             wide_keys: s[9] & 1 != 0,
-            digits: s[9] & 2 != 0,
             zone: (s[10] as i8).clamp(-48, 56),
-            calibration: Calibration::from_bytes(rest),
+            calibration: Calibration::from_bytes(rest).unwrap_or_default(),
         }
     }
 }
