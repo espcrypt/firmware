@@ -78,6 +78,8 @@ impl RandomSource for DeviceRng {
 
 #[cfg(feature = "chip-esp32")]
 mod screen;
+#[cfg(feature = "chip-esp32")]
+pub use screen::do_job;
 
 pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     store: Option<PersistentStore<T>>,
@@ -122,6 +124,8 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     /// The computer it comes from.
     who: [u8; 8],
     presence: crate::presence::Presence,
+    #[cfg(feature = "chip-esp32")]
+    kept: screen::Kept,
 }
 
 pub type SharedDeviceCommands<T> = Mutex<CriticalSectionRawMutex, DeviceCommands<T>>;
@@ -256,6 +260,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             via: crate::usage::VIA_USB,
             who: crate::presence::CABLE,
             presence: crate::presence::Presence::new(),
+            #[cfg(feature = "chip-esp32")]
+            kept: screen::Kept::default(),
         }
     }
 
@@ -320,6 +326,18 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
         };
         crate::led::set_state(state);
+        #[cfg(feature = "chip-esp32")]
+        {
+            use espcrypt_touch::board::Lock;
+            if state != crate::led::UNLOCKED {
+                self.forget_open();
+            }
+            crate::screen::set_lock(match state {
+                crate::led::UNLOCKED => Lock::Open,
+                crate::led::LOCKED => Lock::Closed,
+                _ => Lock::New,
+            });
+        }
     }
 
     pub(crate) fn session_material(
@@ -953,7 +971,13 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         {
             return (false, Some("Vault storage is not initialized"), Value::Null);
         }
+        #[cfg(feature = "chip-esp32")]
+        if let Some(answer) = alloc::boxed::Box::pin(self.before(command, &request)).await {
+            return answer;
+        }
         match command {
+            // A board with a screen has answered these.
+            Command::Ask | Command::RemoteState => (false, Some("unknown command"), Value::Null),
             Command::Status => (true, None, self.status_result(request.log == Some(true))),
             Command::InitStorage => {
                 if self.store.is_some() {
@@ -1008,6 +1032,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                         } else {
                             1u64 << (failures - 1)
                         };
+                        #[cfg(feature = "chip-esp32")]
+                        crate::screen::waits(seconds);
                         Timer::after_secs(seconds).await;
                     }
                 }
@@ -1067,6 +1093,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                         } else {
                             1u64 << (failures - 1)
                         };
+                        #[cfg(feature = "chip-esp32")]
+                        crate::screen::waits(seconds);
                         Timer::after_secs(seconds).await;
                     }
                 }
@@ -2782,7 +2810,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     false
                 }
             },
-            "totp": passkey_enabled,
+            // A board with a screen shows codes from the vault.
+            "totp": passkey_enabled && !cfg!(feature = "chip-esp32"),
             "trigger": trigger,
             "resetReason": crate::crash::reset_reason(),
             "lastCrash": crate::crash::last(),
@@ -4391,6 +4420,12 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         let passkey = (command == Some(Command::PasskeyDelete))
             .then(|| request.data.as_deref().and_then(decode_credential_id))
             .flatten();
+        #[cfg(feature = "chip-esp32")]
+        {
+            let used = request.command().is_some_and(|command| !crate::presence::by_itself(command, request.peek == Some(true)));
+            crate::screen::heard(used);
+            crate::screen::counts(if request.command() == Some(Command::ChangePin) { 2 } else { 1 });
+        }
         if !matches!(request.command(), Some(Command::Lock | Command::Leave | Command::PassphraseMode)) {
             self.auto_unlock().await;
         }
@@ -4402,6 +4437,8 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             self.usage.flush(store, false);
         }
         drop(awake);
+        #[cfg(feature = "chip-esp32")]
+        crate::screen::counts(1);
         if self.ota_active {
             crate::led::set_state(crate::led::UPDATING);
         } else if self.import.is_some() {

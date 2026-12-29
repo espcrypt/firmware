@@ -11,8 +11,12 @@ pub const CABLE: [u8; 8] = [0; 8];
 /// is gone: closed, asleep or out of reach.
 const GONE_SECONDS: u64 = 120;
 
+/// Somebody at the screen of the board itself.
+#[cfg(feature = "chip-esp32")]
+pub const SCREEN: [u8; 8] = [0xff; 8];
+
 /// Eight computers can be paired, and one is on the cable.
-const COMPUTERS: usize = 9;
+const COMPUTERS: usize = if cfg!(feature = "chip-esp32") { 10 } else { 9 };
 
 #[derive(Clone, Copy)]
 struct Computer {
@@ -26,7 +30,7 @@ pub struct Presence {
 }
 
 /// What an app also asks by itself, with nobody there.
-fn by_itself(command: Command, peek: bool) -> bool {
+pub fn by_itself(command: Command, peek: bool) -> bool {
     peek || matches!(
         command,
         Command::Status
@@ -41,6 +45,7 @@ fn by_itself(command: Command, peek: bool) -> bool {
             | Command::RadioGet
             | Command::LedGet
             | Command::HardenCheck
+            | Command::RemoteState
     )
 }
 

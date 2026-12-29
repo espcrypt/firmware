@@ -22,6 +22,8 @@ use embassy_futures::{
     join::{join, join_array},
     select::select4,
 };
+#[cfg(feature = "chip-esp32")]
+use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex, pipe::Pipe};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
@@ -253,7 +255,23 @@ pub async fn ble_task(
     device_id: String,
     shared: &'static Shared,
 ) {
-    Box::pin(run(radio, bt, name, device_id, shared)).await
+    #[cfg(not(feature = "chip-esp32"))]
+    Box::pin(run(radio, bt, name, device_id, shared)).await;
+    #[cfg(feature = "chip-esp32")]
+    {
+        drop(bt);
+        loop {
+            // Safe: the one before is gone.
+            let bt = unsafe { esp_hal::peripherals::BT::steal() };
+            let work = Box::pin(run(radio, bt, name.clone(), device_id.clone(), shared));
+            if matches!(select(work, crate::wifi::LOOK.wait()).await, Either::First(())) {
+                return;
+            }
+            STARTED.store(false, Ordering::Relaxed);
+            TAKEN.store(0, Ordering::Relaxed);
+            crate::wifi::look_with(radio).await;
+        }
+    }
 }
 
 async fn run(

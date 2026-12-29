@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 chip-c3 = ["esp-hal/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "esp-println/esp32c3", "esp-println/jtag-serial"]
 chip-c6 = ["esp-hal/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "esp-println/esp32c6", "esp-println/jtag-serial"]
-chip-esp32 = ["esp-hal/esp32", "esp-backtrace/esp32", "esp-bootloader-esp-idf/esp32", "esp-storage/esp32", "esp-alloc/esp32", "esp-println/esp32", "esp-println/uart"]
+chip-esp32 = ["espcrypt-slots/long-main", "esp-hal/esp32", "esp-backtrace/esp32", "esp-bootloader-esp-idf/esp32", "esp-storage/esp32", "esp-alloc/esp32", "esp-println/esp32", "esp-println/uart"]
 chip-s3 = ["esp-hal/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "esp-println/esp32s3", "esp-println/jtag-serial"]
 
 [dependencies]

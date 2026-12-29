@@ -622,6 +622,44 @@ impl Vault {
         Ok((out, total))
     }
 
+    /// The key of the passphrase, when this container is sealed with it.
+    pub fn key_for(&self, salt: &[u8]) -> Option<[u8; 32]> {
+        (self.unlocked && self.salt == salt).then_some(self.key)
+    }
+
+    /// A container of its own with the items at these places; `out` gets it
+    /// in pieces. The passphrase of now opens it.
+    pub fn pack<S: VaultStorage, R: RandomSource>(
+        &self,
+        store: &mut S,
+        rng: &mut R,
+        places: &[usize],
+        out: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool, VaultError> {
+        if !self.unlocked {
+            return Err(VaultError::NotUnlocked);
+        }
+        let entry = |place: &usize| self.list.entries.get(*place).ok_or(VaultError::DamagedItem);
+        let mut len = 1 + places.len().max(1);
+        for place in places {
+            len += entry(place)?.len as usize;
+        }
+        let mut nonce = [0u8; NONCE_BYTES];
+        rng.fill_random(&mut nonce);
+        let mut stream = Stream::new(&self.key, &nonce);
+        let mut going = out(&header(&self.salt, &nonce, len));
+        for (index, place) in places.iter().enumerate() {
+            let mut row = read_entry(store, &self.list, entry(place)?)?;
+            let mut start = [if index == 0 { b'[' } else { b',' }];
+            stream.seal(&mut start);
+            stream.seal(&mut row);
+            going = going && out(&start) && out(&row);
+        }
+        let mut end = Vec::from(if places.is_empty() { &b"[]"[..] } else { b"]" });
+        stream.seal(&mut end);
+        Ok(going && out(&end) && out(&stream.tag()))
+    }
+
     pub async fn change_pin<S: VaultStorage, R: RandomSource>(
         &mut self,
         store: &mut S,

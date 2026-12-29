@@ -60,6 +60,7 @@ const COOL: f32 = 60.0;
 const HOT_CHECKS: u32 = 3;
 const SHORTEST_REST: Duration = Duration::from_secs(60);
 static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
+#[cfg(not(feature = "chip-esp32"))]
 static RESOURCES: StaticCell<StackResources<{ SESSIONS + 4 }>> = StaticCell::new();
 
 pub struct Settings {
@@ -350,7 +351,10 @@ pub fn start(
     let (stack, runner) = embassy_net::new(
         interfaces.sta,
         embassy_net::Config::dhcpv4(dhcp),
+        #[cfg(not(feature = "chip-esp32"))]
         RESOURCES.init(StackResources::new()),
+        #[cfg(feature = "chip-esp32")]
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(StackResources::<{ SESSIONS + 4 }>::new())),
         seed,
     );
     let Settings {
@@ -438,6 +442,10 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                     warm = heat.warm;
                 }
                 set_power(&mut wifi, &mut power);
+                #[cfg(feature = "chip-esp32")]
+                if LOOK.try_take().is_some() {
+                    look(&mut wifi).await;
+                }
                 let next = select3(
                     wifi.wait_for_event(WifiEvent::StaDisconnected),
                     TRAFFIC.wait(),
@@ -467,7 +475,7 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 failed += 1;
                 stop(&mut wifi).await;
                 keep_fast(false);
-                Timer::after_secs(retry_after(failed)).await;
+                rest(&mut wifi, retry_after(failed)).await;
                 continue;
             }
             power = 0;
@@ -486,11 +494,87 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 }
                 stop(&mut wifi).await;
                 keep_fast(false);
-                Timer::after_secs(retry_after(failed)).await;
+                rest(&mut wifi, retry_after(failed)).await;
             }
         }
     }
 }
+
+/// Waits so many seconds with nothing to do.
+async fn rest(_wifi: &mut WifiController<'static>, seconds: u64) {
+    #[cfg(not(feature = "chip-esp32"))]
+    Timer::after_secs(seconds).await;
+    #[cfg(feature = "chip-esp32")]
+    if with_timeout(Duration::from_secs(seconds), LOOK.wait()).await.is_ok() {
+        look(_wifi).await;
+        stop(_wifi).await;
+    }
+}
+
+#[cfg(feature = "chip-esp32")]
+mod around {
+    //! What networks there are, for the page where somebody picks one.
+
+    use alloc::vec::Vec;
+
+    use esp_wifi::wifi::AccessPointInfo;
+
+    use super::*;
+
+    /// A search takes some three seconds.
+    const ENOUGH: Duration = Duration::from_secs(20);
+    const MOST: usize = 24;
+
+    /// Whoever has the radio looks around with it.
+    pub static LOOK: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+    static FOUND: Signal<CriticalSectionRawMutex, Option<Vec<AccessPointInfo>>> = Signal::new();
+
+    pub async fn look(wifi: &mut WifiController<'static>) {
+        FOUND.signal(found(wifi).await);
+    }
+
+    async fn found(wifi: &mut WifiController<'static>) -> Option<Vec<AccessPointInfo>> {
+        if !matches!(wifi.is_started(), Ok(true)) {
+            with_timeout(CONNECT_TIMEOUT, wifi.start_async()).await.ok()?.ok()?;
+        }
+        with_timeout(CONNECT_TIMEOUT, wifi.scan_n_async(MOST)).await.ok()?.ok()
+    }
+
+    /// With a radio that does not do Wi-Fi now.
+    pub async fn look_with(controller: &EspWifiController<'_>) {
+        FOUND.signal(briefly(controller).await);
+    }
+
+    async fn briefly(controller: &EspWifiController<'_>) -> Option<Vec<AccessPointInfo>> {
+        // Safe: nothing else has this part of the radio now.
+        let radio = unsafe { esp_hal::peripherals::WIFI::steal() };
+        // Safe: it is gone before the controller is.
+        let controller: &'static EspWifiController<'static> = unsafe { core::mem::transmute(controller) };
+        let (mut wifi, _interfaces) = esp_wifi::wifi::new(controller, radio).ok()?;
+        wifi.set_configuration(&Configuration::Client(ClientConfiguration::default())).ok()?;
+        let found = found(&mut wifi).await;
+        stop(&mut wifi).await;
+        found
+    }
+
+    pub async fn look_around() -> Option<Vec<AccessPointInfo>> {
+        FOUND.reset();
+        if active() || crate::ble::active() {
+            LOOK.signal(());
+            TRAFFIC.signal(());
+            return with_timeout(ENOUGH, FOUND.wait()).await.ok()?;
+        }
+        // Safe: with wireless off nothing uses these.
+        let timer = unsafe { esp_hal::peripherals::TIMG1::steal() };
+        let rng = Rng::new(unsafe { esp_hal::peripherals::RNG::steal() });
+        let controller = esp_wifi::init(esp_hal::timer::timg::TimerGroup::new(timer).timer0, rng).ok()?;
+        briefly(&controller).await
+    }
+}
+#[cfg(feature = "chip-esp32")]
+pub use around::{LOOK, look_around, look_with};
+#[cfg(feature = "chip-esp32")]
+use around::look;
 
 fn set_power(wifi: &mut WifiController<'static>, now: &mut i8) {
     let wanted = power();
@@ -602,7 +686,11 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
 // killed, the computer slept) never keeps a new one out while it times out.
 //
 // Five computers, and one place more for the next to come in on.
+#[cfg(not(feature = "chip-esp32"))]
 const SESSIONS: usize = 6;
+/// Three computers here: there is less memory.
+#[cfg(feature = "chip-esp32")]
+const SESSIONS: usize = 4;
 // Load and store apart: the ESP32-C3 has nothing that does both, and all
 // sessions run on one executor, so nothing comes in between.
 /// Sessions that have a computer now.
@@ -620,6 +708,14 @@ pub fn give_up_place() -> bool {
 
 #[embassy_executor::task(pool_size = SESSIONS)]
 async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
+    // On the heap, or a board on Bluetooth would miss this memory too.
+    #[cfg(feature = "chip-esp32")]
+    alloc::boxed::Box::pin(serve_computers(stack, shared)).await;
+    #[cfg(not(feature = "chip-esp32"))]
+    serve_computers(stack, shared).await;
+}
+
+async fn serve_computers(stack: Stack<'static>, shared: &'static Shared) {
     let mut rx = [0u8; 2048];
     let mut tx = [0u8; 3072];
     loop {

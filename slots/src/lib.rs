@@ -25,7 +25,8 @@ pub const SECTOR: usize = 4096;
 pub const OTADATA: usize = 0x7_0000;
 pub const REQUEST: usize = 0x7_3000;
 pub const MAIN: usize = 0x8_0000;
-pub const MAIN_SIZE: usize = 0x17_0000;
+/// With `long-main` it goes up to the recovery, and the storage has no part 2.
+pub const MAIN_SIZE: usize = if cfg!(feature = "long-main") { RECOVERY - MAIN } else { 0x17_0000 };
 pub const RECOVERY: usize = 0x24_0000;
 pub const RECOVERY_SIZE: usize = 0x2_0000;
 pub const FLASH_END: usize = 0x40_0000;

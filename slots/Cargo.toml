@@ -3,6 +3,10 @@ name = "espcrypt-slots"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# More of the flash for the firmware, on chips whose firmware has a screen.
+long-main = []
+
 [dependencies]
 sha2 = { version = "0.10", default-features = false }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }

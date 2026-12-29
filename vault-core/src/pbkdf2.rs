@@ -1,5 +1,6 @@
 use core::{
     future::Future,
+    sync::atomic::{AtomicU32, Ordering},
     task::{Context, Poll},
 };
 
@@ -8,6 +9,9 @@ use zeroize::Zeroize;
 
 pub const PBKDF2_ROUNDS: u32 = 200_000;
 const YIELD_EVERY: u32 = 128;
+/// Rounds that were done, for a screen that shows how far it is. Whoever
+/// starts the work sets it back.
+pub static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
 pub async fn derive_key_async(pin: &[u8], salt: &[u8; 16]) -> [u8; 32] {
     derive_key_rounds_async(pin, salt, PBKDF2_ROUNDS).await
@@ -44,6 +48,7 @@ pub async fn derive_key_rounds_async(pin: &[u8], salt: &[u8; 16], rounds: u32) -
             result[i] ^= u[i];
         }
         if round % YIELD_EVERY == 0 {
+            ROUNDS.store(ROUNDS.load(Ordering::Relaxed) + YIELD_EVERY, Ordering::Relaxed);
             YieldOnce(false).await;
         }
     }

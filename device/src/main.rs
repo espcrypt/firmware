@@ -15,15 +15,24 @@ use static_cell::StaticCell;
 static mut S3_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 72 * 1024]> =
     core::mem::MaybeUninit::uninit();
 
-/// More fits here, but the last of it holds data of the ROM.
-#[cfg(feature = "chip-esp32")]
-const RECLAIMED: usize = 96 * 1024;
+/// Here the stack is behind it, see device/ld/esp32.
 #[cfg(feature = "chip-esp32")]
 #[unsafe(link_section = ".dram2_uninit")]
 static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; RECLAIMED]> = core::mem::MaybeUninit::uninit();
-/// Memory that the Bluetooth of the ESP32 wants at a fixed place.
 #[cfg(feature = "chip-esp32")]
-const BLUETOOTH_MEMORY: (usize, usize) = (0x3FFB_0000, 64 * 1024);
+const RECLAIMED: usize = 20 * 1024;
+
+/// The heap of the ESP32 is what is left of the memory, in pieces.
+#[cfg(feature = "chip-esp32")]
+fn add_heap(start: usize, end: usize) {
+    unsafe {
+        esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+            start as *mut u8,
+            end - start,
+            esp_alloc::MemoryCapability::Internal.into(),
+        ));
+    }
+}
 
 #[cfg(feature = "chip-s2")]
 #[unsafe(link_section = ".dram2_uninit")]
@@ -44,6 +53,10 @@ mod entropy;
 mod panel;
 #[cfg(feature = "chip-esp32")]
 mod uart;
+#[cfg(feature = "chip-esp32")]
+mod desks;
+#[cfg(feature = "chip-esp32")]
+mod screen;
 mod crash;
 mod diag;
 #[cfg(all(
@@ -351,14 +364,16 @@ async fn run(spawner: Spawner) {
     }
     #[cfg(feature = "chip-esp32")]
     {
-        esp_alloc::heap_allocator!(size: 24 * 1024);
-        unsafe {
-            esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
-                core::ptr::addr_of_mut!(RECLAIMED_HEAP).cast::<u8>(),
-                RECLAIMED,
-                esp_alloc::MemoryCapability::Internal.into(),
-            ));
+        unsafe extern "C" {
+            static _heap_start: u8;
+            static _heap_end: u8;
         }
+        add_heap(core::ptr::addr_of!(_heap_start) as usize, core::ptr::addr_of!(_heap_end) as usize);
+        let reclaimed = core::ptr::addr_of!(RECLAIMED_HEAP) as usize;
+        add_heap(reclaimed, reclaimed + RECLAIMED);
+        // The stacks of the ROM, which has no use for them anymore.
+        add_heap(0x3FFE_0440, 0x3FFE_3F20);
+        add_heap(0x3FFE_4350, 0x3FFE_7E30);
     }
     // The rest goes to the stack: making a P-384 key takes about 67 KB of it.
     #[cfg(feature = "chip-c3")]
@@ -408,6 +423,17 @@ async fn run(spawner: Spawner) {
     }
     let passkey_ready = commands.passkey_ready();
     let radio_mode = commands.radio_mode().filter(|_| commands.radio_permitted());
+    // Memory at a fixed place that only Bluetooth needs.
+    #[cfg(feature = "chip-esp32")]
+    if !matches!(radio_mode, Some(RadioMode::Bluetooth { .. })) {
+        add_heap(0x3FFB_0000, 0x3FFC_0000);
+    }
+    #[cfg(feature = "chip-esp32")]
+    let settings = {
+        screen::recall_time();
+        commands.note_network();
+        commands.screen_settings()
+    };
     let shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board> =
         SHARED_COMMANDS.init(embassy_sync::mutex::Mutex::new(commands));
     #[cfg(all(
@@ -417,6 +443,27 @@ async fn run(spawner: Spawner) {
     spawner.spawn(totp::trigger_task(shared_commands)).unwrap();
     spawner.spawn(watchdog_task(shared_commands)).unwrap();
     spawner.spawn(receive::task()).unwrap();
+    #[cfg(feature = "chip-esp32")]
+    {
+        let hardware = screen::Hardware {
+            picture: panel::Parts {
+                spi: peripherals.SPI2,
+                dma: peripherals.DMA_SPI2,
+                clock: peripherals.GPIO14,
+                out: peripherals.GPIO13,
+                select: peripherals.GPIO15,
+                data: peripherals.GPIO2,
+            },
+            ledc: peripherals.LEDC,
+            light: peripherals.GPIO21,
+            touch: (peripherals.GPIO25, peripherals.GPIO32, peripherals.GPIO33, peripherals.GPIO39, peripherals.GPIO36),
+            adc,
+            battery: peripherals.GPIO34,
+            quiet: (peripherals.GPIO4, peripherals.GPIO22, peripherals.GPIO16, peripherals.GPIO17),
+        };
+        spawner.spawn(screen::task(hardware, settings)).unwrap();
+        spawner.spawn(screen::work(shared_commands)).unwrap();
+    }
     crash::stage(crash::Stage::Usb);
     led::set_radio(match &radio_mode {
         Some(RadioMode::Wifi(_)) => led::RADIO_WIFI,

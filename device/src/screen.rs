@@ -1,0 +1,357 @@
+//! Puts the pages of `espcrypt_touch` on the screen and does their work. The
+//! screen never waits for the vault: it goes on while a command runs, and
+//! shows the question that the command asks.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+use embassy_futures::select::{Either3, select3};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal};
+use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
+use esp_hal::{
+    Blocking,
+    analog::adc::{Adc, AdcConfig, AdcPin, Attenuation},
+    efuse::{ADC_VREF, Efuse},
+    gpio::{Level, Output, OutputConfig},
+    peripherals as chip,
+    rtc_cntl::Rtc,
+};
+use espcrypt_touch::{
+    Ui,
+    board::{Answer, Battery, Board, Charge, Job, Lock, Radio, Reply, Settings, Status},
+};
+
+use crate::{
+    commands::{SharedDeviceCommands, lock_shared},
+    panel::{Light, Parts, Screen, Touch, sleep_until_touched},
+};
+
+type Shared = SharedDeviceCommands<crate::layout::Board>;
+
+static JOBS: Channel<CriticalSectionRawMutex, Job, 1> = Channel::new();
+static REPLIES: Channel<CriticalSectionRawMutex, Reply, 1> = Channel::new();
+static SAVE: Signal<CriticalSectionRawMutex, Vec<u8>> = Signal::new();
+static TURN_OFF: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Everything is saved and the vault is locked.
+static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+static LOCK: AtomicU8 = AtomicU8::new(Lock::Closed as u8);
+static NETWORK: AtomicBool = AtomicBool::new(false);
+/// In seconds since the start, and 0 for never.
+static TALKED: AtomicU32 = AtomicU32::new(0);
+static WORKED: AtomicU32 = AtomicU32::new(0);
+static WAIT_UNTIL: AtomicU32 = AtomicU32::new(0);
+/// How far a long copy is, and one more than that; 0 is nothing.
+static COPIED: AtomicU8 = AtomicU8::new(0);
+/// How many passphrases the work makes a key of, for the progress of it.
+static KEYS: AtomicU32 = AtomicU32::new(1);
+
+fn seconds() -> u32 {
+    Instant::now().as_secs() as u32
+}
+
+fn lately(moment: &AtomicU32) -> bool {
+    let moment = moment.load(Ordering::Relaxed);
+    moment > 0 && seconds() - moment < 60
+}
+
+pub fn set_lock(lock: Lock) {
+    let before = LOCK.swap(lock as u8, Ordering::Relaxed);
+    if before == Lock::Open as u8 && lock != Lock::Open {
+        crate::desks::forget();
+    }
+}
+
+pub fn set_network(known: bool) {
+    NETWORK.store(known, Ordering::Relaxed);
+}
+
+/// A computer sent a command; `used` when somebody there works with the vault.
+pub fn heard(used: bool) {
+    TALKED.store(seconds().max(1), Ordering::Relaxed);
+    if used {
+        WORKED.store(seconds().max(1), Ordering::Relaxed);
+    }
+}
+
+/// The next passphrase is tried after so many seconds.
+pub fn waits(wait: u64) {
+    WAIT_UNTIL.store(seconds() + wait as u32, Ordering::Relaxed);
+}
+
+pub fn copied(percent: Option<u8>) {
+    COPIED.store(percent.map_or(0, |percent| percent.min(100) + 1), Ordering::Relaxed);
+}
+
+/// Before work that makes `keys` keys of a passphrase.
+pub fn counts(keys: u32) {
+    KEYS.store(keys, Ordering::Relaxed);
+    espcrypt_vault_core::ROUNDS.store(0, Ordering::Relaxed);
+}
+
+fn progress() -> Option<u8> {
+    if let Some(percent) = COPIED.load(Ordering::Relaxed).checked_sub(1) {
+        return Some(percent);
+    }
+    let rounds = espcrypt_vault_core::ROUNDS.load(Ordering::Relaxed);
+    let all = KEYS.load(Ordering::Relaxed) * espcrypt_vault_core::PBKDF2_ROUNDS;
+    (rounds > 0).then(|| (u64::from(rounds) * 100 / u64::from(all)).min(100) as u8)
+}
+
+struct Device {
+    battery: Option<Battery>,
+    off: bool,
+}
+
+impl Board for Device {
+    fn status(&self) -> Status {
+        let lock = match LOCK.load(Ordering::Relaxed) {
+            open if open == Lock::Open as u8 => Lock::Open,
+            new if new == Lock::New as u8 => Lock::New,
+            _ => Lock::Closed,
+        };
+        let radio = if crate::ble::active() {
+            Radio::Bluetooth
+        } else if crate::wifi::active() {
+            Radio::Wifi
+        } else {
+            Radio::Off
+        };
+        Status {
+            lock,
+            progress: progress(),
+            wait: WAIT_UNTIL.load(Ordering::Relaxed).saturating_sub(seconds()) as u8,
+            battery: self.battery,
+            radio,
+            linked: crate::wifi::connected() || crate::ble::connected(),
+            time: crate::usage::now(),
+            network: NETWORK.load(Ordering::Relaxed),
+            talking: lately(&TALKED),
+            working: lately(&WORKED),
+            question: crate::ask::question(),
+        }
+    }
+
+    fn start(&mut self, job: Job) {
+        // There is never a second one before the reply to the first.
+        let _ = JOBS.try_send(job);
+    }
+
+    fn reply(&mut self) -> Option<Reply> {
+        REPLIES.try_receive().ok()
+    }
+
+    fn answer(&mut self, question: u32, answer: Answer) {
+        crate::ask::answer(question, answer);
+    }
+
+    fn save(&mut self, settings: &Settings) {
+        SAVE.signal(settings.to_bytes());
+    }
+
+    fn random(&mut self, out: &mut [u8]) {
+        crate::entropy::random(out);
+    }
+
+    fn turn_off(&mut self) {
+        self.off = true;
+    }
+}
+
+/// Does the work, so that the screen does not have to wait for it.
+#[embassy_executor::task]
+pub async fn work(shared: &'static Shared) {
+    loop {
+        match select3(JOBS.receive(), SAVE.wait(), TURN_OFF.wait()).await {
+            Either3::First(job) => {
+                let reply = alloc::boxed::Box::pin(crate::commands::do_job(shared, job)).await;
+                copied(None);
+                counts(1);
+                REPLIES.send(reply).await;
+            }
+            Either3::Second(settings) => lock_shared(shared).await.save_screen(&settings),
+            Either3::Third(()) => {
+                let mut commands = lock_shared(shared).await;
+                if let Some(settings) = SAVE.try_take() {
+                    commands.save_screen(&settings);
+                }
+                commands.before_sleep();
+                drop(commands);
+                READY.signal(());
+            }
+        }
+    }
+}
+
+/// The battery, through two equal resistors.
+struct Gauge {
+    adc: Adc<'static, chip::ADC1<'static>, Blocking>,
+    pin: AdcPin<chip::GPIO34<'static>, chip::ADC1<'static>>,
+    /// What the ADC of this chip measures against, in millivolts.
+    reference: i32,
+    /// Smoothed, because the radio pulls it down for moments.
+    millivolts: Option<i32>,
+    /// Without a battery the pin still shows something.
+    there: bool,
+}
+
+/// Less than this never comes from a battery that is connected.
+const PRESENT: i32 = 3300;
+const LOW: i32 = 3500;
+const EMPTY: i32 = 3300;
+/// What a lithium cell has left at a voltage, while it gives a little.
+const LEFT: [(i32, i32); 9] =
+    [(3300, 0), (3500, 5), (3620, 12), (3700, 25), (3770, 42), (3850, 58), (3950, 73), (4050, 87), (4150, 100)];
+
+impl Gauge {
+    fn new(adc: chip::ADC1<'static>, pin: chip::GPIO34<'static>) -> Self {
+        let mut config = AdcConfig::new();
+        let pin = config.enable_pin(pin, Attenuation::_11dB);
+        let steps = Efuse::read_field_le::<u8>(ADC_VREF);
+        let by = i32::from(steps & 15) * 7;
+        let reference = 1100 + if steps & 16 != 0 { -by } else { by };
+        Self { adc: Adc::new(adc, config), pin, reference, millivolts: None, there: false }
+    }
+
+    /// The curve is that of Espressif for this range.
+    fn measure(&mut self) -> i32 {
+        const TIMES: i32 = 16;
+        let mut sum = 0;
+        for _ in 0..TIMES {
+            sum += loop {
+                if let Ok(raw) = self.adc.read_oneshot(&mut self.pin) {
+                    break i32::from(raw);
+                }
+            };
+        }
+        let half = ((self.reference * 196_602 / 4096) * (sum / TIMES) + 32_768) / 65_536 + 142;
+        2 * half
+    }
+
+    fn read(&mut self) -> Option<Battery> {
+        let now = self.measure();
+        let smooth = self.millivolts.map_or(now, |before| (before * 7 + now) / 8);
+        self.millivolts = Some(smooth);
+        self.there |= smooth >= PRESENT + 100;
+        if !self.there {
+            return None;
+        }
+        let next = LEFT.iter().position(|(millivolts, _)| smooth < *millivolts).unwrap_or(LEFT.len());
+        let percent = match next {
+            0 => 0,
+            next if next == LEFT.len() => 100,
+            next => {
+                let ((from, less), (to, more)) = (LEFT[next - 1], LEFT[next]);
+                less + (more - less) * (smooth - from) / (to - from)
+            }
+        };
+        let charge = match smooth {
+            ..EMPTY => Charge::Empty,
+            EMPTY..LOW => Charge::Low,
+            _ => Charge::Fine,
+        };
+        // Whole steps, so that the picture does not change all the time.
+        Some(Battery { percent: percent as u8, millivolts: (smooth / 10 * 10) as u16, charge })
+    }
+}
+
+/// The clock of the chip runs on while it sleeps, but not very evenly: after
+/// this many seconds it can be too far off for a code.
+const TRUSTED: u64 = 2 * 60 * 60;
+const YEAR_2020: u64 = 1_600_000_000;
+
+fn rtc() -> Rtc<'static> {
+    // Safe: the clock is only read and set, by one task.
+    Rtc::new(unsafe { chip::LPWR::steal() })
+}
+
+fn keep_time() {
+    if let Some(now) = crate::usage::now() {
+        rtc().set_current_time_us(now * 1_000_000);
+        chip::LPWR::regs().store0().write(|w| unsafe { w.bits(now as u32) });
+    }
+}
+
+/// The time of before a restart or a sleep that was not long.
+pub fn recall_time() {
+    let kept = u64::from(chip::LPWR::regs().store0().read().bits());
+    let now = rtc().current_time_us() / 1_000_000;
+    if kept > YEAR_2020 && now >= kept && now - kept < TRUSTED {
+        crate::usage::set_time(now);
+    }
+}
+
+pub struct Hardware {
+    pub picture: Parts,
+    pub ledc: chip::LEDC<'static>,
+    pub light: chip::GPIO21<'static>,
+    pub touch: (chip::GPIO25<'static>, chip::GPIO32<'static>, chip::GPIO33<'static>, chip::GPIO39<'static>, chip::GPIO36<'static>),
+    pub adc: chip::ADC1<'static>,
+    pub battery: chip::GPIO34<'static>,
+    /// The loudspeaker, and the three colours of the LED: all off when high.
+    pub quiet: (chip::GPIO4<'static>, chip::GPIO22<'static>, chip::GPIO16<'static>, chip::GPIO17<'static>),
+}
+
+#[embassy_executor::task]
+pub async fn task(hardware: Hardware, saved: Option<Settings>) {
+    let high = |pin: esp_hal::gpio::AnyPin<'static>| Output::new(pin, Level::High, OutputConfig::default());
+    let (sound, red, green, blue) = hardware.quiet;
+    let _quiet = [high(sound.into()), high(red.into()), high(green.into()), high(blue.into())];
+    let mut gauge = Gauge::new(hardware.adc, hardware.battery);
+    let (clock, out, select, answer, down) = hardware.touch;
+    let mut touch = Touch::new(clock, out, select, answer, down);
+    // A finger that woke the board is still there; one that was there when it
+    // got power wants the colours and the panel set up again.
+    let mut waking = touch.is_down();
+    let held = waking && crate::crash::reset_reason() == "ChipPowerOn";
+    let mut light = Light::new(hardware.ledc, hardware.light);
+    let Some(mut screen) = Screen::new(hardware.picture).await else {
+        return;
+    };
+    let mut board = Device { battery: gauge.read(), off: false };
+    let mut ui = Ui::new(saved, held);
+    let mut ticker = Ticker::every(Duration::from_millis(20));
+    let mut round = 0u32;
+    loop {
+        round = round.wrapping_add(1);
+        waking &= touch.is_down();
+        ui.touch(if waking && !held { None } else { touch.read().map(|(raw, _)| raw) }, &mut board);
+        if round % 5 == 0 {
+            ui.tick(&mut board);
+        }
+        if round % 100 == 0 {
+            board.battery = gauge.read();
+        }
+        if round % 1500 == 0 {
+            keep_time();
+        }
+        if ui.light() == 0 {
+            light.set(0);
+        }
+        if ui.changed() {
+            screen.show(&ui).await;
+            // Not all the rounds that the picture took at once.
+            ticker.reset();
+        }
+        light.set(ui.light());
+        if board.off {
+            break;
+        }
+        ticker.next().await;
+    }
+    light.set(0);
+    screen.off().await;
+    TURN_OFF.signal(());
+    // A command that hangs does not keep the board on. What it did not save is
+    // lost, but the storage stays whole.
+    let _ = with_timeout(Duration::from_secs(20), READY.wait()).await;
+    keep_time();
+    while touch.is_down() {
+        Timer::after_millis(50).await;
+    }
+    Timer::after_millis(200).await;
+    drop(touch);
+    esp_hal::rtc_cntl::Rwdt::new().disable();
+    // Safe: nothing uses the pin of the panel after this.
+    unsafe { sleep_until_touched(chip::LPWR::steal(), chip::GPIO36::steal()) }
+}

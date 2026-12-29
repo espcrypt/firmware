@@ -74,7 +74,7 @@ def main() -> None:
         extra = ["--config", f"target.{target}.rustflags=['-Zfmt-debug=none','-Zlocation-detail=none','-Cllvm-args=-inline-threshold=0']"]
         elf = cargo("espcrypt-recovery", target, features.split(",")[0], *extra)
         sign(chip, elf, recovery, RECOVERY_SIZE)
-        if chip == "esp32c6":
+        if chip in ("esp32", "esp32c6"):
             extra += ["--config", "profile.release.package.sha2.opt-level=3"]
         packed = recovery.with_suffix(".pack")
         packed.write_bytes(pack(recovery.read_bytes()))
@@ -90,7 +90,7 @@ def main() -> None:
         print(f"{chip} {entry['asset']}: {stack // 1024} KiB stack")
         asset = entry["asset"]
         signed = OUT / f"{chip}-{asset}-{OTA_SUFFIX}.bin"
-        sign(chip, elf, signed, APP_SIZE)
+        sign(chip, elf, signed, entry.get("app_size", APP_SIZE))
 
         prefix_path = OUT / f"{chip}-prefix.bin"
         if not prefix_path.is_file():

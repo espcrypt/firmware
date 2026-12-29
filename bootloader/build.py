@@ -10,7 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 OUT = ROOT.parent / "out"
-TARGETS = ("esp32c3", "esp32c6", "esp32s3")
+TARGETS = ("esp32", "esp32c3", "esp32c6", "esp32s3")
+# Where the chip looks for its bootloader, when that is not at the start.
+BOOTLOADER_OFFSETS = {"esp32": 0x1000}
 # Chips that also get a bootloader with secure boot v2. It is a separate
 # release file, never part of a factory image: on its first start it burns
 # the signing key's digest into eFuses and turns secure boot on for good.
@@ -57,11 +59,12 @@ def main() -> None:
         prefix = bytearray(b"\xff" * APP_OFFSET)
         bootloader = (build / "bootloader" / "bootloader.bin").read_bytes()
         partition_table = (build / "partition_table" / "partition-table.bin").read_bytes()
-        if len(bootloader) > PARTITION_OFFSET:
+        start = BOOTLOADER_OFFSETS.get(target, 0)
+        if start + len(bootloader) > PARTITION_OFFSET:
             raise SystemExit(f"{target} bootloader exceeds the partition table boundary")
         if PARTITION_OFFSET + len(partition_table) > APP_OFFSET:
             raise SystemExit(f"{target} partition table overlaps the application slot")
-        prefix[:len(bootloader)] = bootloader
+        prefix[start:start + len(bootloader)] = bootloader
         prefix[PARTITION_OFFSET:PARTITION_OFFSET + len(partition_table)] = partition_table
         (OUT / f"{target}-prefix.bin").write_bytes(prefix)
     for target in SECURE_TARGETS:

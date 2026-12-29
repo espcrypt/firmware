@@ -129,7 +129,7 @@ pub struct NewVault {
 pub const SIZES: [u32; 10] = [100, 500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000];
 
 /// The files that the vault of a board can be read from.
-pub const SEALED: &str = ".espbackup";
+pub const SEALED: &str = ".espcrypt";
 
 pub struct ItemPage {
     pub item: Item,

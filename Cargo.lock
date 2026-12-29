@@ -1364,6 +1364,7 @@ dependencies = [
  "espcrypt-vault-core",
  "heapless 0.8.0",
  "heapless 0.9.4",
+ "hkdf",
  "hmac",
  "log",
  "p256",

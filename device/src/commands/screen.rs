@@ -1,7 +1,130 @@
 //! What only a board with a screen does: every question of a computer comes
-//! on it.
+//! on it, and the pages do their work with the vault here.
+
+use alloc::{borrow::Cow, boxed::Box, format, string::ToString};
+
+use embassy_time::{Duration, Instant};
+use espcrypt_touch::board::{
+    About, Answer, Ask, Computer, From as Who, Group, Item, Job, Kind, Network, Problem, Radio, Reply, Secret, Settings,
+};
+use hkdf::Hkdf;
 
 use super::*;
+use crate::{cbor, desks, screen, usage};
+
+type Outcome = (bool, Option<&'static str>, Value);
+type Shared = SharedDeviceCommands<crate::layout::Board>;
+
+/// So long somebody has to answer a question.
+const PATIENCE: u64 = 30;
+/// After "longer" the same computer can use the same key again without one.
+const LONGER: Duration = Duration::from_secs(15 * 60);
+const ONLY_DIGITS: &str = "the passphrase of this espvault is 4 to 64 digits: its screen has no letters for it";
+const ALWAYS_ASKS: &str = "an espvault with a screen always asks on it";
+
+struct Permit {
+    who: [u8; 8],
+    key: i64,
+    until: Instant,
+}
+
+/// What was found last, so that a list does not search again for every page.
+struct Found {
+    group: Group,
+    find: String,
+    revision: u32,
+    places: Vec<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Kept {
+    permits: Vec<Permit>,
+    found: Option<Found>,
+}
+
+fn key(name: &str) -> esp_nvs::Key {
+    esp_nvs::Key::from_str(name)
+}
+
+fn digits(pin: &str) -> bool {
+    (4..=64).contains(&pin.len()) && pin.bytes().all(|sign| sign.is_ascii_digit())
+}
+
+/// The website a passkey request is for.
+fn website(request: &[u8]) -> Option<(Ask, String)> {
+    let (first, rest) = request.split_first()?;
+    let (ask, wanted) = match first {
+        1 => (Ask::PasskeyMake, 2),
+        2 => (Ask::PasskeyUse, 1),
+        _ => return None,
+    };
+    let mut reader = cbor::Reader::new(rest);
+    for _ in 0..reader.map()? {
+        if reader.int()? != wanted {
+            reader.skip().then_some(())?;
+            continue;
+        }
+        if ask == Ask::PasskeyUse {
+            return Some((ask, text(reader.text()?)));
+        }
+        for _ in 0..reader.map()? {
+            if reader.text()? == b"id" {
+                return Some((ask, text(reader.text()?)));
+            }
+            reader.skip().then_some(())?;
+        }
+    }
+    None
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn problem(error: Option<&'static str>) -> Problem {
+    let error = error.unwrap_or("");
+    let has = |part: &str| error.contains(part);
+    if has("incorrect passphrase") {
+        Problem::WrongPassphrase
+    } else if has("memory") {
+        Problem::Memory
+    } else if has("full") || has("in use") || has("free storage") {
+        Problem::Full
+    } else if has("damaged") {
+        Problem::Damaged
+    } else {
+        Problem::Other
+    }
+}
+
+fn done(outcome: Outcome) -> Reply {
+    if outcome.0 { Reply::Done } else { Reply::Failed(problem(outcome.1)) }
+}
+
+/// As `ssh-keygen -l` writes it.
+fn fingerprint(blob: &[u8]) -> String {
+    let hash = STANDARD.encode(Sha256::digest(blob));
+    format!("SHA256:{}", hash.trim_end_matches('='))
+}
+
+/// An ECDSA key as OpenSSH has it.
+fn ssh_blob(point: &[u8]) -> Vec<u8> {
+    let mut blob = Vec::new();
+    for part in [&b"ecdsa-sha2-nistp256"[..], b"nistp256", point] {
+        blob.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        blob.extend_from_slice(part);
+    }
+    blob
+}
+
+fn decoded(item: &Value, name: &str) -> Zeroizing<Vec<u8>> {
+    let encoded = item.get(name).and_then(Value::as_str).unwrap_or("");
+    Zeroizing::new(STANDARD.decode(encoded).unwrap_or_default())
+}
+
+fn said<'a>(item: &'a Value, name: &str) -> &'a str {
+    item.get(name).and_then(Value::as_str).unwrap_or("")
+}
 
 impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     pub(super) async fn confirm_boot(&mut self, seconds: u64) -> bool {
@@ -23,6 +146,533 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     pub(super) async fn confirm_passkey_presence(&mut self) -> bool {
-        self.boot_button.allowed(30).await
+        self.boot_button.allowed(PATIENCE).await
+    }
+
+    fn paired_as(&mut self, who: &[u8; 8]) -> Option<String> {
+        let store = self.store.as_mut()?;
+        (0..8).find_map(|slot| {
+            let mut raw = store.read_blob(&crate::storage::RADIO_NAMESPACE, &radio_client_key(slot)).ok()??;
+            let name = (raw.len() == 72 && raw[..8] == who[..]).then(|| c_string(&raw[40..72]));
+            raw.zeroize();
+            name
+        })
+    }
+
+    fn label_of(&mut self, id: Option<i64>, kinds: &[u8]) -> Option<String> {
+        let (_, mut item) = self.find_id(id, kinds)?;
+        let label = said(&item, "label").into();
+        wipe_value(&mut item);
+        Some(label)
+    }
+
+    /// Fills in what a command is going to ask, and by whom. Gives an answer
+    /// when it does not have to run at all.
+    pub(super) async fn before(&mut self, command: Command, request: &Request<'_>) -> Option<Outcome> {
+        let refused = |why| Some((false, Some(why), Value::Null));
+        let label = request.label.as_deref();
+        let id = request.object_id;
+        let open = self.vault.is_unlocked();
+        let (ask, about) = match command {
+            Command::RsaExport => (Ask::Export, self.label_of(id, &[KIND_KEY])),
+            Command::RsaSign | Command::SshSign if open => {
+                let kinds = [if command == Command::SshSign { KIND_SSH } else { KIND_KEY }];
+                (Ask::Sign, Some(self.label_of(id, &kinds)?))
+            }
+            Command::PasskeyUse if open => {
+                let request = request.data.as_deref().and_then(|data| STANDARD.decode(data).ok());
+                website(&request.unwrap_or_default()).map_or((Ask::Action, None), |(ask, site)| (ask, Some(site)))
+            }
+            Command::PasskeyReset => (Ask::PasskeysErase, None),
+            Command::RadioPair => (Ask::Pair, label.map(String::from)),
+            Command::FactoryReset => (Ask::EraseAll, None),
+            Command::DangerConfirm => (Ask::Danger, label.map(String::from)),
+            Command::ChipKeyBurn | Command::SecureBootEnd => (Ask::Danger, None),
+            Command::Ask => {
+                let ask = match label.unwrap_or("") {
+                    "extension" => Ask::Extension,
+                    "fill" => Ask::Fill,
+                    "vault_open" => Ask::VaultOpen,
+                    "vault_create" => Ask::VaultMake,
+                    "vault_delete" => Ask::VaultDelete,
+                    _ => Ask::Action,
+                };
+                (ask, request.data.as_deref().map(String::from))
+            }
+            // The screen has a keyboard with only digits for it.
+            Command::SetupPin if !digits(request.pin.as_deref().unwrap_or("")) => return refused(ONLY_DIGITS),
+            Command::ChangePin if !digits(request.new_pin.as_deref().unwrap_or("")) => return refused(ONLY_DIGITS),
+            Command::PassphraseMode if label != Some("on") => return refused(ALWAYS_ASKS),
+            Command::PassphraseMode if !digits(request.new_pin.as_deref().unwrap_or("")) => return refused(ONLY_DIGITS),
+            Command::ConfirmMode if label != Some("on") => return refused(ALWAYS_ASKS),
+            Command::PasskeySetTouch if label == Some("auto") => return refused(ALWAYS_ASKS),
+            // Nothing types codes here, so they are kept in the vault, where
+            // the screen finds them.
+            Command::SlotList | Command::SlotWrite | Command::SlotDelete | Command::SlotExport | Command::SlotImport => {
+                return refused("unknown command");
+            }
+            _ => (Ask::Action, None),
+        };
+        let from = match self.via {
+            usage::VIA_WIFI => Who::Wifi(self.paired_as(&self.who.clone()).unwrap_or_default()),
+            usage::VIA_BLUETOOTH => Who::Bluetooth(self.paired_as(&self.who.clone()).unwrap_or_default()),
+            _ => Who::Cable,
+        };
+        let about = about.unwrap_or_default().chars().filter(|sign| !sign.is_control()).take(96).collect();
+        self.boot_button = Boot { ask, from, about, here: self.boot_button.here };
+        match command {
+            Command::RsaSign | Command::SshSign if open && !self.permit(id.unwrap_or(0)).await => refused(NOT_CONFIRMED),
+            Command::RadioPair if !self.confirm_boot(PATIENCE).await => refused(NOT_CONFIRMED),
+            Command::Ask => Some(if self.confirm_boot(PATIENCE).await {
+                (true, None, Value::Null)
+            } else {
+                (false, Some(NOT_CONFIRMED), Value::Null)
+            }),
+            Command::RemoteState => {
+                let told = request.data.as_deref().and_then(|data| serde_json::from_str::<Value>(data).ok());
+                let answer = if open {
+                    let name = self.paired_as(&self.who.clone());
+                    desks::report(self.who, name, &told.unwrap_or(Value::Null))
+                } else {
+                    serde_json::json!({ "actions": [], "again": 4 })
+                };
+                Some((true, None, answer))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this computer may use this key now.
+    async fn permit(&mut self, id: i64) -> bool {
+        self.kept.permits.retain(|permit| permit.until > Instant::now());
+        if self.kept.permits.iter().any(|permit| permit.who == self.who && permit.key == id) {
+            return true;
+        }
+        match self.boot_button.answered(PATIENCE).await {
+            Answer::No => false,
+            Answer::Yes => true,
+            Answer::Longer => {
+                self.kept.permits.push(Permit { who: self.who, key: id, until: Instant::now() + LONGER });
+                true
+            }
+        }
+    }
+
+    /// Nothing of an open vault stays behind when it locks.
+    pub(super) fn forget_open(&mut self) {
+        self.kept = Kept::default();
+    }
+
+    pub fn screen_settings(&mut self) -> Option<Settings> {
+        let saved = self.store.as_mut()?.read_blob(&crate::storage::LED_NAMESPACE, &key("screen")).ok()??;
+        Some(Settings::from_bytes(&saved))
+    }
+
+    pub fn save_screen(&mut self, settings: &[u8]) {
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.write_blob(&crate::storage::LED_NAMESPACE, &key("screen"), settings);
+        }
+    }
+
+    /// Whether the board knows a Wi-Fi network, for the pages.
+    pub fn note_network(&mut self) {
+        let known = self.store.as_mut().and_then(|store| {
+            store.read_string(&crate::storage::RADIO_NAMESPACE, &key("ssid")).ok().flatten()
+        });
+        screen::set_network(known.is_some_and(|name| !name.is_empty()));
+    }
+
+    /// Before the power goes: nothing is open and nothing is lost.
+    pub fn before_sleep(&mut self) {
+        self.pw_clear();
+        self.vault.lock();
+        self.set_led_from_storage();
+        if let Some(store) = self.store.as_mut() {
+            self.usage.flush(store, true);
+        }
+    }
+
+    async fn ask_self(&mut self, command: &str, change: impl FnOnce(&mut Request<'_>)) -> Outcome {
+        let mut request = Request { command: Some(Cow::Owned(command.into())), ..Default::default() };
+        change(&mut request);
+        self.dispatch(request).await
+    }
+
+    async fn job(&mut self, job: Job) -> Reply {
+        match job {
+            Job::Setup(pin) => done(self.ask_self("setup_pin", |r| r.pin = Some(Cow::Owned(pin.to_string()))).await),
+            // A backup of a board without a passphrase can be on this one.
+            Job::Unlock(_) if self.no_passphrase() => {
+                self.auto_unlock().await;
+                if self.vault.is_unlocked() { Reply::Done } else { Reply::Failed(Problem::Damaged) }
+            }
+            Job::Unlock(pin) => done(self.ask_self("unlock", |r| r.pin = Some(Cow::Owned(pin.to_string()))).await),
+            Job::Change { new, .. } if self.no_passphrase() => {
+                let new = Cow::Owned(new.to_string());
+                done(self.ask_self("passphrase_mode", |r| (r.label, r.new_pin) = (Some("on".into()), Some(new))).await)
+            }
+            Job::Change { old, new } => {
+                screen::counts(2);
+                let (old, new) = (Cow::Owned(old.to_string()), Cow::Owned(new.to_string()));
+                done(self.ask_self("change_pin", |r| (r.pin, r.new_pin) = (Some(old), Some(new))).await)
+            }
+            Job::Lock => done(self.ask_self("lock", |_| {}).await),
+            Job::List { group, find, first, count } => self.list(group, find, first, count),
+            Job::Open { id, kind } => self.look(id, kind),
+            Job::AddText { label, text } => {
+                let data = STANDARD.encode(text.as_bytes());
+                done(self.create_keyfile(Some(&label), Some("APIKEY"), Some(&Zeroizing::new(data))).await)
+            }
+            Job::AddCode { label, secret } => self.add_code(&label, &secret).await,
+            Job::AddSsh { label } => done(self.generate_ssh_key(Some(&label)).await),
+            Job::Rename { id, kind: Kind::Passkey, label } => {
+                let found = self.passkey(id).map(|resident| hex_lower(&resident.credential_id));
+                done(self.passkey_rename(found.as_deref(), Some(&label)))
+            }
+            Job::Rename { id, label, .. } => done(self.rename_object(Some(id), Some(&label)).await),
+            Job::Delete(items) => {
+                for (id, kind) in items {
+                    if let Err(error) = self.remove(id, kind).await {
+                        return Reply::Failed(problem(Some(error)));
+                    }
+                }
+                Reply::Done
+            }
+            Job::Radio { radio, network } => {
+                let mut wanted = serde_json::json!({
+                    "features": { "wifiMirror": radio == Radio::Wifi, "ble": radio == Radio::Bluetooth }
+                });
+                if let Some((name, password)) = network {
+                    wanted["ssid"] = name.into();
+                    wanted["password"] = password.as_str().into();
+                }
+                let text = Zeroizing::new(wanted.to_string());
+                wipe_value(&mut wanted);
+                done(self.set_radio(Some(&text)).await)
+            }
+            Job::Computers => {
+                let status = self.radio_status();
+                let clients = status.get("clients").and_then(Value::as_array).into_iter().flatten();
+                Reply::Computers(
+                    clients
+                        .filter_map(|client| {
+                            Some(Computer { id: decode_hex8(said(client, "kid"))?, label: said(client, "label").into() })
+                        })
+                        .collect(),
+                )
+            }
+            Job::Pair { label } => self.pair_with_code(&label),
+            Job::Unpair(id) => done(self.unpair_radio(Some(&hex_lower(&id)))),
+            Job::About => self.about(),
+            Job::SetTime(unix) => done(self.ask_self("set_time", |r| r.time = Some(unix)).await),
+            Job::Erase => match crate::settle::request_wipe() {
+                Ok(()) => {
+                    self.pw_clear();
+                    self.vault.lock();
+                    self.restart_after_response = true;
+                    Reply::Done
+                }
+                Err(_) => Reply::Failed(Problem::Other),
+            },
+            _ => Reply::Failed(Problem::Other),
+        }
+    }
+
+    fn passkey(&mut self, slot: i64) -> Option<Resident> {
+        let slot = usize::try_from(slot).ok().filter(|slot| *slot < 50)?;
+        let store = self.store.as_mut()?;
+        let mut raw = store.read_blob(&crate::storage::PASSKEY_NAMESPACE, &resident_key(slot)).ok()??;
+        let resident = Resident::decode(&raw);
+        raw.zeroize();
+        resident
+    }
+
+    pub(super) async fn remove(&mut self, id: i64, kind: Kind) -> Result<(), &'static str> {
+        let outcome = if kind == Kind::Passkey {
+            let found = self.passkey(id).map(|resident| resident.credential_id);
+            let outcome = self.passkey_delete(found.as_ref().map(|id| hex_lower(id)).as_deref());
+            self.note_usage(Command::PasskeyDelete, None, found.filter(|_| outcome.0));
+            outcome
+        } else {
+            let outcome = self.delete_object(Some(id)).await;
+            self.note_usage(Command::Delete, Some(id).filter(|_| outcome.0), None);
+            outcome
+        };
+        if outcome.0 { Ok(()) } else { Err(outcome.1.unwrap_or("")) }
+    }
+
+    fn list(&mut self, group: Group, find: String, first: usize, count: usize) -> Reply {
+        if !self.vault.is_unlocked() {
+            return Reply::Failed(Problem::Other);
+        }
+        let find = find.to_lowercase();
+        if group == Group::Passkeys {
+            let all: Vec<Item> = (0..50)
+                .filter_map(|slot| {
+                    let resident = self.passkey(slot)?;
+                    let name = if resident.display_name.is_empty() { &resident.user_name } else { &resident.display_name };
+                    let label = if name.is_empty() { resident.rp_id.clone() } else { name.clone() };
+                    Some(Item { id: slot, kind: Kind::Passkey, label, detail: resident.rp_id })
+                })
+                .filter(|item| item.label.to_lowercase().contains(&find) || item.detail.to_lowercase().contains(&find))
+                .collect();
+            let total = all.len();
+            return Reply::Items { rows: all.into_iter().skip(first).take(count).collect(), total };
+        }
+        let kinds: &[u8] = match group {
+            Group::Texts => &[KIND_FILE],
+            Group::Codes => &[KIND_TOTP],
+            _ => &[KIND_SSH, KIND_KEY],
+        };
+        let revision = self.vault.revision();
+        let known = self.kept.found.as_ref().is_some_and(|found| {
+            found.group == group && found.find == find && found.revision == revision
+        });
+        if !known {
+            let mut places: Vec<usize> = self.places(kinds).into_iter().map(|(place, _)| place).collect();
+            if !find.is_empty() {
+                places.retain(|place| {
+                    self.item(*place).is_some_and(|mut item| {
+                        let matches = said(&item, "label").to_lowercase().contains(&find);
+                        wipe_value(&mut item);
+                        matches
+                    })
+                });
+            }
+            self.kept.found = Some(Found { group, find, revision, places });
+        }
+        let places = self.kept.found.as_ref().map(|found| &found.places[..]).unwrap_or_default();
+        let total = places.len();
+        let page: Vec<usize> = places.iter().skip(first).take(count).copied().collect();
+        let ids: Vec<(u32, u8)> = self.vault.items().collect();
+        let rows = page
+            .into_iter()
+            .filter_map(|place| {
+                let (id, kind) = *ids.get(place)?;
+                let mut item = self.item(place).unwrap_or_else(|| serde_json::json!({ "label": "(damaged)" }));
+                let (kind, detail) = match kind {
+                    KIND_TOTP => (Kind::Code, String::new()),
+                    KIND_SSH => (Kind::Ssh, "SSH, P-256".into()),
+                    KIND_KEY => (Kind::Key, key_sort(&item)),
+                    _ => (Kind::Text, Some(said(&item, "app")).filter(|app| *app != "APIKEY").unwrap_or("").into()),
+                };
+                let label = said(&item, "label").into();
+                wipe_value(&mut item);
+                Some(Item { id: id.into(), kind, label, detail })
+            })
+            .collect();
+        Reply::Items { rows, total }
+    }
+
+    /// What is in an item.
+    fn look(&mut self, id: i64, kind: Kind) -> Reply {
+        let kinds: &[u8] = match kind {
+            Kind::Text => &[KIND_FILE],
+            Kind::Code => &[KIND_TOTP],
+            Kind::Ssh => &[KIND_SSH],
+            Kind::Key => &[KIND_KEY],
+            Kind::Passkey => &[],
+        };
+        let Some((_, mut item)) = self.find_id(Some(id), kinds) else {
+            return Reply::Failed(Problem::Damaged);
+        };
+        let reply = match kind {
+            // It never leaves the board, and is no text.
+            Kind::Text if said(&item, "app") == SEND_APP => Reply::Failed(Problem::NotText),
+            Kind::Text => plain(&decoded(&item, "data")),
+            Kind::Code => code(&decoded(&item, "data")),
+            Kind::Ssh => Reply::Public(format!("ecdsa-sha2-nistp256\n{}", fingerprint(&ssh_blob(&decoded(&item, "pub"))))),
+            _ => Reply::Public(format!("{}\n{}", key_sort(&item), fingerprint(&decoded(&item, "pub")))),
+        };
+        wipe_value(&mut item);
+        if matches!(reply, Reply::Text(_) | Reply::Code { .. }) {
+            self.note_usage(Command::Read, Some(id), None);
+        }
+        reply
+    }
+
+    async fn add_code(&mut self, label: &str, secret: &str) -> Reply {
+        let clean: Zeroizing<String> =
+            Zeroizing::new(secret.chars().filter(|sign| !matches!(sign, ' ' | '-' | '=')).collect::<String>().to_uppercase());
+        let Some(mut raw) = crate::totp::base32_decode(&clean).filter(|raw| raw.len() >= 5) else {
+            return Reply::Failed(Problem::NotUsable);
+        };
+        raw.zeroize();
+        // As the app writes them.
+        let mut record = serde_json::json!({
+            "version": 1, "secret": clean.as_str(), "algorithm": "SHA1", "digits": 6, "period": 30,
+            "bootPresses": 1, "bootHoldMs": 0
+        });
+        let data = Zeroizing::new(STANDARD.encode(Zeroizing::new(record.to_string()).as_bytes()));
+        wipe_value(&mut record);
+        done(self.create_keyfile(Some(label), Some("TOTP"), Some(&data)).await)
+    }
+
+    /// A code for a computer without a cable. Both sides make the same key of
+    /// it, so nothing secret goes through the air.
+    fn pair_with_code(&mut self, label: &str) -> Reply {
+        const SIGNS: &[u8; 32] = b"ABCDEFGHJKMNPQRSTVWXYZ0123456789";
+        let Some(store) = self.store.as_mut() else {
+            return Reply::Failed(Problem::Other);
+        };
+        let free = (0..8).map(radio_client_key).find(|slot| {
+            !matches!(store.read_blob(&crate::storage::RADIO_NAMESPACE, slot), Ok(Some(blob)) if blob.len() == 72)
+        });
+        let Some(slot) = free else {
+            return Reply::Failed(Problem::Full);
+        };
+        let mut random = Zeroizing::new([0; 20]);
+        self.rng.fill_random(&mut *random);
+        let code: Secret = Zeroizing::new(random.iter().map(|byte| char::from(SIGNS[usize::from(byte % 32)])).collect());
+        let mut client = Zeroizing::new([0u8; 72]);
+        let made = Hkdf::<Sha256>::new(Some(b"espcrypt pairing code"), code.as_bytes())
+            .expand(device_identifier().as_bytes(), &mut client[..40]);
+        let mut end = label.len().min(31);
+        while !label.is_char_boundary(end) {
+            end -= 1;
+        }
+        client[40..40 + end].copy_from_slice(&label.as_bytes()[..end]);
+        if made.is_err() || store.write_blob(&crate::storage::RADIO_NAMESPACE, &slot, &client[..]).is_err() {
+            return Reply::Failed(Problem::Full);
+        }
+        Reply::PairCode(code)
+    }
+
+    fn about(&mut self) -> Reply {
+        let status = self.radio_status();
+        let (used, _, total) = self.store.as_mut().and_then(|store| store.entry_counts()).unwrap_or_default();
+        Reply::About(About {
+            version: crate::ESP_APP_DESC.version().into(),
+            serial: device_identifier(),
+            address: said(&status, "ip").into(),
+            network: if crate::wifi::active() { said(&status, "ssid").into() } else { String::new() },
+            items: self.vault.count(),
+            used: used as usize * 32,
+            total: total as usize * 32,
+            memory: esp_alloc::HEAP.free(),
+        })
+    }
+}
+
+fn key_sort(item: &Value) -> String {
+    let alg = match said(item, "alg") {
+        "ed25519" => return "Ed25519".into(),
+        "p256" => return "P-256".into(),
+        "p384" => return "P-384".into(),
+        _ => "RSA",
+    };
+    match item.get("bits").and_then(Value::as_u64) {
+        Some(bits) => format!("{alg} {bits}"),
+        None => alg.into(),
+    }
+}
+
+/// Text for the screen, when it is text.
+pub(super) fn plain(bytes: &[u8]) -> Reply {
+    match core::str::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(|sign| sign.is_control() && !sign.is_whitespace()) => {
+            Reply::Text(Zeroizing::new(text.into()))
+        }
+        _ => Reply::Failed(Problem::NotText),
+    }
+}
+
+/// The code of now, or the password that the app keeps in the same way.
+fn code(record: &[u8]) -> Reply {
+    let Ok(mut record) = serde_json::from_slice::<Value>(record) else {
+        return Reply::Failed(Problem::Damaged);
+    };
+    let number = |name: &str, usual: u64| record.get(name).and_then(Value::as_u64).unwrap_or(usual);
+    let reply = if said(&record, "kind") == "password" {
+        Reply::Text(Zeroizing::new(said(&record, "password").into()))
+    } else if let Some(now) = usage::now() {
+        let period = number("period", 30).clamp(1, 240);
+        let algorithm = Some(said(&record, "algorithm")).filter(|name| !name.is_empty()).unwrap_or("SHA1");
+        let secret = crate::totp::base32_decode(said(&record, "secret")).map(Zeroizing::new);
+        let digits = secret.and_then(|secret| crate::totp::code(&secret, algorithm, number("digits", 6) as u32, period, now));
+        match digits {
+            Some(mut digits) => {
+                let shown = Zeroizing::new(text(&digits));
+                digits.as_mut_slice().zeroize();
+                Reply::Code { digits: shown, left: (period - now % period) as u8, period: period as u8 }
+            }
+            None => Reply::Failed(Problem::NotUsable),
+        }
+    } else {
+        Reply::Failed(Problem::NoTime)
+    };
+    wipe_value(&mut record);
+    reply
+}
+
+async fn networks() -> Reply {
+    let Some(mut found) = crate::wifi::look_around().await else {
+        return Reply::Failed(Problem::Other);
+    };
+    found.sort_by_key(|point| -i32::from(point.signal_strength));
+    let mut rows: Vec<Network> = Vec::new();
+    for point in found {
+        if point.ssid.is_empty() || rows.iter().any(|row| row.name == point.ssid) {
+            continue;
+        }
+        let bars = match point.signal_strength {
+            -55.. => 4,
+            -67..-55 => 3,
+            -78..-67 => 2,
+            _ => 1,
+        };
+        let open = matches!(point.auth_method, None | Some(esp_wifi::wifi::AuthMethod::None));
+        rows.push(Network { name: point.ssid, bars, open });
+    }
+    Reply::Networks(rows)
+}
+
+fn asked(there: bool) -> Reply {
+    if there { Reply::Done } else { Reply::Failed(Problem::Other) }
+}
+
+/// The work of a page. The vault is only held for what needs it.
+pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
+    match job {
+        Job::Networks => networks().await,
+        Job::Vaults => {
+            let (rows, computers) = desks::vaults();
+            Reply::Vaults { rows, computers }
+        }
+        Job::Vault { computer, id, open } => asked(desks::set_open(&computer, &id, open)),
+        Job::CloseVaults => {
+            desks::close_all();
+            Reply::Done
+        }
+        Job::MakeVault { computer, name, megabytes } => asked(desks::make(&computer, &name, megabytes)),
+        job => {
+            let mut commands = lock_shared(shared).await;
+            commands.via = usage::VIA_SCREEN;
+            commands.who = crate::presence::SCREEN;
+            commands.boot_button.here = true;
+            let now = Instant::now().as_secs();
+            commands.presence.heard(crate::presence::SCREEN, Command::Read, false, now);
+            let reply = Box::pin(commands.job(job)).await;
+            commands.boot_button.here = false;
+            commands.settle().await;
+            reply
+        }
+    }
+}
+
+impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
+    /// After every job: what was used is saved, the pages know how the vault
+    /// is, and the board restarts when that was asked.
+    async fn settle(&mut self) {
+        if let Some(store) = self.store.as_mut() {
+            self.usage.flush(store, false);
+        }
+        self.set_led_from_storage();
+        self.note_network();
+        if core::mem::take(&mut self.restart_after_response) {
+            self.before_sleep();
+            Timer::after_millis(500).await;
+            esp_hal::system::software_reset();
+        }
     }
 }

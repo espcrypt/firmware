@@ -23,6 +23,8 @@ pub const PASSKEYS: Key = Key::from_str("usagepk");
 pub const VIA_USB: u8 = 1;
 pub const VIA_WIFI: u8 = 2;
 pub const VIA_BLUETOOTH: u8 = 3;
+#[cfg(feature = "chip-esp32")]
+pub const VIA_SCREEN: u8 = 4;
 
 const RECORD: usize = 16;
 const WRITE_GAP: Duration = Duration::from_secs(60);
@@ -47,6 +49,8 @@ pub fn via_name(via: u8) -> &'static str {
     match via {
         VIA_WIFI => "wifi",
         VIA_BLUETOOTH => "ble",
+        #[cfg(feature = "chip-esp32")]
+        VIA_SCREEN => "screen",
         _ => "usb",
     }
 }

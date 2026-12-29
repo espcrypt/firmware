@@ -1,7 +1,7 @@
 use alloc::{borrow::Cow, string::String};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request<'a> {
     pub id: Option<u64>,
@@ -143,6 +143,12 @@ pub enum Command {
     PwWriteBegin,
     PwWrite,
     PwWriteEnd,
+    /// Asks whoever is at a board with a screen whether something may happen
+    /// on the computer.
+    Ask,
+    /// What vaults the computer has, answered with what somebody at a board
+    /// with a screen wants with them.
+    RemoteState,
 }
 
 impl Command {
@@ -224,6 +230,8 @@ impl Command {
             "pw_write_begin" => Self::PwWriteBegin,
             "pw_write" => Self::PwWrite,
             "pw_write_end" => Self::PwWriteEnd,
+            "ask" => Self::Ask,
+            "remote_state" => Self::RemoteState,
             _ => return None,
         })
     }
