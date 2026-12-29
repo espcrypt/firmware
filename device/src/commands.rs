@@ -367,6 +367,51 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         Some(crate::RadioMode::Wifi(crate::wifi::Settings { ssid, password, name, device_id }))
     }
 
+    /// Wi-Fi, Bluetooth, off and round again, for a press on BOOT while the
+    /// board is on a charger. Wi-Fi only when it knows a network. The board
+    /// restarts with it, like after a change in the app.
+    #[cfg(all(
+        feature = "passkey-store",
+        any(feature = "chip-s2", feature = "chip-s3")
+    ))]
+    pub(crate) async fn next_radio(&mut self) {
+        // Not in the middle of new firmware or a backup.
+        if self.ota_active || self.import.is_some() || self.boot_image.is_some() {
+            return;
+        }
+        let now = match self.radio_mode() {
+            Some(crate::RadioMode::Wifi(mut settings)) => {
+                settings.password.zeroize();
+                crate::led::RADIO_WIFI
+            }
+            Some(crate::RadioMode::Bluetooth { .. }) => crate::led::RADIO_BLUETOOTH,
+            None => crate::led::RADIO_OFF,
+        };
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let network = store
+            .read_string(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("ssid"))
+            .ok()
+            .flatten()
+            .is_some_and(|ssid| !ssid.is_empty());
+        let (next, flags) = match now {
+            crate::led::RADIO_WIFI => (crate::led::RADIO_BLUETOOTH, RADIO_BLE),
+            crate::led::RADIO_BLUETOOTH => (crate::led::RADIO_OFF, 0),
+            _ if network => (crate::led::RADIO_WIFI, RADIO_WIFI_MIRROR),
+            _ => (crate::led::RADIO_BLUETOOTH, RADIO_BLE),
+        };
+        let saved = store
+            .write_u32(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("flags"), flags)
+            .and_then(|()| store.write_u8(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str("boots"), 0));
+        if saved.is_err() {
+            return;
+        }
+        crate::led::set_radio(next);
+        Timer::after_millis(300).await;
+        esp_hal::system::software_reset();
+    }
+
     pub(crate) fn radio_permitted(&mut self) -> bool {
         let Some(store) = self.store.as_mut() else {
             return true;
@@ -854,6 +899,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     | Command::PasskeyExport
                     | Command::PasskeyImport
                     | Command::PasskeyRename
+                    | Command::PasskeyUse
             )
         {
             return (false, Some("unknown command"), Value::Null);
@@ -1111,6 +1157,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::PasskeyExport => self.passkey_export(),
             Command::PasskeyImport => self.passkey_import(request.data.as_deref()),
             Command::PasskeyRename => self.passkey_rename(request.data.as_deref(), request.label.as_deref()),
+            Command::PasskeyUse => self.passkey_use(request.data.as_deref()).await,
             Command::RadioGet => (true, None, self.radio_status()),
             Command::RadioSet => self.set_radio(request.data.as_deref()).await,
             Command::RadioPair => self.pair_radio(request.label.as_deref()).await,
@@ -1573,6 +1620,65 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         (false, Some("passkey not found"), Value::Null)
     }
 
+    /// Makes a passkey or signs in with one for a website that the browser
+    /// extension is on. `data` (base64) is the CTAP request, and so is the
+    /// answer.
+    #[cfg(all(
+        feature = "passkey-store",
+        any(feature = "chip-s2", feature = "chip-s3")
+    ))]
+    async fn passkey_use(&mut self, encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        if !self.vault.is_unlocked() {
+            return LOCKED;
+        }
+        let Some(request) = encoded.and_then(|text| STANDARD.decode(text).ok()) else {
+            return (false, Some("invalid base64 data"), Value::Null);
+        };
+        // Without a passphrase nobody showed who they are.
+        let verified = !self.no_passphrase();
+        let Some(store) = self.store.as_mut() else {
+            return (false, Some("storage is not ready"), Value::Null);
+        };
+        let button = self.passkey_button.as_ref().unwrap_or(&self.boot_button);
+        // On the heap: this is a large one, and every command would carry it.
+        let work = self.ctap.handle_for_app(&request, verified, store, &mut self.rng, button);
+        let response = alloc::boxed::Box::pin(work).await;
+        self.note_passkey_use();
+        (true, None, serde_json::json!({ "data": STANDARD.encode(&response) }))
+    }
+
+    #[cfg(not(all(
+        feature = "passkey-store",
+        any(feature = "chip-s2", feature = "chip-s3")
+    )))]
+    async fn passkey_use(&mut self, _encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        (false, Some("unknown command"), Value::Null)
+    }
+
+    /// Counts the passkey that was used to sign in.
+    #[cfg(all(
+        feature = "passkey-store",
+        any(feature = "chip-s2", feature = "chip-s3")
+    ))]
+    fn note_passkey_use(&mut self) {
+        if let (Some(id), Some(store)) = (self.ctap.used.take(), self.store.as_mut()) {
+            self.usage.record(store, crate::usage::PASSKEYS, crate::usage::passkey_key(&id), self.via);
+        }
+    }
+
+    /// How passkey_use asks whether somebody is there: with BOOT, or not at
+    /// all. Nothing when this board cannot do it.
+    fn passkey_use_mode(&mut self) -> &'static str {
+        if !self.passkey_ready() {
+            return "";
+        }
+        let touch = self
+            .store
+            .as_mut()
+            .and_then(|store| store.read_u32(&crate::storage::PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("touch")).ok().flatten());
+        if touch == Some(1) { "auto" } else { "button" }
+    }
+
     fn passkey_set_touch(&mut self, mode: Option<&str>) -> (bool, Option<&'static str>, Value) {
         let Some(mode) = mode.filter(|mode| *mode == "auto" || *mode == "button") else {
             return (
@@ -1995,9 +2101,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return;
         };
         if let Ok(Some(levels)) = store.read_blob(&crate::storage::LED_NAMESPACE, &esp_nvs::Key::from_str("levels")) {
-            for (slot, level) in levels.iter().enumerate() {
-                crate::led::set_level(slot, *level);
-            }
+            crate::led::load_levels(&levels);
         }
     }
 
@@ -2119,6 +2223,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "ip": crate::wifi::address(),
             "port": crate::wifi::PORT,
             "safeMode": safe_mode,
+            // On a charger a press on BOOT changes what the radio does.
+            "button": cfg!(all(feature = "passkey-store", feature = "chip-s3")),
             "clients": clients
         })
     }
@@ -2581,6 +2687,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let fuses = crate::devkey::fuses();
         let no_passphrase = self.no_passphrase();
         let skip_confirm = self.skip_confirm();
+        let passkey_use = self.passkey_use_mode();
         // App versions before 0.0.102 write around firmware that refuses their
         // update, straight over most of the storage, but never on a board
         // that names a key block. 255 is no block: it only keeps them away.
@@ -2666,6 +2773,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "skipConfirm": skip_confirm,
             "usage": true,
             "passkeyRename": true,
+            "passkeyUse": passkey_use,
             "sshKeyTypes": ["ed25519", "p256", "p384", "rsa"],
             "hardening": cfg!(any(feature = "chip-s3", feature = "chip-c3")),
             "factoryReset": true,
@@ -3931,10 +4039,9 @@ impl<T: esp_nvs::platform::Platform> crate::usb_cdc::CtapHandler for DeviceComma
             return alloc::vec![0x7f];
         };
         let button = self.passkey_button.as_ref().unwrap_or(&self.boot_button);
-        let response = self.ctap.handle(request, store, &mut self.rng, button).await;
-        if let Some(id) = self.ctap.used.take() {
-            self.usage.record(store, crate::usage::PASSKEYS, crate::usage::passkey_key(&id), crate::usage::VIA_USB);
-        }
+        let response = self.ctap.handle(request, false, store, &mut self.rng, button).await;
+        self.via = crate::usage::VIA_USB;
+        self.note_passkey_use();
         response
     }
 }
@@ -4167,6 +4274,10 @@ fn led_status() -> Value {
     for (name, level) in crate::led::ACTIONS.iter().zip(crate::led::levels()) {
         brightness.insert((*name).into(), Value::from(level));
     }
+    let mut defaults = serde_json::Map::new();
+    for (name, level) in crate::led::ACTIONS.iter().zip(crate::led::usual_levels()) {
+        defaults.insert((*name).into(), Value::from(level));
+    }
     let mut colors = serde_json::Map::new();
     for (name, [r, g, b]) in crate::led::ACTIONS.iter().zip(crate::led::colors()) {
         colors.insert((*name).into(), Value::from(alloc::format!("#{r:02x}{g:02x}{b:02x}")));
@@ -4177,6 +4288,7 @@ fn led_status() -> Value {
         // One LED of one colour: it is on or off per state, nothing between.
         "switchable": crate::led::single_present(),
         "default": crate::led_config::BRIGHTNESS,
+        "defaults": defaults,
         "brightness": brightness
     })
 }

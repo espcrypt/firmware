@@ -22,6 +22,8 @@ gpio_esp32s2 = 21
 gpio_esp32s3 = 21
 brightness_esp32s3 = 255
 brightness_other = 0
+# Of the states on a charger: 10%.
+brightness_charger = 26
 rgb_order_esp32s3 = "grb"
 rgb_order_esp32c6 = "grb"
 
@@ -53,9 +55,18 @@ pattern = "fast_blink"
 color = "#ffffff"
 pattern = "blink"
 
+# On a charger, or another cable that only gives power.
 [led.actions.wireless]
 color = "#0030ff"
-pattern = "pulse"
+pattern = "fast_fade"
+
+[led.actions.bluetooth]
+color = "#0030ff"
+pattern = "slow_fade"
+
+[led.actions.radio_off]
+color = "#ff6000"
+pattern = "solid"
 
 [led.actions.wrong_passphrase]
 color = "#ff0000"

@@ -116,6 +116,8 @@ pub enum Command {
     PasskeyExport,
     PasskeyImport,
     PasskeyRename,
+    /// Makes a passkey or signs in with one, for a website in the browser.
+    PasskeyUse,
     RadioGet,
     RadioSet,
     RadioPair,
@@ -196,6 +198,7 @@ impl Command {
             "passkey_export" => Self::PasskeyExport,
             "passkey_import" => Self::PasskeyImport,
             "passkey_rename" => Self::PasskeyRename,
+            "passkey_use" => Self::PasskeyUse,
             "radio_get" => Self::RadioGet,
             "radio_set" => Self::RadioSet,
             "radio_pair" => Self::RadioPair,

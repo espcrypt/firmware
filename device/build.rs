@@ -20,6 +20,8 @@ fn main() {
     let mut output = format!(
         "pub const ENABLED: bool = {enabled};\npub const BRIGHTNESS: u8 = {brightness};\n"
     );
+    let charger: u8 = get(&values, "led.brightness_charger").parse().expect("LED brightness must be between 0 and 255");
+    output.push_str(&format!("pub const CHARGER_BRIGHTNESS: u8 = {};\n", charger.min(brightness)));
     for (chip, key) in [
         ("ESP32C3", "led.gpio_esp32c3"),
         ("ESP32C6", "led.gpio_esp32c6"),
@@ -48,10 +50,12 @@ fn main() {
         "boot_confirm",
         "wrong_passphrase",
         "wireless",
+        "bluetooth",
+        "radio_off",
     ] {
         let color = parse_color(get(&values, &format!("led.actions.{action}.color")));
         let pattern = get(&values, &format!("led.actions.{action}.pattern"));
-        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "double_pulse", "breathe", "pulse", "solid"].contains(&pattern) {
+        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "double_pulse", "breathe", "pulse", "fast_fade", "slow_fade", "solid"].contains(&pattern) {
             panic!("unsupported LED pattern for actions.{action}.pattern");
         }
         let constant = action.to_ascii_uppercase();
@@ -113,6 +117,8 @@ fn pattern_variant(value: &str) -> &'static str {
         "double_pulse" => "DoublePulse",
         "breathe" => "Breathe",
         "pulse" => "Pulse",
+        "fast_fade" => "FastFade",
+        "slow_fade" => "SlowFade",
         "solid" => "Solid",
         _ => unreachable!(),
     }

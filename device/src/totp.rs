@@ -97,6 +97,8 @@ const INSTALL_WINDOWS_MS: u32 = 1_500;
 const INSTALL_MAC_MS: u32 = 3_200;
 const INSTALL_MAX_MS: u32 = 7_000;
 const BUSY_RESET_MS: u32 = 250;
+/// Longer is not a click.
+const CLICK_MS: u32 = 1_000;
 
 pub fn set_time(unix: u64) {
     CLOCK_BASE.store(unix.saturating_sub(Instant::now().as_secs()) as u32, Ordering::Relaxed);
@@ -253,6 +255,14 @@ pub async fn trigger_task(shared: &'static SharedDeviceCommands<crate::layout::B
         idle_ms = 0;
         if core::mem::replace(&mut tainted, false) {
             note_trigger(count, last_hold_ms, TRIGGER_BUSY);
+            continue;
+        }
+        // On a charger there is nothing to type into: there one click is for
+        // the radio.
+        if crate::led::on_charger() {
+            if count == 1 && last_hold_ms < CLICK_MS {
+                crate::commands::lock_shared(shared).await.next_radio().await;
+            }
             continue;
         }
         if let Some(mac) = install_pattern(count, first_hold_ms, last_hold_ms) {

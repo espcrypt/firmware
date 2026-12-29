@@ -127,9 +127,31 @@ impl Ctap {
         seed.zeroize();
     }
 
+    /// A request of the app, over the connection that is only for paired
+    /// computers. The passphrase that opened the vault stands for the PIN when
+    /// `verified`; BOOT is asked for as over USB. Only to make a passkey and to
+    /// sign in with one.
+    pub async fn handle_for_app<T: Platform>(
+        &mut self,
+        request: &[u8],
+        verified: bool,
+        store: &mut PersistentStore<T>,
+        rng: &mut crate::commands::DeviceRng,
+        boot_button: &Input<'static>,
+    ) -> Vec<u8> {
+        if !matches!(request.first(), Some(0x01 | 0x02)) {
+            return vec![CTAP_INVALID_COMMAND];
+        }
+        let response = self.handle(request, verified, store, rng, boot_button).await;
+        // What comes next over USB has nothing to do with this one.
+        self.next_assertion = None;
+        response
+    }
+
     pub async fn handle<T: Platform>(
         &mut self,
         request: &[u8],
+        verified: bool,
         store: &mut PersistentStore<T>,
         rng: &mut crate::commands::DeviceRng,
         boot_button: &Input<'static>,
@@ -140,7 +162,7 @@ impl Ctap {
         let mut writer = Writer::new(MAX_MESSAGE - 1);
         let status = match request[0] {
             0x01 => {
-                self.make_credential(&request[1..], &mut writer, store, rng, boot_button)
+                self.make_credential(&request[1..], verified, &mut writer, store, rng, boot_button)
                     .await
             }
             0x04 => self.get_info(&mut writer, store),
@@ -164,7 +186,7 @@ impl Ctap {
                 }
             }
             0x02 => {
-                self.get_assertion(&request[1..], &mut writer, store, boot_button)
+                self.get_assertion(&request[1..], verified, &mut writer, store, boot_button)
                     .await
             }
             0x08 => self.get_next_assertion(&mut writer, store),
@@ -220,6 +242,7 @@ impl Ctap {
     async fn make_credential<T: Platform>(
         &mut self,
         encoded: &[u8],
+        verified: bool,
         writer: &mut Writer,
         store: &mut PersistentStore<T>,
         rng: &mut crate::commands::DeviceRng,
@@ -452,7 +475,9 @@ impl Ctap {
             return CTAP_INVALID_OPTION;
         }
         let mut flags = 0x01 | 0x40;
-        if let Some(auth) = pin_auth {
+        if verified {
+            flags |= 0x04;
+        } else if let Some(auth) = pin_auth {
             if pin_protocol != 1 {
                 return CTAP_PIN_AUTH_INVALID;
             }
@@ -604,6 +629,7 @@ impl Ctap {
     async fn get_assertion<T: Platform>(
         &mut self,
         encoded: &[u8],
+        verified: bool,
         writer: &mut Writer,
         store: &mut PersistentStore<T>,
         button: &Input<'static>,
@@ -741,7 +767,9 @@ impl Ctap {
             return CTAP_MISSING_PARAMETER;
         };
         let mut flags = 0;
-        if let Some(auth) = pin_auth {
+        if verified {
+            flags |= 0x04;
+        } else if let Some(auth) = pin_auth {
             if pin_protocol != 1 {
                 return CTAP_PIN_AUTH_INVALID;
             }

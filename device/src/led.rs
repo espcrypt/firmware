@@ -1,6 +1,6 @@
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use esp_hal::gpio::{Level, Output, OutputConfig};
 
 use crate::led_config::{self, ActionConfig, Pattern};
@@ -23,7 +23,7 @@ pub const BOOT_CONFIRM: u8 = 7;
 /// BOOT was pressed and now has to be held.
 pub const BOOT_HOLD: u8 = 8;
 
-pub const ACTIONS: [&str; 8] = [
+pub const ACTIONS: [&str; 10] = [
     "locked",
     "unlocked",
     "noPassphrase",
@@ -32,38 +32,79 @@ pub const ACTIONS: [&str; 8] = [
     "updating",
     "bootConfirm",
     "wireless",
+    "bluetooth",
+    "radioOff",
 ];
 const BOOT_CONFIRM_SLOT: usize = 6;
 const BOOT_CONFIRM_MINIMUM: u8 = 8;
+/// From here on the states on a charger.
+const CHARGER_SLOT: usize = 7;
 
-static LEVELS: [AtomicU8; ACTIONS.len()] =
-    [const { AtomicU8::new(led_config::BRIGHTNESS) }; ACTIONS.len()];
+static LEVELS: [AtomicU8; ACTIONS.len()] = {
+    let mut levels = [const { AtomicU8::new(led_config::BRIGHTNESS) }; ACTIONS.len()];
+    let mut slot = CHARGER_SLOT;
+    while slot < levels.len() {
+        levels[slot] = AtomicU8::new(led_config::CHARGER_BRIGHTNESS);
+        slot += 1;
+    }
+    levels
+};
 static STATE: AtomicU8 = AtomicU8::new(NO_PASSPHRASE);
 static RGB_PRESENT: AtomicBool = AtomicBool::new(false);
 static WINK_TICKS: AtomicU8 = AtomicU8::new(0);
 /// Whether a computer set up the USB connection. Without a USB stack of our
 /// own (USB-Serial-JTAG) this stays true: it cannot be told apart there.
 static USB_DATA: AtomicBool = AtomicBool::new(true);
+/// When that changed last, in milliseconds.
+static USB_CHANGED: AtomicU32 = AtomicU32::new(0);
+/// A computer needs a moment to set up the connection.
+const COMPUTER_MS: u32 = 2_000;
+
+pub const RADIO_OFF: u8 = 0;
+pub const RADIO_WIFI: u8 = 1;
+pub const RADIO_BLUETOOTH: u8 = 2;
+static RADIO: AtomicU8 = AtomicU8::new(RADIO_OFF);
+
+/// What the radio does since the start.
+pub fn set_radio(radio: u8) {
+    RADIO.store(radio, Ordering::Relaxed);
+}
 
 #[cfg_attr(
     not(any(feature = "chip-s2", all(feature = "chip-s3", feature = "passkey-store"))),
     allow(dead_code)
 )]
 pub fn set_usb_data(connected: bool) {
-    USB_DATA.store(connected, Ordering::Relaxed);
+    if USB_DATA.load(Ordering::Relaxed) != connected {
+        USB_CHANGED.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
+        USB_DATA.store(connected, Ordering::Relaxed);
+    }
 }
 
-/// Wi-Fi or Bluetooth is on and the USB cable only gives power: it can only
-/// be reached wirelessly.
-fn wireless() -> bool {
-    #[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
-    {
-        (crate::wifi::active() || crate::ble::active()) && !USB_DATA.load(Ordering::Relaxed)
+/// The cable only gives power, and has done so for this long.
+fn charging(ms: u32) -> bool {
+    !USB_DATA.load(Ordering::Relaxed)
+        && (Instant::now().as_millis() as u32).wrapping_sub(USB_CHANGED.load(Ordering::Relaxed)) >= ms
+}
+
+/// On a charger, for a press on BOOT.
+#[cfg_attr(not(all(feature = "passkey-store", any(feature = "chip-s2", feature = "chip-s3"))), allow(dead_code))]
+pub fn on_charger() -> bool {
+    charging(COMPUTER_MS)
+}
+
+/// On a charger the LED shows how the board can be reached. After a restart by
+/// the board itself that is at once: a press on BOOT ends in one.
+fn charger() -> Option<(ActionConfig, usize)> {
+    let restarted = crate::crash::reset_reason() == "CoreSw";
+    if !charging(if restarted { 0 } else { COMPUTER_MS }) {
+        return None;
     }
-    #[cfg(not(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3")))]
-    {
-        false
-    }
+    Some(match RADIO.load(Ordering::Relaxed) {
+        RADIO_WIFI if !crate::wifi::too_warm() => (led_config::WIRELESS, CHARGER_SLOT),
+        RADIO_BLUETOOTH => (led_config::BLUETOOTH, CHARGER_SLOT + 1),
+        _ => (led_config::RADIO_OFF, CHARGER_SLOT + 2),
+    })
 }
 
 pub fn wink() {
@@ -99,6 +140,20 @@ pub fn set_level(slot: usize, level: u8) {
     }
 }
 
+/// The brightness of every state until somebody sets it, in the order of ACTIONS.
+pub fn usual_levels() -> [u8; ACTIONS.len()] {
+    core::array::from_fn(|slot| if slot < CHARGER_SLOT { led_config::BRIGHTNESS } else { led_config::CHARGER_BRIGHTNESS })
+}
+
+/// What was saved by firmware that had only the first eight states: the one on
+/// a charger was as bright as the others then.
+pub fn load_levels(saved: &[u8]) {
+    for (slot, level) in saved.iter().enumerate() {
+        let old = saved.len() == CHARGER_SLOT + 1 && slot == CHARGER_SLOT;
+        set_level(slot, if old { (*level).min(led_config::CHARGER_BRIGHTNESS) } else { *level });
+    }
+}
+
 pub fn levels() -> [u8; ACTIONS.len()] {
     core::array::from_fn(|slot| LEVELS[slot].load(Ordering::Relaxed))
 }
@@ -114,13 +169,18 @@ pub fn colors() -> [[u8; 3]; ACTIONS.len()] {
         led_config::UPDATING,
         led_config::BOOT_CONFIRM,
         led_config::WIRELESS,
+        led_config::BLUETOOTH,
+        led_config::RADIO_OFF,
     ]
     .map(|action| action.color)
 }
 
 fn action() -> (ActionConfig, usize) {
-    match STATE.load(Ordering::Relaxed) {
-        LOCKED if wireless() => (led_config::WIRELESS, 7),
+    let state = STATE.load(Ordering::Relaxed);
+    if matches!(state, LOCKED | UNLOCKED | NO_PASSPHRASE) && let Some(shown) = charger() {
+        return shown;
+    }
+    match state {
         LOCKED => (led_config::LOCKED, 0),
         UNLOCKED => (led_config::UNLOCKED, 1),
         UNLOCKING => (led_config::UNLOCKING, 3),
@@ -131,6 +191,13 @@ fn action() -> (ActionConfig, usize) {
         BOOT_HOLD => (ActionConfig { pattern: Pattern::FastBlink, ..led_config::BOOT_CONFIRM }, BOOT_CONFIRM_SLOT),
         _ => (led_config::NO_PASSPHRASE, 2),
     }
+}
+
+/// In and out again, as fast one way as the other.
+fn fade(ms: u32, cycle: u32) -> u8 {
+    let phase = ms % cycle;
+    let t = phase.min(cycle - phase) * 2_000 / cycle;
+    (t * t * (3_000 - 2 * t) / 1_000_000 * 255 / 1_000) as u8
 }
 
 fn brightness(pattern: Pattern, ms: u32) -> u8 {
@@ -165,6 +232,8 @@ fn brightness(pattern: Pattern, ms: u32) -> u8 {
             };
             (FLOOR + (255 - FLOOR) * curve / 1_000) as u8
         }
+        Pattern::FastFade => fade(ms, 900),
+        Pattern::SlowFade => fade(ms, 3_600),
         Pattern::Solid => 255,
     }
 }
@@ -185,6 +254,24 @@ async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
         if requested > 0 {
             WINK_TICKS.store(0, Ordering::Relaxed);
             wink_ticks = requested;
+        }
+        // These are faint, and fade: a hundred times a second it is on for as
+        // long as it is bright.
+        if slot >= CHARGER_SLOT && wink_ticks == 0 {
+            let level = u64::from(LEVELS[slot].load(Ordering::Relaxed));
+            for _ in 0..2 {
+                let on = 10_000 * level * u64::from(brightness(config.pattern, ms)) / (255 * 255);
+                if on > 0 {
+                    led.set_low();
+                    Timer::after_micros(on).await;
+                }
+                if on < 10_000 {
+                    led.set_high();
+                    Timer::after_micros(10_000 - on).await;
+                }
+                ms = ms.wrapping_add(10);
+            }
+            continue;
         }
         let on = if wink_ticks > 0 {
             let pulse = (wink_ticks / 5) % 2 == 0;

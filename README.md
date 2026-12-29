@@ -55,13 +55,26 @@ by anybody; a board with both is as good as new for its next owner.
 | Yellow, fast blinking | Busy (unlocking, changing the passphrase, making a key) |
 | Purple, fast blinking | Backup or sync |
 | Light blue, fast blinking | Firmware update |
-| Blue, pulsing | Locked, reachable over Wi-Fi or Bluetooth only |
+| Blue, faint, fading fast | On a charger, reachable over Wi-Fi |
+| Blue, faint, fading slowly | On a charger, reachable over Bluetooth |
+| Orange, faint, steady | On a charger, wireless is off |
 | White, blinking | Press BOOT to confirm (`espcrypt` and `espcrypt lite`) |
 | White, fast blinking | Now hold BOOT for two seconds, or five for a reset |
 | Red, three times | Wrong passphrase |
 
 RGB LEDs fade smoothly. Single-color LEDs use the same timing as on/off pulses.
 Only the ESP32-S3 uses its LED. On the ESP32-C3 and ESP32-C6 it is always off.
+
+On a charger (no computer on the cable) one click on BOOT of an ESP32-S3 changes
+its wireless: Wi-Fi, Bluetooth, off, and round again. Wi-Fi is skipped when the
+board knows no network. The board restarts with the new choice and is locked
+then; it is the same choice as in the app.
+
+## Passkeys
+An ESP32-S3 is a security key over USB. With the browser extension of the app
+the same passkeys also work over Wi-Fi and Bluetooth, for a paired computer and
+only while the board is unlocked. The passphrase then counts as the PIN, and
+BOOT is asked for as over USB, unless you turned that off for passkeys.
 
 ## License
 

@@ -82,6 +82,8 @@ mod led_config {
         DoublePulse,
         Breathe,
         Pulse,
+        FastFade,
+        SlowFade,
         Solid,
     }
 
@@ -243,6 +245,7 @@ async fn radio_task(
     crash::stage(crash::Stage::RadioInit);
     crash::start_radio_log();
     let Some(radio) = wifi::init_radio(TimerGroup::new(timer_group).timer0, rng) else {
+        led::set_radio(led::RADIO_OFF);
         #[cfg(feature = "chip-s3")]
         clock::keep_fast(false);
         return;
@@ -372,6 +375,11 @@ async fn run(spawner: Spawner) {
     spawner.spawn(watchdog_task(shared_commands)).unwrap();
     spawner.spawn(receive::task()).unwrap();
     crash::stage(crash::Stage::Usb);
+    led::set_radio(match &radio_mode {
+        Some(RadioMode::Wifi(_)) => led::RADIO_WIFI,
+        Some(RadioMode::Bluetooth { .. }) => led::RADIO_BLUETOOTH,
+        None => led::RADIO_OFF,
+    });
     if let Some(radio_mode) = radio_mode {
         spawner
             .spawn(radio_task(
