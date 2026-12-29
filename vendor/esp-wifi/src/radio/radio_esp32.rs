@@ -11,10 +11,7 @@ pub(crate) fn setup_radio_isr() {
             crate::hal::system::Cpu::ProCpu,
             peripherals::Interrupt::ETH_MAC,
         );
-        interrupt::disable(
-            crate::hal::system::Cpu::ProCpu,
-            peripherals::Interrupt::UART0,
-        );
+        // UART0 stays on: the cable comes in there, and it has a handler.
     }
 }
 

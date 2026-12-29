@@ -134,7 +134,11 @@ mod esp_alloc {
             Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
         }
 
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, _layout: Layout) {
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            // The empty stack of the main task was never allocated.
+            if layout.size() == 0 {
+                return;
+            }
             unsafe extern "C" {
                 fn esp_wifi_deallocate_internal_ram(ptr: *mut u8);
             }

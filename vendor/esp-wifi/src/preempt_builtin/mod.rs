@@ -227,7 +227,7 @@ fn delete_all_tasks() {
             // deleted. In the second case, we will not move on to the next
             // iteration, so the loop will not try to free a task twice.
             let next_task = (*task_to_delete).next;
-            core::ptr::drop_in_place(task_to_delete);
+            drop(Box::from_raw_in(task_to_delete, InternalMemory));
             next_task
         };
 
