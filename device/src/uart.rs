@@ -57,6 +57,16 @@ fn waiting() -> usize {
     if (0..SETTLES).all(|_| full()) { HOLDS } else { between() }
 }
 
+/// Without room it is lost, and the app sends that piece again. At its end the
+/// inbox takes only what still fits there, and the rest goes to its start.
+fn keep(mut bytes: &[u8]) {
+    while !bytes.is_empty()
+        && let Ok(count) = INBOX.try_write(bytes)
+    {
+        bytes = &bytes[count..];
+    }
+}
+
 #[handler]
 #[ram]
 fn arrived() {
@@ -71,8 +81,7 @@ fn arrived() {
             match port.read_buffered(&mut bytes[..count]) {
                 Ok(count) => {
                     // Only once: what comes in meanwhile interrupts again.
-                    // Without room it is lost, and the app sends that piece again.
-                    let _ = INBOX.try_write(&bytes[..count]);
+                    keep(&bytes[..count]);
                     break;
                 }
                 // Noise on the line, and the error is gone now.
