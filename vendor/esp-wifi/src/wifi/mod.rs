@@ -2864,10 +2864,20 @@ impl WifiController<'_> {
 
         crate::wifi::WifiController::stop_impl(self)?;
 
-        self.wait_for_all_events(events, false).await;
+        // Also when whoever waits for this gives up first.
+        struct Stopped;
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                reset_ap_state();
+                reset_sta_state();
+                // Packets that were on their way are gone, and nobody says so.
+                // Each would keep a place in the queue for ever.
+                WIFI_TX_INFLIGHT.store(0, Ordering::SeqCst);
+            }
+        }
+        let _stopped = Stopped;
 
-        reset_ap_state();
-        reset_sta_state();
+        self.wait_for_all_events(events, false).await;
 
         Ok(())
     }

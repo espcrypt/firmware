@@ -46,6 +46,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 // first attempts: these follow each other quickly, only later ones wait longer.
 const QUICK_ATTEMPTS: u32 = 6;
 const ADDRESS_WAIT: Duration = Duration::from_secs(10);
+/// On the network but without an address for this long: the radio starts over.
+const NO_ADDRESS: Duration = Duration::from_secs(60);
 const AWAKE_AFTER_TRAFFIC: Duration = Duration::from_millis(300);
 const LINK_CHECK: Duration = Duration::from_secs(5);
 /// In degrees, of the chip itself: a plastic case around it stays some ten
@@ -227,10 +229,17 @@ impl Heat {
     }
 }
 
+/// Turns the radio off. Waits no longer than it takes: one that was off already
+/// never says that it stopped, and the board would stay off the network until
+/// somebody unplugs it.
+async fn stop(wifi: &mut WifiController<'static>) {
+    let _ = with_timeout(CONNECT_TIMEOUT, wifi.stop_async()).await;
+}
+
 /// Wi-Fi off until the chip has cooled down. Over USB everything goes on.
 async fn cool_down(wifi: &mut WifiController<'static>, heat: &mut Heat) {
     TOO_WARM.store(true, Ordering::Relaxed);
-    let _ = with_timeout(CONNECT_TIMEOUT, wifi.stop_async()).await;
+    stop(wifi).await;
     CONNECTED.store(false, Ordering::Relaxed);
     keep_fast(false);
     let since = Instant::now();
@@ -400,7 +409,14 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
             let mut awake = wifi.set_power_saving(heat.sleep()).is_err();
             pace(|pace| pace.joined());
             let mut heard = None::<Instant>;
+            let mut reached = Instant::now();
             while esp_wifi::wifi::sta_state() == WifiState::StaConnected {
+                if connected() {
+                    reached = Instant::now();
+                } else if reached.elapsed() >= NO_ADDRESS {
+                    stop(&mut wifi).await;
+                    break;
+                }
                 if heard.is_none_or(|at| at.elapsed() >= LINK_CHECK) {
                     heard = Some(Instant::now());
                     if let Ok(rssi) = wifi.rssi() {
@@ -446,8 +462,9 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
         }
         keep_fast(true);
         if !matches!(wifi.is_started(), Ok(true)) {
-            if wifi.start_async().await.is_err() {
+            if !matches!(with_timeout(CONNECT_TIMEOUT, wifi.start_async()).await, Ok(Ok(()))) {
                 failed += 1;
+                stop(&mut wifi).await;
                 keep_fast(false);
                 Timer::after_secs(retry_after(failed)).await;
                 continue;
@@ -466,7 +483,7 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 if failed % POWER_AFTER == 0 {
                     pace(|pace| pace.refused());
                 }
-                let _ = wifi.stop_async().await;
+                stop(&mut wifi).await;
                 keep_fast(false);
                 Timer::after_secs(retry_after(failed)).await;
             }
