@@ -1,0 +1,5 @@
+INCLUDE "memory.x"
+INCLUDE "alias.x"
+INCLUDE "device/ld/esp32/appdesc.x"
+INCLUDE "esp32.x"
+INCLUDE "hal-defaults.x"

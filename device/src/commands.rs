@@ -6,7 +6,6 @@ use embassy_time::Timer;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::{Mutex, MutexGuard}};
 use embedded_storage::{ReadStorage, Storage as FlashWrite};
 use esp_bootloader_esp_idf::{ota_updater::OtaUpdater, partitions::PARTITION_TABLE_MAX_LEN};
-use esp_hal::gpio::Input;
 use esp_hal::rng::Rng;
 use espcrypt_protocol::{AsyncLineHandler, Command, Request, VaultReply};
 use espcrypt_vault_core::{ContainerError, Edit, KIND_FILE, KIND_KEY, KIND_SSH, KIND_TOTP, PART_BYTES, RandomSource, StoreError, wipe_value, Vault, VaultError, VaultStorage};
@@ -17,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::storage::PersistentStore;
+use crate::{claim::Boot, storage::PersistentStore};
 
 const RADIO_WIFI_MIRROR: u32 = 1 << 1;
 const RADIO_BLE: u32 = 1 << 2;
@@ -54,13 +53,16 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
 }
 
-pub struct DeviceRng(Rng);
+pub struct DeviceRng(#[cfg_attr(feature = "chip-esp32", allow(dead_code))] Rng);
 
 impl DeviceRng {
     fn new(rng: Rng) -> Self {
         Self(rng)
     }
     pub(crate) fn fill_random(&mut self, out: &mut [u8]) {
+        #[cfg(feature = "chip-esp32")]
+        crate::entropy::random(out);
+        #[cfg(not(feature = "chip-esp32"))]
         for chunk in out.chunks_mut(4) {
             let bytes = self.0.random().to_le_bytes();
             chunk.copy_from_slice(&bytes[..chunk.len()]);
@@ -73,6 +75,9 @@ impl RandomSource for DeviceRng {
         DeviceRng::fill_random(self, out);
     }
 }
+
+#[cfg(feature = "chip-esp32")]
+mod screen;
 
 pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     store: Option<PersistentStore<T>>,
@@ -98,17 +103,17 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     ota_first_byte: Option<u8>,
     boot_image: Option<Vec<u8>>,
     boot_expected: usize,
-    boot_button: Input<'static>,
-    passkey_button: Option<Input<'static>>,
+    boot_button: Boot,
+    passkey_button: Option<Boot>,
     pin_failures_since_boot: u8,
     #[cfg(all(
         feature = "passkey-store",
-        any(feature = "chip-s2", feature = "chip-s3")
+        any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
     ))]
     passkey_ready: bool,
     #[cfg(all(
         feature = "passkey-store",
-        any(feature = "chip-s2", feature = "chip-s3")
+        any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
     ))]
     ctap: crate::ctap::Ctap,
     usage: crate::usage::Usage,
@@ -139,6 +144,22 @@ const FILES: &[u8] = &[KIND_FILE, KIND_TOTP];
 const SEND_APP: &str = "SEND";
 const PLACES_FULL: &str = "all storage places are in use; delete an item first";
 const LOCKED: (bool, Option<&str>, Value) = (false, Some("locked"), Value::Null);
+#[cfg(not(feature = "chip-esp32"))]
+const NOT_CONFIRMED: &str = "not confirmed: press BOOT, then hold BOOT for 2 seconds";
+#[cfg(not(feature = "chip-esp32"))]
+const NOT_HELD: &str = "not confirmed: press BOOT, then hold BOOT for 5 seconds";
+#[cfg(not(feature = "chip-esp32"))]
+const NOT_PRESSED: &str = "not confirmed: press BOOT within 30 seconds";
+#[cfg(not(feature = "chip-esp32"))]
+const RESET_NOT_PRESSED: &str = "press the BOOT button on the board to confirm the reset";
+#[cfg(feature = "chip-esp32")]
+const NOT_CONFIRMED: &str = "not confirmed: nobody said yes on the screen of the espvault";
+#[cfg(feature = "chip-esp32")]
+use NOT_CONFIRMED as NOT_HELD;
+#[cfg(feature = "chip-esp32")]
+use NOT_CONFIRMED as NOT_PRESSED;
+#[cfg(feature = "chip-esp32")]
+use NOT_CONFIRMED as RESET_NOT_PRESSED;
 const PW_CHUNK: usize = crate::pwstore::CHUNK;
 
 pub async fn lock_shared<T: esp_nvs::platform::Platform>(
@@ -181,22 +202,22 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     pub fn new(
         rng: Rng,
         store: Option<PersistentStore<T>>,
-        boot_button: Input<'static>,
-        passkey_button: Option<Input<'static>>,
+        boot_button: Boot,
+        passkey_button: Option<Boot>,
     ) -> Self {
         #[cfg(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         ))]
         let mut rng = DeviceRng::new(rng);
         #[cfg(not(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         )))]
         let rng = DeviceRng::new(rng);
         #[cfg(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         ))]
         let ctap = crate::ctap::Ctap::new(&mut rng);
         Self {
@@ -223,12 +244,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             pin_failures_since_boot: 0,
             #[cfg(all(
                 feature = "passkey-store",
-                any(feature = "chip-s2", feature = "chip-s3")
+                any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
             ))]
             passkey_ready: false,
             #[cfg(all(
                 feature = "passkey-store",
-                any(feature = "chip-s2", feature = "chip-s3")
+                any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
             ))]
             ctap,
             usage: crate::usage::Usage::new(),
@@ -553,14 +574,14 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     pub(crate) fn passkey_ready(&self) -> bool {
         #[cfg(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         ))]
         {
             self.passkey_ready
         }
         #[cfg(not(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         )))]
         {
             false
@@ -666,7 +687,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     return (false, Some("give the current passphrase"), Value::Null);
                 }
                 if !self.confirm_danger_always(30).await {
-                    return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+                    return (false, Some(NOT_CONFIRMED), Value::Null);
                 }
                 let done = if initialized {
                     self.rekey(pin, NO_PASSPHRASE).await
@@ -694,7 +715,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     return (false, Some("new Vault PIN or passphrase must be 4 to 64 bytes"), Value::Null);
                 }
                 if !self.confirm_danger_always(30).await {
-                    return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+                    return (false, Some(NOT_CONFIRMED), Value::Null);
                 }
                 if let Err(error) = self.rekey(NO_PASSPHRASE, new_pin).await {
                     return (false, Some(error), Value::Null);
@@ -721,7 +742,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     return (true, None, Value::Null);
                 }
                 if !self.confirm_danger_always(30).await {
-                    return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+                    return (false, Some(NOT_CONFIRMED), Value::Null);
                 }
                 match self.set_board_flag(SKIP_CONFIRM_FLAG, true) {
                     Ok(()) => (true, None, Value::Null),
@@ -732,6 +753,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     async fn confirm_boot(&mut self, seconds: u64) -> bool {
         // Every build (espcrypt and espcrypt lite) asks for a physical BOOT press;
         // the LED blinks white while it waits.
@@ -752,6 +774,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         false
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     /// For dangerous actions: press BOOT once, then hold BOOT for two
     /// seconds, all within `seconds`. The LED blinks white for the press,
     /// then faster while it waits for the hold.
@@ -762,12 +785,14 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         self.confirm_danger_always(seconds).await
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     /// Like confirm_danger, also when the owner turned confirmation off:
     /// for eFuse burns and for the board's own security settings.
     async fn confirm_danger_always(&mut self, seconds: u64) -> bool {
         self.confirm_hold(seconds, 2000).await
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     async fn confirm_hold(&mut self, seconds: u64, hold_ms: u64) -> bool {
         let _claim = crate::claim::BootClaim::new();
         if !self.confirm_boot(seconds).await {
@@ -800,6 +825,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         false
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     async fn confirm_passkey_presence(&mut self) -> bool {
         let auto = self
             .store
@@ -853,7 +879,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if valid {
             #[cfg(all(
                 feature = "passkey-store",
-                any(feature = "chip-s2", feature = "chip-s3")
+                any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
             ))]
             {
                 self.passkey_ready = true;
@@ -870,7 +896,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         master.zeroize();
         #[cfg(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         ))]
         {
             self.passkey_ready = result.is_ok();
@@ -1113,7 +1139,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 if self.confirm_danger(30).await {
                     (true, None, Value::Null)
                 } else {
-                    (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null)
+                    (false, Some(NOT_CONFIRMED), Value::Null)
                 }
             }
             Command::KeySetCert => self.key_set_cert(request.object_id, request.data.as_deref()).await,
@@ -1166,7 +1192,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 if self.confirm_boot(30).await {
                     (true, None, Value::Null)
                 } else {
-                    (false, Some("not confirmed: press BOOT within 30 seconds"), Value::Null)
+                    (false, Some(NOT_PRESSED), Value::Null)
                 }
             }
             Command::RadioLoop => (
@@ -1186,7 +1212,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     crate::usage::set_time(unix);
                     #[cfg(all(
                         feature = "passkey-store",
-                        any(feature = "chip-s2", feature = "chip-s3")
+                        any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
                     ))]
                     crate::totp::set_time(unix);
                     (true, None, Value::Null)
@@ -1200,7 +1226,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             | Command::SlotImport
                 if !cfg!(all(
                     feature = "passkey-store",
-                    any(feature = "chip-s2", feature = "chip-s3")
+                    any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
                 )) =>
             {
                 (false, Some("unknown command"), Value::Null)
@@ -1434,12 +1460,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     fn passkey_status(&mut self) -> Value {
         #[cfg(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         ))]
         let ready = self.passkey_ready;
         #[cfg(not(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         )))]
         let ready = false;
         let Some(store) = self.store.as_mut() else {
@@ -1625,7 +1651,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// answer.
     #[cfg(all(
         feature = "passkey-store",
-        any(feature = "chip-s2", feature = "chip-s3")
+        any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
     ))]
     async fn passkey_use(&mut self, encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
@@ -1649,7 +1675,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     #[cfg(not(all(
         feature = "passkey-store",
-        any(feature = "chip-s2", feature = "chip-s3")
+        any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
     )))]
     async fn passkey_use(&mut self, _encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
         (false, Some("unknown command"), Value::Null)
@@ -1658,7 +1684,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// Counts the passkey that was used to sign in.
     #[cfg(all(
         feature = "passkey-store",
-        any(feature = "chip-s2", feature = "chip-s3")
+        any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
     ))]
     fn note_passkey_use(&mut self) {
         if let (Some(id), Some(store)) = (self.ctap.used.take(), self.store.as_mut()) {
@@ -1833,7 +1859,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.confirm_passkey_presence().await {
             return (
                 false,
-                Some("press the BOOT button on the board to confirm the reset"),
+                Some(RESET_NOT_PRESSED),
                 Value::Null,
             );
         }
@@ -2670,16 +2696,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let radio = self.radio_status();
         let passkey_enabled = cfg!(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         ));
         #[cfg(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         ))]
         let trigger = crate::totp::last_trigger();
         #[cfg(not(all(
             feature = "passkey-store",
-            any(feature = "chip-s2", feature = "chip-s3")
+            any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
         )))]
         let trigger = Value::Null;
         let heap_free = esp_alloc::HEAP.free();
@@ -2739,18 +2765,18 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "uptime": embassy_time::Instant::now().as_secs(),
             "clockSet": crate::usage::now().is_some() || cfg!(all(
                 feature = "passkey-store",
-                any(feature = "chip-s2", feature = "chip-s3")
+                any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
             )) && {
                 #[cfg(all(
                     feature = "passkey-store",
-                    any(feature = "chip-s2", feature = "chip-s3")
+                    any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
                 ))]
                 {
                     crate::totp::now().is_some()
                 }
                 #[cfg(not(all(
                     feature = "passkey-store",
-                    any(feature = "chip-s2", feature = "chip-s3")
+                    any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
                 )))]
                 {
                     false
@@ -2780,7 +2806,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             // The keys to receive files with; 0.1.77 had another kind ("send").
             "send2": true,
             "pss": true,
-            "firmware": if passkey_enabled { "espcrypt" } else { "espcrypt lite" },
+            "firmware": env!("ESPCRYPT_FIRMWARE_NAME"),
+            // Asks on its screen, and takes a passphrase of digits only.
+            "screen": cfg!(feature = "chip-esp32"),
             "radio": radio,
             "diag": crate::diag::report(),
             "storage": storage
@@ -3002,7 +3030,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (false, Some(reason), Value::Null);
         }
         if !self.confirm_danger_always(30).await {
-            return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+            return (false, Some(NOT_CONFIRMED), Value::Null);
         }
         // Checked again: the press took time.
         if let Err(reason) = crate::harden::chip_key_blockers(self.store.is_some()) {
@@ -3033,7 +3061,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (false, Some("a firmware update is running"), Value::Null);
         }
         if !self.confirm_hold(30, 5000).await {
-            return (false, Some("not confirmed: press BOOT, then hold BOOT for 5 seconds"), Value::Null);
+            return (false, Some(NOT_HELD), Value::Null);
         }
         // The storage is erased as the board starts, before anything uses it.
         if let Err(reason) = crate::settle::request_wipe() {
@@ -3098,7 +3126,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (false, Some(reason), Value::Null);
         }
         if !self.confirm_danger_always(30).await {
-            return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+            return (false, Some(NOT_CONFIRMED), Value::Null);
         }
         if let Err(reason) = crate::harden::secure_boot_blockers(self.chip_key_on(), self.ota_active) {
             return (false, Some(reason), Value::Null);
@@ -3279,7 +3307,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (false, Some(error), Value::Null);
         }
         if !self.confirm_danger(30).await {
-            return (false, Some("not confirmed: press BOOT, then hold BOOT for 2 seconds"), Value::Null);
+            return (false, Some(NOT_CONFIRMED), Value::Null);
         }
         match self.key_private(object_id) {
             Ok((alg, text)) => (true, None, serde_json::json!({ "priv": text, "alg": alg })),
@@ -4313,6 +4341,10 @@ const fn chip_name() -> &'static str {
     #[cfg(feature = "chip-c6")]
     {
         "ESP32-C6"
+    }
+    #[cfg(feature = "chip-esp32")]
+    {
+        "ESP32"
     }
     #[cfg(feature = "chip-s2")]
     {

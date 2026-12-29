@@ -15,6 +15,16 @@ use static_cell::StaticCell;
 static mut S3_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 72 * 1024]> =
     core::mem::MaybeUninit::uninit();
 
+/// More fits here, but the last of it holds data of the ROM.
+#[cfg(feature = "chip-esp32")]
+const RECLAIMED: usize = 96 * 1024;
+#[cfg(feature = "chip-esp32")]
+#[unsafe(link_section = ".dram2_uninit")]
+static mut RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; RECLAIMED]> = core::mem::MaybeUninit::uninit();
+/// Memory that the Bluetooth of the ESP32 wants at a fixed place.
+#[cfg(feature = "chip-esp32")]
+const BLUETOOTH_MEMORY: (usize, usize) = (0x3FFB_0000, 64 * 1024);
+
 #[cfg(feature = "chip-s2")]
 #[unsafe(link_section = ".dram2_uninit")]
 static mut S2_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 128 * 1024]> =
@@ -22,15 +32,23 @@ static mut S2_RECLAIMED_HEAP: core::mem::MaybeUninit<[u8; 128 * 1024]> =
 
 #[cfg(all(
     feature = "passkey-store",
-    any(feature = "chip-s2", feature = "chip-s3")
+    any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
 ))]
 mod cbor;
 mod commands;
+#[cfg(feature = "chip-esp32")]
+mod ask;
+#[cfg(feature = "chip-esp32")]
+mod entropy;
+#[cfg(feature = "chip-esp32")]
+mod panel;
+#[cfg(feature = "chip-esp32")]
+mod uart;
 mod crash;
 mod diag;
 #[cfg(all(
     feature = "passkey-store",
-    any(feature = "chip-s2", feature = "chip-s3")
+    any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
 ))]
 mod ctap;
 #[cfg(all(
@@ -40,12 +58,12 @@ mod ctap;
 mod ctaphid;
 #[cfg(all(
     feature = "passkey-store",
-    any(feature = "chip-s2", feature = "chip-s3")
+    any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
 ))]
 mod fido_crypto;
 #[cfg(all(
     feature = "passkey-store",
-    any(feature = "chip-s2", feature = "chip-s3")
+    any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
 ))]
 mod resident;
 mod devkey;
@@ -66,8 +84,10 @@ mod presence;
 mod sha_hw;
 #[cfg(all(
     feature = "passkey-store",
-    any(feature = "chip-s2", feature = "chip-s3")
+    any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
 ))]
+// Nothing types on a board with a screen.
+#[cfg_attr(feature = "chip-esp32", allow(dead_code))]
 mod totp;
 mod claim;
 #[cfg(feature = "chip-s3")]
@@ -108,7 +128,6 @@ mod remote;
 mod pwstore;
 mod receive;
 mod ws;
-#[cfg(any(feature = "chip-c3", feature = "chip-c6", feature = "chip-s3"))]
 
 /// How much of the stack was never used, for `status`. The stack is shared by
 /// every task: running past its end silently corrupts what is stored below
@@ -169,9 +188,10 @@ static SHARED_COMMANDS: StaticCell<commands::SharedDeviceCommands<crate::layout:
     feature = "chip-c3",
     feature = "chip-s2",
     feature = "chip-s3",
-    feature = "chip-c6"
+    feature = "chip-c6",
+    feature = "chip-esp32"
 )))]
-compile_error!("select exactly one chip feature: chip-c3, chip-s2, chip-s3, or chip-c6");
+compile_error!("select exactly one chip feature: chip-c3, chip-s2, chip-s3, chip-c6, or chip-esp32");
 
 #[cfg(any(
     all(feature = "chip-c3", feature = "chip-s2"),
@@ -180,6 +200,7 @@ compile_error!("select exactly one chip feature: chip-c3, chip-s2, chip-s3, or c
     all(feature = "chip-s2", feature = "chip-s3"),
     all(feature = "chip-s2", feature = "chip-c6"),
     all(feature = "chip-s3", feature = "chip-c6"),
+    all(feature = "chip-esp32", any(feature = "chip-c3", feature = "chip-s2", feature = "chip-s3", feature = "chip-c6")),
 ))]
 compile_error!("select exactly one chip feature");
 
@@ -287,7 +308,15 @@ async fn run(spawner: Spawner) {
     esp_hal::peripherals::SYSTEM::regs()
         .cpu_per_conf()
         .modify(|_, w| w.cpu_wait_mode_force_on().clear_bit());
+    #[cfg(not(feature = "chip-esp32"))]
     let rng = Rng::new(peripherals.RNG);
+    #[cfg(feature = "chip-esp32")]
+    let mut adc = peripherals.ADC1;
+    #[cfg(feature = "chip-esp32")]
+    let rng = {
+        entropy::fill_pool(peripherals.RNG, adc.reborrow());
+        Rng::new(unsafe { esp_hal::peripherals::RNG::steal() })
+    };
     #[cfg(any(feature = "chip-s3", feature = "chip-c3"))]
     core::mem::forget(esp_hal::sha::Sha::new(peripherals.SHA));
     rsa_hw::install(peripherals.RSA);
@@ -320,6 +349,17 @@ async fn run(spawner: Spawner) {
             ));
         }
     }
+    #[cfg(feature = "chip-esp32")]
+    {
+        esp_alloc::heap_allocator!(size: 24 * 1024);
+        unsafe {
+            esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+                core::ptr::addr_of_mut!(RECLAIMED_HEAP).cast::<u8>(),
+                RECLAIMED,
+                esp_alloc::MemoryCapability::Internal.into(),
+            ));
+        }
+    }
     // The rest goes to the stack: making a P-384 key takes about 67 KB of it.
     #[cfg(feature = "chip-c3")]
     esp_alloc::heap_allocator!(size: 144 * 1024);
@@ -337,23 +377,26 @@ async fn run(spawner: Spawner) {
     let nvs_size = storage::nvs_region(&mut flash);
     let store = storage::PersistentStore::open(layout::Spread(flash), 0, nvs_size, chip_key).ok();
     esp_println::println!("ESPCRYPT_BOOT:storage");
+    #[cfg(not(feature = "chip-esp32"))]
     use esp_hal::gpio::{Input, InputConfig, Pull};
     #[cfg(feature = "chip-s3")]
     let boot_button = Input::new(
         peripherals.GPIO0,
         InputConfig::default().with_pull(Pull::Up),
     );
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(feature = "chip-esp32")]
+    let boot_button = claim::Boot::new();
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-esp32")))]
     let boot_button = Input::new(
         peripherals.GPIO9,
         InputConfig::default().with_pull(Pull::Up),
     );
-    #[cfg(all(feature = "passkey-store", not(feature = "chip-s3")))]
+    #[cfg(all(feature = "passkey-store", not(any(feature = "chip-s3", feature = "chip-esp32"))))]
     let passkey_button = Some(Input::new(
         peripherals.GPIO0,
         InputConfig::default().with_pull(Pull::Up),
     ));
-    #[cfg(any(not(feature = "passkey-store"), feature = "chip-s3"))]
+    #[cfg(any(not(feature = "passkey-store"), feature = "chip-s3", feature = "chip-esp32"))]
     let passkey_button = None;
     let mut commands =
         commands::DeviceCommands::new(rng, store, boot_button, passkey_button);
@@ -393,6 +436,7 @@ async fn run(spawner: Spawner) {
             ))
             .unwrap();
     } else {
+        #[cfg(not(feature = "chip-esp32"))]
         wifi::keep_off(rng, peripherals.ADC1);
         #[cfg(feature = "chip-s3")]
         clock::keep_fast(false);
@@ -437,6 +481,18 @@ async fn run(spawner: Spawner) {
         let _ = alloc::boxed::Box::pin(espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
             &mut rx,
             &mut usb_jtag::Writer,
+            &mut command_handler,
+        ))
+        .await;
+    }
+
+    #[cfg(feature = "chip-esp32")]
+    {
+        uart::start(peripherals.UART0, peripherals.GPIO1, peripherals.GPIO3);
+        let mut rx = uart::reader();
+        let _ = alloc::boxed::Box::pin(espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
+            &mut rx,
+            &mut uart::Writer,
             &mut command_handler,
         ))
         .await;

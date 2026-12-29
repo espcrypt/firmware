@@ -12,10 +12,11 @@ default = []
 ssh = []
 passkey-store = ["ssh"]
 passkey-only = ["passkey-store"]
-chip-c3 = ["esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
-chip-s2 = ["esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:sha1", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
-chip-s3 = ["esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
-chip-c6 = ["esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-c3 = ["esp-println/jtag-serial", "esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
+chip-esp32 = ["esp-hal/esp32", "esp-hal-embassy/esp32", "esp-backtrace/esp32", "esp-bootloader-esp-idf/esp32", "esp-nvs/esp32", "esp-storage/esp32", "esp-alloc/esp32", "esp-println/uart", "dep:espcrypt-touch", "dep:esp-wifi", "esp-wifi/esp32", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-s2 = ["esp-println/jtag-serial", "esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:sha1", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
+chip-s3 = ["esp-println/jtag-serial", "esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
+chip-c6 = ["esp-println/jtag-serial", "esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 
 [dependencies]
 log = "0.4"
@@ -30,7 +31,7 @@ embedded-io = { version = "0.6", default-features = false }
 embedded-io-async = { version = "0.6", default-features = false }
 embedded-storage = { version = "0.3.1", default-features = false }
 esp-backtrace = { version = "0.20", default-features = false, features = ["custom-halt", "println"] }
-esp-println = { version = "0.18", default-features = false, features = ["jtag-serial"] }
+esp-println = { version = "0.18", default-features = false }
 esp-bootloader-esp-idf = { version = "=0.5.0", default-features = false }
 esp-nvs = { version = "=0.6.3", default-features = false }
 esp-storage = { version = "=0.7.0", default-features = false }
@@ -62,4 +63,5 @@ heapless08 = { package = "heapless", version = "0.8", default-features = false, 
 espcrypt-protocol = { path = "../protocol" }
 espcrypt-slots = { path = "../slots" }
 espcrypt-vault-core = { path = "../vault-core" }
+espcrypt-touch = { path = "../touch", optional = true }
 

@@ -2,6 +2,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_time::Instant;
 
+/// The button that says yes; on a board with a screen that is a question.
+#[cfg(not(feature = "chip-esp32"))]
+pub type Boot = esp_hal::gpio::Input<'static>;
+#[cfg(feature = "chip-esp32")]
+pub use crate::ask::Boot;
+
 static CLAIMS: AtomicU32 = AtomicU32::new(0);
 static CLAIM_ENDED: AtomicU32 = AtomicU32::new(0);
 const CLAIM_GUARD_MS: u32 = 3000;
@@ -26,6 +32,7 @@ impl Drop for BootClaim {
     }
 }
 
+#[cfg_attr(not(any(feature = "chip-s2", feature = "chip-s3")), allow(dead_code))]
 pub fn boot_claimed() -> bool {
     CLAIMS.load(Ordering::SeqCst) > 0 || ms_now().wrapping_sub(CLAIM_ENDED.load(Ordering::SeqCst)) < CLAIM_GUARD_MS
 }

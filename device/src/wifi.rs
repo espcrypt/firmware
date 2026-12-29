@@ -271,6 +271,7 @@ fn noise_from_clock() {
 
 /// With wireless off the radio gets no power at all. The random numbers of
 /// the chip then get their noise from another source than the radio.
+#[cfg(not(feature = "chip-esp32"))]
 pub fn keep_off(rng: Rng, adc: esp_hal::peripherals::ADC1<'static>) {
     #[cfg(feature = "chip-s3")]
     {
@@ -549,6 +550,10 @@ fn chip_name() -> &'static str {
     {
         "ESP32-C6"
     }
+    #[cfg(feature = "chip-esp32")]
+    {
+        "ESP32"
+    }
     #[cfg(feature = "chip-s2")]
     {
         "ESP32-S2"
@@ -571,7 +576,7 @@ async fn discovery_task(stack: Stack<'static>, name: String, device_id: String) 
         "host": crate::mdns::host_name(&device_id),
         "chip": chip_name(),
         "port": PORT,
-        "firmware": if cfg!(feature = "passkey-store") { "espcrypt" } else { "espcrypt lite" },
+        "firmware": env!("ESPCRYPT_FIRMWARE_NAME"),
     }))
     .unwrap_or_default();
     config_up(stack).await;

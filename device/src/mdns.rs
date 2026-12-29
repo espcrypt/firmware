@@ -243,7 +243,7 @@ pub async fn mdns_task(stack: Stack<'static>, name: String, device_id: String, c
             format!("id={device_id}"),
             format!("name={name}"),
             format!("chip={chip}"),
-            String::from(if cfg!(feature = "passkey-store") { "fw=espcrypt" } else { "fw=espcrypt lite" }),
+            String::from(concat!("fw=", env!("ESPCRYPT_FIRMWARE_NAME"))),
         ],
         port,
     };

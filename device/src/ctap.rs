@@ -1,12 +1,12 @@
 use alloc::{vec, vec::Vec};
 
 use embassy_time::Timer;
-use esp_hal::gpio::Input;
 use esp_nvs::platform::Platform;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::{
+    claim::Boot,
     cbor::{Reader, Writer},
     fido_crypto,
     resident::{self, Resident},
@@ -137,7 +137,7 @@ impl Ctap {
         verified: bool,
         store: &mut PersistentStore<T>,
         rng: &mut crate::commands::DeviceRng,
-        boot_button: &Input<'static>,
+        boot_button: &Boot,
     ) -> Vec<u8> {
         if !matches!(request.first(), Some(0x01 | 0x02)) {
             return vec![CTAP_INVALID_COMMAND];
@@ -154,7 +154,7 @@ impl Ctap {
         verified: bool,
         store: &mut PersistentStore<T>,
         rng: &mut crate::commands::DeviceRng,
-        boot_button: &Input<'static>,
+        boot_button: &Boot,
     ) -> Vec<u8> {
         if request.is_empty() {
             return vec![CTAP_INVALID_CBOR];
@@ -246,7 +246,7 @@ impl Ctap {
         writer: &mut Writer,
         store: &mut PersistentStore<T>,
         rng: &mut crate::commands::DeviceRng,
-        button: &Input<'static>,
+        button: &Boot,
     ) -> u8 {
         let mut reader = Reader::new(encoded);
         let Some(pairs) = reader.map() else {
@@ -632,7 +632,7 @@ impl Ctap {
         verified: bool,
         writer: &mut Writer,
         store: &mut PersistentStore<T>,
-        button: &Input<'static>,
+        button: &Boot,
     ) -> u8 {
         let mut reader = Reader::new(encoded);
         let Some(pairs) = reader.map() else {
@@ -1507,7 +1507,7 @@ impl Drop for Ctap {
 
 async fn wait_presence<T: Platform>(
     store: &mut PersistentStore<T>,
-    button: &Input<'static>,
+    button: &Boot,
 ) -> bool {
     let automatic = store
         .read_u32(&PASSKEY_NAMESPACE, &esp_nvs::Key::from_str("touch"))
@@ -1518,6 +1518,14 @@ async fn wait_presence<T: Platform>(
     if automatic {
         return true;
     }
+    #[cfg(feature = "chip-esp32")]
+    return button.allowed(30).await;
+    #[cfg(not(feature = "chip-esp32"))]
+    return pressed(button).await;
+}
+
+#[cfg(not(feature = "chip-esp32"))]
+async fn pressed(button: &Boot) -> bool {
     let _claim = crate::claim::BootClaim::new();
     crate::led::wink();
     let mut released = !button.is_low();

@@ -4,10 +4,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 use embassy_time::{Instant, Timer};
 
+#[cfg(not(feature = "chip-esp32"))]
 use crate::claim::boot_claimed;
 use hmac::{Hmac, Mac};
 use zeroize::Zeroize;
 
+#[cfg(not(feature = "chip-esp32"))]
 use crate::commands::SharedDeviceCommands;
 
 /// Text the keyboard types for a slot: a TOTP code, or a static password
@@ -77,6 +79,7 @@ pub fn last_trigger() -> serde_json::Value {
 /// Reads GPIO0 (BOOT) straight from the GPIO input register, so a press is seen
 /// even while a USB command holds the device lock. The pin is configured as an
 /// input with pull-up in main.
+#[cfg(not(feature = "chip-esp32"))]
 fn boot_down() -> bool {
     #[cfg(feature = "chip-s3")]
     const GPIO_IN_REG: usize = 0x6000_403c;
@@ -184,6 +187,7 @@ pub fn code(secret: &[u8], algorithm: &str, digits: u32, period: u64, unix: u64)
     Some(out)
 }
 
+#[cfg(not(feature = "chip-esp32"))]
 #[embassy_executor::task]
 pub async fn trigger_task(shared: &'static SharedDeviceCommands<crate::layout::Board>) {
     let mut presses = 0u8;

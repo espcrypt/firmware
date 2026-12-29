@@ -960,7 +960,7 @@ dependencies = [
  "esp-riscv-rt",
  "esp-rom-sys",
  "esp-synopsys-usb-otg",
- "esp32",
+ "esp32 0.38.0",
  "esp32c2",
  "esp32c3 0.30.0",
  "esp32c6 0.21.0",
@@ -1118,6 +1118,7 @@ version = "0.1.5"
 dependencies = [
  "document-features",
  "esp-metadata-generated 0.5.3",
+ "esp32 0.41.0",
  "esp32c3 0.33.0",
  "esp32c6 0.24.0",
  "esp32s2 0.32.0",
@@ -1220,6 +1221,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7680f79e3a4770e59c2dc25b17dcd852921ee57ffae9a4c4806c9ca5001d54d"
 dependencies = [
  "critical-section",
+ "vcell",
+]
+
+[[package]]
+name = "esp32"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2f9714c79477940e5c7848b3832af89cd3bcd79abf4067e6938ae90de187a45"
+dependencies = [
  "vcell",
 ]
 
@@ -1350,6 +1360,7 @@ dependencies = [
  "esp-wifi",
  "espcrypt-protocol",
  "espcrypt-slots",
+ "espcrypt-touch",
  "espcrypt-vault-core",
  "heapless 0.8.0",
  "heapless 0.9.4",
@@ -1409,6 +1420,13 @@ version = "0.1.0"
 dependencies = [
  "rsa",
  "sha2",
+]
+
+[[package]]
+name = "espcrypt-touch"
+version = "0.1.0"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]

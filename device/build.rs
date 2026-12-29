@@ -8,7 +8,9 @@ fn main() {
     println!("cargo:rerun-if-changed=ld");
     let source = fs::read_to_string(path).expect("could not read config/firmware.toml");
     let values = parse(&source);
-    let firmware_name = if env::var_os("CARGO_FEATURE_PASSKEY_STORE").is_some() {
+    let firmware_name = if env::var_os("CARGO_FEATURE_CHIP_ESP32").is_some() {
+        format!("{} cyd", get(&values, "firmware.name"))
+    } else if env::var_os("CARGO_FEATURE_PASSKEY_STORE").is_some() {
         get(&values, "firmware.name").to_owned()
     } else {
         format!("{} lite", get(&values, "firmware.name"))

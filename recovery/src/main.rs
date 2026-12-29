@@ -9,7 +9,9 @@ extern crate alloc;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use esp_backtrace as _;
-use esp_hal::{time::{Duration, Instant}, usb_serial_jtag::UsbSerialJtag};
+use esp_hal::time::{Duration, Instant};
+#[cfg(not(feature = "chip-esp32"))]
+type Port = esp_hal::usb_serial_jtag::UsbSerialJtag<'static, esp_hal::Blocking>;
 use espcrypt_slots::{
     Flash, Image, MAIN, MAIN_SIZE, SECTOR, Slot, clear_request, select, signed_image,
     update_requested,
@@ -67,6 +69,8 @@ const CHIP_ID: [u8; 2] = if cfg!(feature = "chip-s3") {
     [9, 0]
 } else if cfg!(feature = "chip-c6") {
     [13, 0]
+} else if cfg!(feature = "chip-esp32") {
+    [0, 0]
 } else {
     [5, 0]
 };
@@ -102,6 +106,33 @@ fn take_usb() {
     });
 }
 
+/// The ESP32 has no USB: another chip on the board makes a serial port of
+/// UART0. The firmware talks just as fast.
+#[cfg(feature = "chip-esp32")]
+struct Port(esp_hal::uart::Uart<'static, esp_hal::Blocking>);
+
+#[cfg(feature = "chip-esp32")]
+impl Port {
+    fn read_byte(&mut self) -> Result<u8, ()> {
+        let mut byte = [0];
+        match self.0.read_buffered(&mut byte) {
+            Ok(1) => Ok(byte[0]),
+            _ => Err(()),
+        }
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) -> Result<(), ()> {
+        while !bytes.is_empty() {
+            bytes = &bytes[self.0.write(bytes).map_err(|_| ())?..];
+        }
+        Ok(())
+    }
+
+    fn flush_tx(&mut self) -> Result<(), ()> {
+        self.0.flush().map_err(|_| ())
+    }
+}
+
 /// Starts the firmware when it is whole and signed.
 fn start_firmware(flash: &mut Chip) {
     if signed_image(flash, MAIN, MAIN_SIZE).is_some_and(|image: Image| image.is_firmware())
@@ -125,7 +156,20 @@ fn main() -> ! {
     }
     #[cfg(feature = "chip-s3")]
     take_usb();
-    let usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
+    #[cfg(not(feature = "chip-esp32"))]
+    let usb = Port::new(peripherals.USB_DEVICE);
+    // The screen still has the last picture of the firmware, which says that
+    // an update is on its way: this gives it light.
+    #[cfg(feature = "chip-esp32")]
+    let _light = esp_hal::gpio::Output::new(peripherals.GPIO21, esp_hal::gpio::Level::High, Default::default());
+    #[cfg(feature = "chip-esp32")]
+    let usb = {
+        let config = esp_hal::uart::Config::default().with_baudrate(460_800);
+        let Ok(uart) = esp_hal::uart::Uart::new(peripherals.UART0, config) else {
+            esp_hal::system::software_reset();
+        };
+        Port(uart.with_tx(peripherals.GPIO1).with_rx(peripherals.GPIO3))
+    };
     serve(usb, flash)
 }
 
@@ -166,7 +210,7 @@ struct Update {
     first: [u8; SECTOR],
 }
 
-fn serve(mut usb: UsbSerialJtag<'static, esp_hal::Blocking>, mut flash: Chip) -> ! {
+fn serve(mut usb: Port, mut flash: Chip) -> ! {
     let mut line = alloc::vec::Vec::with_capacity(6144);
     let mut update: Option<alloc::boxed::Box<Update>> = None;
     let mut started = false;
@@ -232,6 +276,8 @@ fn status() -> alloc::string::String {
         "ESP32-S3"
     } else if cfg!(feature = "chip-c6") {
         "ESP32-C6"
+    } else if cfg!(feature = "chip-esp32") {
+        "ESP32"
     } else {
         "ESP32-C3"
     };

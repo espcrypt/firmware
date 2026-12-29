@@ -92,3 +92,10 @@ target = "xtensa-esp32s3-none-elf"
 features = "chip-s3,passkey-store"
 firmware = "espcrypt"
 asset = "espcrypt"
+
+[[variants]]
+chip = "esp32"
+target = "xtensa-esp32-none-elf"
+features = "chip-esp32,passkey-store"
+firmware = "espcrypt cyd"
+asset = "espcrypt-cyd"
