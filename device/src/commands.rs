@@ -4,7 +4,9 @@ use core::{convert::Infallible, fmt::Write as _};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use embassy_time::Timer;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::{Mutex, MutexGuard}};
+#[cfg(not(feature = "chip-esp32"))]
 use embedded_storage::{ReadStorage, Storage as FlashWrite};
+#[cfg(not(feature = "chip-esp32"))]
 use esp_bootloader_esp_idf::{ota_updater::OtaUpdater, partitions::PARTITION_TABLE_MAX_LEN};
 use esp_hal::rng::Rng;
 use espcrypt_protocol::{AsyncLineHandler, Command, Request, VaultReply};
@@ -35,6 +37,7 @@ fn device_identifier() -> String {
         mac[5]
     )
 }
+#[cfg(not(feature = "chip-esp32"))]
 const OTA_SIGNATURE_SECTOR: usize = 4096;
 /// In every firmware that keeps data sealed with the chip key. A board whose
 /// data is sealed takes no update without it: older firmware could not read
@@ -42,13 +45,14 @@ const OTA_SIGNATURE_SECTOR: usize = 4096;
 /// its firmware before 0.1.68 carries the first one, but cannot use the key.
 #[cfg(feature = "chip-c3")]
 static CHIP_KEY_MARKER: [u8; 24] = *b"espcrypt:chip-key-c3:ok!";
-#[cfg(not(feature = "chip-c3"))]
+#[cfg(not(any(feature = "chip-c3", feature = "chip-esp32")))]
 static CHIP_KEY_MARKER: [u8; 24] = *b"espcrypt:chip-key-v1:ok!";
 
 /// In every firmware that keeps items one by one. The app does not put
 /// firmware without it on a board that has them: it could not open them.
 static ITEM_STORE_MARKER: [u8; 24] = *b"espcrypt:item-store:ok!!";
 
+#[cfg(not(feature = "chip-esp32"))]
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
 }
@@ -1230,9 +1234,17 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             ),
             Command::LedGet => (true, None, led_status()),
             Command::LedSet => self.set_led_levels(request.data.as_deref()),
+            // There never was a layout without the recovery for this chip.
+            #[cfg(feature = "chip-esp32")]
+            Command::OtaBegin | Command::OtaWrite | Command::OtaEnd => {
+                (false, Some("updates go through the recovery: update the app"), Value::Null)
+            }
+            #[cfg(not(feature = "chip-esp32"))]
             Command::OtaBegin => self.ota_begin(request.size),
+            #[cfg(not(feature = "chip-esp32"))]
             Command::OtaWrite => self.ota_write(request.data.as_deref()),
             Command::OtaAbort => self.ota_abort(),
+            #[cfg(not(feature = "chip-esp32"))]
             Command::OtaEnd => self.ota_end(),
             Command::Recovery => self.recovery(),
             Command::SetTime => match request.time {
@@ -1275,6 +1287,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     fn ota_updater<'a>(
         flash: &'a mut esp_storage::FlashStorage,
         partition_table: &'a mut [u8; PARTITION_TABLE_MAX_LEN],
@@ -1282,6 +1295,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         OtaUpdater::new(flash, partition_table).map_err(|_| ())
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     fn ota_signature_check(image_size: usize, need_marker: bool) -> Result<(), &'static str> {
         if image_size < OTA_SIGNATURE_SECTOR * 2 {
             return Err("firmware image is too small to contain a signed app");
@@ -1349,6 +1363,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         (true, None, Value::Null)
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     fn ota_begin(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
         // The second slot is storage now: only the recovery writes firmware.
         if crate::storage::nvs_size() >= crate::layout::LARGE {
@@ -1401,6 +1416,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         (true, None, Value::Null)
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     fn ota_write(&mut self, encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
         if !self.ota_active {
             return (false, Some("no firmware update is running"), Value::Null);
@@ -1448,6 +1464,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         (true, None, Value::Null)
     }
 
+    #[cfg(not(feature = "chip-esp32"))]
     fn ota_end(&mut self) -> (bool, Option<&'static str>, Value) {
         if !self.ota_active {
             return (false, Some("no firmware update is running"), Value::Null);

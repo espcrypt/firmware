@@ -302,6 +302,15 @@ async fn radio_task(
     crash::stage(crash::Stage::Stable);
 }
 
+/// On its own: all of a command runs on the stack of the task it comes in on,
+/// and what `run` had on it stays there while `run` is not done.
+#[cfg(feature = "chip-esp32")]
+#[embassy_executor::task]
+async fn cable_task(mut handler: commands::SharedDeviceHandler<'static, crate::layout::Board>) {
+    let mut rx = uart::reader();
+    let _ = espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(&mut rx, &mut uart::Writer, &mut handler).await;
+}
+
 #[esp_hal::main]
 fn main() -> ! {
     static EXECUTOR: StaticCell<esp_hal_embassy::Executor> = StaticCell::new();
@@ -492,6 +501,9 @@ async fn run(spawner: Spawner) {
         #[cfg(feature = "chip-s3")]
         clock::keep_fast(false);
     }
+    #[cfg(feature = "chip-esp32")]
+    let command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
+    #[cfg(not(feature = "chip-esp32"))]
     let mut command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
     #[cfg(all(any(feature = "chip-s2", feature = "chip-s3"), feature = "passkey-store"))]
     let mut ctap_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);
@@ -540,13 +552,7 @@ async fn run(spawner: Spawner) {
     #[cfg(feature = "chip-esp32")]
     {
         uart::start(peripherals.UART0, peripherals.GPIO1, peripherals.GPIO3);
-        let mut rx = uart::reader();
-        let _ = alloc::boxed::Box::pin(espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(
-            &mut rx,
-            &mut uart::Writer,
-            &mut command_handler,
-        ))
-        .await;
+        spawner.spawn(cable_task(command_handler)).unwrap();
     }
 
     #[cfg(all(feature = "chip-s2", feature = "passkey-store"))]
