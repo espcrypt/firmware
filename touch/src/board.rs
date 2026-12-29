@@ -13,6 +13,8 @@ pub trait Board {
     fn status(&self) -> Status;
     /// Starts work; there is only one at a time.
     fn start(&mut self, job: Job);
+    /// Other work waits: what only fills a page can stop now.
+    fn hurry(&mut self);
     /// The result of that work, once.
     fn reply(&mut self) -> Option<Reply>;
     fn answer(&mut self, question: u32, answer: Answer);
@@ -60,6 +62,18 @@ pub struct Status {
     /// A computer used the vault in the last minute: it stays open.
     pub working: bool,
     pub question: Option<Question>,
+    pub going: Going,
+}
+
+/// The board is about to restart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Going {
+    #[default]
+    No,
+    Restart,
+    /// Into the program that writes new firmware. That has no pages: what is
+    /// on the screen then stays there until it is done.
+    Update,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,8 +198,6 @@ pub enum Job {
     Computers,
     Pair { label: String },
     Unpair([u8; 8]),
-    /// After the code for a new computer: only then its key is used.
-    Restart,
     About,
     SetTime(u64),
     Erase,
@@ -218,6 +230,8 @@ pub enum Job {
 pub enum Reply {
     Done,
     Failed(Problem),
+    /// Because of `hurry`.
+    Stopped,
     /// `total` counts all of the group that match.
     Items { rows: Vec<Item>, total: usize },
     Text(Secret),
@@ -239,6 +253,8 @@ pub enum Reply {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Problem {
     WrongPassphrase,
+    /// The file needs the passphrase of another board.
+    OtherPassphrase,
     /// No place for more items, or no storage left.
     Full,
     Memory,

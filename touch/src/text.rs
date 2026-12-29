@@ -68,6 +68,7 @@ texts! {
     Saving "Saving" "Opslaan" "Wird gespeichert" "Enregistrement"
     Deleting "Deleting" "Verwijderen" "Wird gelöscht" "Suppression"
     MakingKey "Making the key" "Sleutel maken" "Schlüssel erstellen" "Création de la clé"
+    Updating "Updating. Leave the cable in." "Bijwerken. Laat de kabel zitten." "Aktualisierung. Kabel nicht abziehen." "Mise à jour. Laissez le câble."
     Restarting "Restarting" "Herstarten" "Neustart" "Redémarrage"
     Erasing "Erasing" "Wissen" "Wird gelöscht" "Effacement"
     Searching "One moment" "Een moment" "Einen Moment" "Un instant"

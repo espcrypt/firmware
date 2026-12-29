@@ -8,6 +8,8 @@ esp-storage = { path = "vendor/esp-storage" }
 esp-wifi = { path = "vendor/esp-wifi" }
 esp-rom-sys = { path = "vendor/esp-rom-sys" }
 p384 = { path = "vendor/p384" }
+core_io = { path = "vendor/core_io" }
+fatfs = { path = "vendor/fatfs" }
 sha2 = { path = "vendor/sha2" }
 
 

@@ -5,7 +5,7 @@ use alloc::{borrow::Cow, boxed::Box, format, string::ToString};
 
 use embassy_time::{Duration, Instant};
 use espcrypt_touch::board::{
-    About, Answer, Ask, Computer, From as Who, Group, Item, Job, Kind, Network, Problem, Radio, Reply, Secret, Settings,
+    About, Answer, Ask, Computer, From as Who, Going, Group, Item, Job, Kind, Network, Problem, Radio, Reply, Secret, Settings,
 };
 use hkdf::Hkdf;
 
@@ -81,7 +81,7 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn problem(error: Option<&'static str>) -> Problem {
+pub(super) fn problem(error: Option<&'static str>) -> Problem {
     let error = error.unwrap_or("");
     let has = |part: &str| error.contains(part);
     if has("incorrect passphrase") {
@@ -97,7 +97,7 @@ fn problem(error: Option<&'static str>) -> Problem {
     }
 }
 
-fn done(outcome: Outcome) -> Reply {
+pub(super) fn done(outcome: Outcome) -> Reply {
     if outcome.0 { Reply::Done } else { Reply::Failed(problem(outcome.1)) }
 }
 
@@ -265,10 +265,13 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     pub fn screen_settings(&mut self) -> Option<Settings> {
         let saved = self.store.as_mut()?.read_blob(&crate::storage::LED_NAMESPACE, &key("screen")).ok()??;
-        Some(Settings::from_bytes(&saved))
+        let settings = Settings::from_bytes(&saved);
+        crate::card::set_zone(settings.zone);
+        Some(settings)
     }
 
     pub fn save_screen(&mut self, settings: &[u8]) {
+        crate::card::set_zone(Settings::from_bytes(settings).zone);
         if let Some(store) = self.store.as_mut() {
             let _ = store.write_blob(&crate::storage::LED_NAMESPACE, &key("screen"), settings);
         }
@@ -378,11 +381,13 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
                 Err(_) => Reply::Failed(Problem::Other),
             },
+            Job::Export { items, keep } => self.to_card(items, keep).await,
+            Job::Import { file, passphrase } => self.from_card(&file, passphrase).await,
             _ => Reply::Failed(Problem::Other),
         }
     }
 
-    fn passkey(&mut self, slot: i64) -> Option<Resident> {
+    pub(super) fn passkey(&mut self, slot: i64) -> Option<Resident> {
         let slot = usize::try_from(slot).ok().filter(|slot| *slot < 50)?;
         let store = self.store.as_mut()?;
         let mut raw = store.read_blob(&crate::storage::PASSKEY_NAMESPACE, &resident_key(slot)).ok()??;
@@ -572,7 +577,7 @@ fn key_sort(item: &Value) -> String {
 }
 
 /// Text for the screen, when it is text.
-pub(super) fn plain(bytes: &[u8]) -> Reply {
+pub fn plain(bytes: &[u8]) -> Reply {
     match core::str::from_utf8(bytes) {
         Ok(text) if !text.chars().any(|sign| sign.is_control() && !sign.is_whitespace()) => {
             Reply::Text(Zeroizing::new(text.into()))
@@ -649,6 +654,14 @@ pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
             Reply::Done
         }
         Job::MakeVault { computer, name, megabytes } => asked(desks::make(&computer, &name, megabytes)),
+        job @ (Job::Files { .. }
+        | Job::Carry { .. }
+        | Job::DeleteFiles(_)
+        | Job::MakeFolder(_)
+        | Job::RenameFile { .. }
+        | Job::ReadFile(_)
+        | Job::Space
+        | Job::Format) => Box::pin(crate::card::job(job)).await,
         job => {
             let mut commands = lock_shared(shared).await;
             commands.via = usage::VIA_SCREEN;
@@ -675,6 +688,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         self.note_network();
         if core::mem::take(&mut self.restart_after_response) {
             self.before_sleep();
+            screen::leaves(Going::Restart);
             Timer::after_millis(500).await;
             esp_hal::system::software_reset();
         }

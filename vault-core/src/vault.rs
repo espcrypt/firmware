@@ -100,7 +100,7 @@ const WRONG_KEY: VaultError = VaultError::Container(ContainerError::Authenticati
 /// The key for data that is written now. There is nothing to check it against
 /// yet, and a wrong key would lose the data: the accelerator has to give the
 /// same key twice, otherwise software makes it.
-async fn new_key<S: VaultStorage>(store: &mut S, pin: &[u8], salt: &[u8; SALT_BYTES]) -> [u8; 32] {
+pub async fn passphrase_key<S: VaultStorage>(store: &mut S, pin: &[u8], salt: &[u8; SALT_BYTES]) -> [u8; 32] {
     let mut first = store.accelerated_key(pin, salt).await;
     let mut second = if first.is_some() { store.accelerated_key(pin, salt).await } else { None };
     let key = if first == second { first } else { None };
@@ -400,20 +400,7 @@ impl Vault {
         if !self.unlocked {
             return Err(VaultError::NotUnlocked);
         }
-        if wrapped.len() < NONCE_BYTES + TAG_BYTES {
-            return Err(VaultError::InvalidContainer);
-        }
-        let cipher = Aes256Gcm::new_from_slice(&self.key)
-            .map_err(|_| VaultError::Container(ContainerError::Crypto))?;
-        cipher
-            .decrypt(
-                Nonce::from_slice(&wrapped[..NONCE_BYTES]),
-                Payload {
-                    msg: &wrapped[NONCE_BYTES..],
-                    aad,
-                },
-            )
-            .map_err(|_| VaultError::Container(ContainerError::Authentication))
+        open_sealed(&self.key, aad, wrapped)
     }
 
     pub async fn setup<S: VaultStorage, R: RandomSource>(
@@ -859,6 +846,18 @@ impl Vault {
     }
 }
 
+/// Opens what `seal_session_payload` made, with the key of its passphrase.
+pub fn open_sealed(key: &[u8; 32], aad: &[u8], wrapped: &[u8]) -> Result<Vec<u8>, VaultError> {
+    if wrapped.len() < NONCE_BYTES + TAG_BYTES {
+        return Err(VaultError::InvalidContainer);
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| VaultError::Container(ContainerError::Crypto))?;
+    let (nonce, msg) = wrapped.split_at(NONCE_BYTES);
+    cipher
+        .decrypt(Nonce::from_slice(nonce), Payload { msg, aad })
+        .map_err(|_| VaultError::Container(ContainerError::Authentication))
+}
+
 /// A key made from `pin` with a new salt.
 async fn fresh_key<S: VaultStorage, R: RandomSource>(
     store: &mut S,
@@ -867,7 +866,7 @@ async fn fresh_key<S: VaultStorage, R: RandomSource>(
 ) -> ([u8; 32], [u8; SALT_BYTES]) {
     let mut salt = [0u8; SALT_BYTES];
     rng.fill_random(&mut salt);
-    (new_key(store, pin, &salt).await, salt)
+    (passphrase_key(store, pin, &salt).await, salt)
 }
 
 /// Saves the list with another key; gives the revision it got.

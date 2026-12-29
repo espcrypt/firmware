@@ -1,0 +1,7 @@
+[package]
+name = "core_io"
+version = "0.1.99"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "The part of std::io that fatfs needs, for a board without std. Takes the place of the crate with this name, which only builds with an old compiler."

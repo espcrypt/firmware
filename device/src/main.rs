@@ -54,6 +54,8 @@ mod panel;
 #[cfg(feature = "chip-esp32")]
 mod uart;
 #[cfg(feature = "chip-esp32")]
+mod card;
+#[cfg(feature = "chip-esp32")]
 mod desks;
 #[cfg(feature = "chip-esp32")]
 mod screen;
@@ -474,6 +476,13 @@ async fn run(spawner: Spawner) {
             battery: peripherals.GPIO34,
             quiet: (peripherals.GPIO4, peripherals.GPIO22, peripherals.GPIO16, peripherals.GPIO17),
         };
+        card::install(card::Parts {
+            spi: peripherals.SPI3,
+            clock: peripherals.GPIO18,
+            out: peripherals.GPIO23,
+            input: peripherals.GPIO19,
+            select: peripherals.GPIO5,
+        });
         spawner.spawn(screen::task(hardware, settings)).unwrap();
         spawner.spawn(screen::work(shared_commands)).unwrap();
     }

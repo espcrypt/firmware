@@ -18,7 +18,7 @@ use esp_hal::{
 };
 use espcrypt_touch::{
     Ui,
-    board::{Answer, Battery, Board, Charge, Job, Lock, Radio, Reply, Settings, Status},
+    board::{Answer, Battery, Board, Charge, Going, Job, Lock, Radio, Reply, Settings, Status},
 };
 
 use crate::{
@@ -41,6 +41,8 @@ static NETWORK: AtomicBool = AtomicBool::new(false);
 static TALKED: AtomicU32 = AtomicU32::new(0);
 static WORKED: AtomicU32 = AtomicU32::new(0);
 static WAIT_UNTIL: AtomicU32 = AtomicU32::new(0);
+static HURRY: AtomicBool = AtomicBool::new(false);
+static GOING: AtomicU8 = AtomicU8::new(Going::No as u8);
 /// How far a long copy is, and one more than that; 0 is nothing.
 static COPIED: AtomicU8 = AtomicU8::new(0);
 /// How many passphrases the work makes a key of, for the progress of it.
@@ -77,6 +79,15 @@ pub fn heard(used: bool) {
 /// The next passphrase is tried after so many seconds.
 pub fn waits(wait: u64) {
     WAIT_UNTIL.store(seconds() + wait as u32, Ordering::Relaxed);
+}
+
+/// The pages say so before the board restarts.
+pub fn leaves(going: Going) {
+    GOING.fetch_max(going as u8, Ordering::Relaxed);
+}
+
+pub fn in_a_hurry() -> bool {
+    HURRY.load(Ordering::Relaxed)
 }
 
 pub fn copied(percent: Option<u8>) {
@@ -129,12 +140,22 @@ impl Board for Device {
             talking: lately(&TALKED),
             working: lately(&WORKED),
             question: crate::ask::question(),
+            going: match GOING.load(Ordering::Relaxed) {
+                going if going == Going::Restart as u8 => Going::Restart,
+                going if going == Going::Update as u8 => Going::Update,
+                _ => Going::No,
+            },
         }
     }
 
     fn start(&mut self, job: Job) {
+        HURRY.store(false, Ordering::Relaxed);
         // There is never a second one before the reply to the first.
         let _ = JOBS.try_send(job);
+    }
+
+    fn hurry(&mut self) {
+        HURRY.store(true, Ordering::Relaxed);
     }
 
     fn reply(&mut self) -> Option<Reply> {

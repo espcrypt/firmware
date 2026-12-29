@@ -13,7 +13,7 @@ ssh = []
 passkey-store = ["ssh"]
 passkey-only = ["passkey-store"]
 chip-c3 = ["esp-println/jtag-serial", "esp-hal/esp32c3", "esp-hal-embassy/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-nvs/esp32c3", "esp-storage/esp32c3", "esp-alloc/esp32c3", "dep:esp-wifi", "esp-wifi/esp32c3", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
-chip-esp32 = ["espcrypt-slots/long-main", "esp-hal/esp32", "esp-hal-embassy/esp32", "esp-backtrace/esp32", "esp-bootloader-esp-idf/esp32", "esp-nvs/esp32", "esp-storage/esp32", "esp-alloc/esp32", "esp-println/uart", "dep:espcrypt-touch", "dep:hkdf", "dep:esp-wifi", "esp-wifi/esp32", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
+chip-esp32 = ["espcrypt-slots/long-main", "esp-hal/esp32", "esp-hal-embassy/esp32", "esp-backtrace/esp32", "esp-bootloader-esp-idf/esp32", "esp-nvs/esp32", "esp-storage/esp32", "esp-alloc/esp32", "esp-println/uart", "dep:espcrypt-touch", "dep:hkdf", "dep:fatfs", "dep:core_io", "dep:embedded-sdmmc", "dep:embedded-hal", "dep:esp-wifi", "esp-wifi/esp32", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
 chip-s2 = ["esp-println/jtag-serial", "esp-hal/esp32s2", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s2", "esp-backtrace/esp32s2", "esp-bootloader-esp-idf/esp32s2", "esp-nvs/esp32s2", "esp-storage/esp32s2", "esp-alloc/esp32s2", "dep:sha1", "dep:embassy-usb", "dep:embassy-futures", "dep:static_cell"]
 chip-s3 = ["esp-println/jtag-serial", "esp-hal/esp32s3", "esp-hal/__usb_otg", "esp-hal-embassy/esp32s3", "esp-backtrace/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-nvs/esp32s3", "esp-storage/esp32s3", "esp-alloc/esp32s3", "dep:embassy-usb", "dep:embassy-futures", "dep:esp-wifi", "esp-wifi/esp32s3", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:sha1", "dep:embassy-net", "dep:static_cell", "dep:net-time", "esp-wifi/log-04"]
 chip-c6 = ["esp-println/jtag-serial", "esp-hal/esp32c6", "esp-hal-embassy/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-nvs/esp32c6", "esp-storage/esp32c6", "esp-alloc/esp32c6", "dep:esp-wifi", "esp-wifi/esp32c6", "dep:embassy-futures", "esp-wifi/wifi", "esp-wifi/ble", "dep:trouble-host", "dep:bt-hci", "dep:heapless08", "dep:embassy-net", "dep:static_cell", "dep:net-time"]
@@ -65,4 +65,9 @@ espcrypt-slots = { path = "../slots" }
 espcrypt-vault-core = { path = "../vault-core" }
 hkdf = { version = "0.12", default-features = false, optional = true }
 espcrypt-touch = { path = "../touch", optional = true }
+# The memory card.
+fatfs = { version = "=0.3.6", default-features = false, features = ["alloc", "core_io"], optional = true }
+core_io = { version = "0.1", optional = true }
+embedded-sdmmc = { version = "0.10", default-features = false, optional = true }
+embedded-hal = { version = "1", optional = true }
 

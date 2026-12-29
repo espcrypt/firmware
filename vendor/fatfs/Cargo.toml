@@ -1,0 +1,19 @@
+[package]
+name = "fatfs"
+version = "0.3.6"
+authors = ["Rafał Harabień <rafalh92@outlook.com>"]
+description = "FAT filesystem library. As released, but a folder in the root folder names 0 as the folder above it, as FAT wants, and a name that cannot be used takes no space."
+license = "MIT"
+repository = "https://github.com/rafalh/rust-fatfs"
+
+[features]
+default = []
+alloc = []
+std = ["byteorder/std"]
+chrono = []
+
+[dependencies]
+byteorder = { version = "1", default-features = false }
+bitflags = "1.0"
+log = "0.4"
+core_io = { version = "0.1", optional = true }

@@ -81,9 +81,11 @@ impl RandomSource for DeviceRng {
 }
 
 #[cfg(feature = "chip-esp32")]
+mod card;
+#[cfg(feature = "chip-esp32")]
 mod screen;
 #[cfg(feature = "chip-esp32")]
-pub use screen::do_job;
+pub use screen::{do_job, plain};
 
 pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     store: Option<PersistentStore<T>>,
@@ -1360,6 +1362,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         self.vault.lock();
         self.restart_after_response = true;
+        #[cfg(feature = "chip-esp32")]
+        crate::screen::leaves(espcrypt_touch::board::Going::Update);
         (true, None, Value::Null)
     }
 
@@ -4477,6 +4481,8 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
 
     async fn after_response(&mut self) {
         if core::mem::replace(&mut self.restart_after_response, false) {
+            #[cfg(feature = "chip-esp32")]
+            crate::screen::leaves(espcrypt_touch::board::Going::Restart);
             Timer::after_millis(500).await;
             esp_hal::system::software_reset();
         }

@@ -183,6 +183,11 @@ impl Ui {
     }
 
     fn busy(&self) -> Option<Text> {
+        match self.status.going {
+            Going::No => {}
+            Going::Restart => return Some(Text::Restarting),
+            Going::Update => return Some(Text::Updating),
+        }
         self.work.flatten()
     }
 
@@ -365,6 +370,9 @@ impl Ui {
             let relocked = status.lock != self.status.lock;
             self.status = status;
             self.changed = true;
+            if self.status.going != Going::No {
+                self.dark = false;
+            }
             if relocked {
                 self.idle = 0;
                 self.relock();
@@ -544,6 +552,7 @@ impl Ui {
     fn run(&mut self, job: Job, text: Option<Text>, board: &mut dyn Board) {
         if self.work.is_some() {
             self.next = Some((job, text));
+            board.hurry();
         } else {
             self.work = Some(text);
             board.start(job);
@@ -714,7 +723,8 @@ impl Ui {
             },
             Page::PairCode(_) => {
                 if act == Act::Yes {
-                    self.wait(Job::Restart, Text::Restarting, board);
+                    self.pages.pop();
+                    self.refresh(board);
                 }
             }
             Page::Time => match act {
@@ -1332,17 +1342,18 @@ impl Ui {
             return self.type_page(typing);
         }
         // The file is of another board, or of before the PIN changed.
-        if problem == Problem::WrongPassphrase
+        if matches!(problem, Problem::WrongPassphrase | Problem::OtherPassphrase)
             && let Some(Page::File(folder, file)) = self.pages.last()
         {
             let path = format!("{folder}/{}", file.name);
             let mut typing = Typing::new(Goal::FilePassphrase(path), Text::BackupPassphrase, 4, 64);
             (typing.secret, typing.show) = (true, true);
-            typing.hint = Some(Text::BackupPassphraseRule);
+            typing.wrong = problem == Problem::WrongPassphrase;
+            typing.hint = Some(if typing.wrong { Text::Wrong } else { Text::BackupPassphraseRule });
             return self.type_page(typing);
         }
         let text = match problem {
-            Problem::WrongPassphrase => Text::Wrong,
+            Problem::WrongPassphrase | Problem::OtherPassphrase => Text::Wrong,
             Problem::Full => Text::Full,
             Problem::Memory => Text::NoMemory,
             Problem::NotUsable => Text::NotUsable,
@@ -1367,6 +1378,7 @@ impl Ui {
                 return;
             }
             Some(Page::CardMenu(..)) => return,
+            Some(Page::Networks(networks, _)) => *networks = Some(Vec::new()),
             _ => {}
         }
         self.refresh(board);

@@ -985,6 +985,11 @@ pub fn question(v: &mut View, question: &Question, held: u8) {
 pub fn busy(v: &mut View, text: Text, status: &Status) {
     let top = if v.wide() { 40 } else { 80 };
     v.logo(top);
+    // This one is too long for one line.
+    if text == Text::Updating {
+        v.center(top + 70, &BODY, INK, v.say(text));
+        return;
+    }
     v.center(top + 70, &TITLE, INK, v.say(text));
     if status.wait > 0 {
         let y = v.center(top + 104, &BODY, WARN, v.say(Text::WaitRule));
