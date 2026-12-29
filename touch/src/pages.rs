@@ -792,12 +792,11 @@ fn power(v: &mut View, settings: &Settings, battery: Option<Battery>) {
     v.steps(first, 0, Text::LockAfter, &lock);
     v.steps(second, 1, Text::OffAfter, &off);
     let y = second.1 + 66;
-    v.center(y + 6, &SMALL, MUTE, v.say(Text::OffRule));
-    let state = match battery {
-        Some(b) => format!("{}%   {}.{:02} V", b.percent, b.millivolts / 1000, b.millivolts % 1000 / 10),
-        None => v.say(Text::NoBattery).into(),
-    };
-    v.middle(rect(EDGE, y + if v.wide() { 46 } else { 60 }, v.w - 2 * EDGE, 20), &BODY, TEXT, &state);
+    v.center(y + 6, &SMALL, MUTE, v.say(if battery.is_some() { Text::OffRule } else { Text::StaysOn }));
+    if let Some(b) = battery {
+        let state = format!("{}%   {}.{:02} V", b.percent, b.millivolts / 1000, b.millivolts % 1000 / 10);
+        v.middle(rect(EDGE, y + if v.wide() { 46 } else { 60 }, v.w - 2 * EDGE, 20), &BODY, TEXT, &state);
+    }
     v.button(low(v), Act::Yes, Look::Plain, Text::TurnOff);
 }
 

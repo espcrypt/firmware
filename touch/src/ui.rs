@@ -525,7 +525,7 @@ impl Ui {
         let passed = |time: u16, unit: u32| time > 0 && idle >= u32::from(time) * unit * TICKS;
         let open = self.status.lock == Lock::Open;
         let off = self.settings.off_after;
-        if passed(if open { off } else { off.min(LOCKED_OFF) }, 60) && !self.status.talking {
+        if passed(if open { off } else { off.min(LOCKED_OFF) }, 60) && !self.status.talking && self.status.battery.is_some() {
             return board.turn_off();
         }
         if open && passed(self.settings.lock_after, 60) && !self.status.working && self.work.is_none() {
