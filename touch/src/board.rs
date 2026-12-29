@@ -81,6 +81,8 @@ pub struct Battery {
     pub percent: u8,
     pub millivolts: u16,
     pub charge: Charge,
+    /// There is power on the cable: it charges, or it is full.
+    pub cable: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

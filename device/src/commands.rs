@@ -2743,6 +2743,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "eraseCycles": 100_000
         });
         let radio = self.radio_status();
+        #[cfg(feature = "chip-esp32")]
+        let battery = crate::screen::battery().map(|(percent, cable, millivolts)| {
+            serde_json::json!({ "percent": percent, "cable": cable, "millivolts": millivolts })
+        });
+        #[cfg(not(feature = "chip-esp32"))]
+        let battery = ();
         let passkey_enabled = cfg!(all(
             feature = "passkey-store",
             any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
@@ -2859,6 +2865,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "firmware": env!("ESPCRYPT_FIRMWARE_NAME"),
             // Asks on its screen, and takes a passphrase of digits only.
             "screen": cfg!(feature = "chip-esp32"),
+            "battery": battery,
             "radio": radio,
             "diag": crate::diag::report(),
             "storage": storage
@@ -4445,6 +4452,9 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         {
             let used = request.command().is_some_and(|command| !crate::presence::by_itself(command, request.peek == Some(true)));
             crate::screen::heard(used);
+            if self.via == crate::usage::VIA_USB {
+                crate::screen::on_cable();
+            }
             crate::screen::counts(match request.command() {
                 // A new key is made twice, to compare.
                 Some(Command::ChangePin) => 3,

@@ -343,6 +343,7 @@ impl<'a> View<'a> {
 
     pub fn battery(&mut self, x: i32, y: i32, battery: Battery) {
         let color = match battery.charge {
+            _ if battery.cable => GOOD,
             Charge::Fine => TEXT,
             Charge::Low => WARN,
             Charge::Empty => BAD,
@@ -352,6 +353,16 @@ impl<'a> View<'a> {
         self.fill(rect(x + 2, y + 2, 17, 7), BG);
         let wide = (i32::from(battery.percent.min(100)) * 15 + 99) / 100;
         self.fill(rect(x + 3, y + 3, wide, 5), color);
+        if battery.cable {
+            // A flash of lightning, with an edge around it.
+            const FLASH: [(i32, i32); 11] =
+                [(7, 2), (6, 3), (5, 3), (4, 3), (3, 7), (3, 7), (5, 3), (4, 3), (4, 2), (3, 2), (3, 1)];
+            for (edge, color) in [(1, BG), (0, INK)] {
+                for (row, (from, wide)) in FLASH.iter().enumerate() {
+                    self.fill(rect(x + 4 + from - edge, y + row as i32, wide + 2 * edge, 1), color);
+                }
+            }
+        }
     }
 
     /// The line at the top of the first page and of the lock: battery and

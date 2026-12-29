@@ -198,6 +198,8 @@ texts! {
         "Geen batterij: het gaat alleen uit als jij het zegt."
         "Kein Akku: Es geht nur aus, wenn du es sagst."
         "Pas de batterie : elle ne s'éteint que si vous le dites."
+    Charging "Charging" "Laadt op" "Lädt" "En charge"
+    Charged "Full" "Vol" "Voll" "Pleine"
     TurnOff "Turn off now" "Nu uitzetten" "Jetzt ausschalten" "Éteindre"
     Never "Never" "Nooit" "Nie" "Jamais"
     Hours "h" "uur" "Std." "h"

@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod board;
 pub mod canvas;
 pub mod font;
+pub mod gauge;
 mod keys;
 mod kit;
 mod pages;

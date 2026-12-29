@@ -239,8 +239,12 @@ impl Light {
     /// 0 to 10.
     pub fn set(&mut self, light: u8) {
         if core::mem::replace(&mut self.now, light) != light {
-            let _ = self.channel.set_duty(LIGHT[usize::from(light).min(LIGHT.len() - 1)]);
+            let _ = self.channel.set_duty(self.percent());
         }
+    }
+
+    pub fn percent(&self) -> u8 {
+        LIGHT[usize::from(self.now).min(LIGHT.len() - 1)]
     }
 }
 

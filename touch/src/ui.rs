@@ -512,6 +512,7 @@ impl Ui {
                 self.told_low = true;
                 self.tell(Text::BatteryLow, false);
             }
+            Some(Charge::Fine) => self.told_low = false,
             _ => {}
         }
         if core::mem::take(&mut self.empty) > 0 {

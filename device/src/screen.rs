@@ -18,7 +18,8 @@ use esp_hal::{
 };
 use espcrypt_touch::{
     Ui,
-    board::{Answer, Battery, Board, Charge, Going, Job, Lock, Radio, Reply, Settings, Status},
+    board::{Answer, Battery, Board, Going, Job, Lock, Radio, Reply, Settings, Status},
+    gauge::Gauge,
 };
 
 use crate::{
@@ -40,6 +41,9 @@ static NETWORK: AtomicBool = AtomicBool::new(false);
 /// In seconds since the start, and 0 for never.
 static TALKED: AtomicU32 = AtomicU32::new(0);
 static WORKED: AtomicU32 = AtomicU32::new(0);
+static BATTERY: AtomicU32 = AtomicU32::new(0);
+/// A computer sent a command over the cable since the last look.
+static CABLE: AtomicBool = AtomicBool::new(false);
 static WAIT_UNTIL: AtomicU32 = AtomicU32::new(0);
 static HURRY: AtomicBool = AtomicBool::new(false);
 static GOING: AtomicU8 = AtomicU8::new(Going::No as u8);
@@ -74,6 +78,10 @@ pub fn heard(used: bool) {
     if used {
         WORKED.store(seconds().max(1), Ordering::Relaxed);
     }
+}
+
+pub fn on_cable() {
+    CABLE.store(true, Ordering::Relaxed);
 }
 
 /// The next passphrase is tried after so many seconds.
@@ -204,39 +212,32 @@ pub async fn work(shared: &'static Shared) {
     }
 }
 
-/// The battery, through two equal resistors.
-struct Gauge {
+/// The voltage of the battery, through two equal resistors.
+struct Meter {
     adc: Adc<'static, chip::ADC1<'static>, Blocking>,
     pin: AdcPin<chip::GPIO34<'static>, chip::ADC1<'static>>,
     /// What the ADC of this chip measures against, in millivolts.
     reference: i32,
-    /// Smoothed, because the radio pulls it down for moments.
-    millivolts: Option<i32>,
-    /// Without a battery the pin still shows something.
-    there: bool,
+    gauge: Gauge,
 }
 
-/// Less than this never comes from a battery that is connected.
-const PRESENT: i32 = 3300;
-const LOW: i32 = 3500;
-const EMPTY: i32 = 3300;
-/// What a lithium cell has left at a voltage, while it gives a little.
-const LEFT: [(i32, i32); 9] =
-    [(3300, 0), (3500, 5), (3620, 12), (3700, 25), (3770, 42), (3850, 58), (3950, 73), (4050, 87), (4150, 100)];
-
-impl Gauge {
+impl Meter {
     fn new(adc: chip::ADC1<'static>, pin: chip::GPIO34<'static>) -> Self {
         let mut config = AdcConfig::new();
         let pin = config.enable_pin(pin, Attenuation::_11dB);
         let steps = Efuse::read_field_le::<u8>(ADC_VREF);
         let by = i32::from(steps & 15) * 7;
         let reference = 1100 + if steps & 16 != 0 { -by } else { by };
-        Self { adc: Adc::new(adc, config), pin, reference, millivolts: None, there: false }
+        let adc = Adc::new(adc, config);
+        // The library forgets this for the first of the two ADCs, which then
+        // gives a lower number for a higher voltage.
+        chip::SENS::regs().sar_read_ctrl().modify(|_, w| w.sar1_data_inv().set_bit());
+        Self { adc, pin, reference, gauge: Gauge::default() }
     }
 
-    /// The curve is that of Espressif for this range.
+    /// In tenths of a millivolt. The curve is that of Espressif for this range.
     fn measure(&mut self) -> i32 {
-        const TIMES: i32 = 16;
+        const TIMES: i32 = 32;
         let mut sum = 0;
         for _ in 0..TIMES {
             sum += loop {
@@ -245,35 +246,37 @@ impl Gauge {
                 }
             };
         }
-        let half = ((self.reference * 196_602 / 4096) * (sum / TIMES) + 32_768) / 65_536 + 142;
+        let slope = i64::from(self.reference * 196_602 / 4096);
+        let half = ((slope * i64::from(sum) * 10 / i64::from(TIMES)) >> 16) as i32 + 1420;
         2 * half
     }
 
-    fn read(&mut self) -> Option<Battery> {
-        let now = self.measure();
-        let smooth = self.millivolts.map_or(now, |before| (before * 7 + now) / 8);
-        self.millivolts = Some(smooth);
-        self.there |= smooth >= PRESENT + 100;
-        if !self.there {
-            return None;
+    async fn average(&mut self) -> i32 {
+        let mut sum = 0;
+        for _ in 0..8 {
+            sum += self.measure();
+            Timer::after_millis(4).await;
         }
-        let next = LEFT.iter().position(|(millivolts, _)| smooth < *millivolts).unwrap_or(LEFT.len());
-        let percent = match next {
-            0 => 0,
-            next if next == LEFT.len() => 100,
-            next => {
-                let ((from, less), (to, more)) = (LEFT[next - 1], LEFT[next]);
-                less + (more - less) * (smooth - from) / (to - from)
-            }
-        };
-        let charge = match smooth {
-            ..EMPTY => Charge::Empty,
-            EMPTY..LOW => Charge::Low,
-            _ => Charge::Fine,
-        };
-        // Whole steps, so that the picture does not change all the time.
-        Some(Battery { percent: percent as u8, millivolts: (smooth / 10 * 10) as u16, charge })
+        sum / 8
     }
+
+    fn feed(&mut self, light: u8) {
+        let voltage = self.measure();
+        let radio = crate::ble::active() || crate::wifi::active();
+        self.gauge.feed(voltage, light, radio, CABLE.swap(false, Ordering::Relaxed));
+        let battery = self.gauge.battery();
+        BATTERY.store(
+            battery.map_or(0, |b| u32::from(b.millivolts) << 16 | u32::from(b.cable) << 8 | u32::from(b.percent)),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// For the app: what is left in percent, whether there is power on the cable,
+/// and the voltage in millivolts.
+pub fn battery() -> Option<(u8, bool, u16)> {
+    let kept = BATTERY.load(Ordering::Relaxed);
+    (kept > 0).then_some((kept as u8, kept & 0x100 != 0, (kept >> 16) as u16))
 }
 
 /// The clock of the chip runs on while it sleeps, but not very evenly: after
@@ -318,7 +321,7 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     let high = |pin: esp_hal::gpio::AnyPin<'static>| Output::new(pin, Level::High, OutputConfig::default());
     let (sound, red, green, blue) = hardware.quiet;
     let _quiet = [high(sound.into()), high(red.into()), high(green.into()), high(blue.into())];
-    let mut gauge = Gauge::new(hardware.adc, hardware.battery);
+    let mut meter = Meter::new(hardware.adc, hardware.battery);
     let (clock, out, select, answer, down) = hardware.touch;
     let mut touch = Touch::new(clock, out, select, answer, down);
     // A finger that woke the board is still there; one that was there when it
@@ -329,8 +332,17 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     let Some(mut screen) = Screen::new(hardware.picture).await else {
         return;
     };
-    let mut board = Device { battery: gauge.read(), off: false };
+    let mut board = Device { battery: None, off: false };
     let mut ui = Ui::new(saved, held);
+    if ui.changed() {
+        screen.show(&ui).await;
+    }
+    let dark = meter.average().await;
+    light.set(100);
+    Timer::after_millis(15).await;
+    let lit = meter.average().await;
+    light.set(ui.light());
+    meter.gauge.start(dark, lit);
     let mut ticker = Ticker::every(Duration::from_millis(20));
     let mut round = 0u32;
     loop {
@@ -338,10 +350,15 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
         waking &= touch.is_down();
         ui.touch(if waking && !held { None } else { touch.read().map(|(raw, _)| raw) }, &mut board);
         if round % 5 == 0 {
+            meter.feed(light.percent());
+            // Only what differs enough to see, so that the picture is not made
+            // again all the time.
+            let battery = meter.gauge.battery();
+            let same = |a: Battery, b: Battery| Battery { millivolts: 0, ..a } == Battery { millivolts: 0, ..b };
+            if !matches!((battery, board.battery), (Some(a), Some(b)) if same(a, b) && a.millivolts.abs_diff(b.millivolts) < 20) {
+                board.battery = battery;
+            }
             ui.tick(&mut board);
-        }
-        if round % 100 == 0 {
-            board.battery = gauge.read();
         }
         if round % 1500 == 0 {
             keep_time(&hardware.clock);

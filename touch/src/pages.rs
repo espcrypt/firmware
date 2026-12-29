@@ -795,7 +795,12 @@ fn power(v: &mut View, settings: &Settings, battery: Option<Battery>) {
     v.center(y + 6, &SMALL, MUTE, v.say(if battery.is_some() { Text::OffRule } else { Text::StaysOn }));
     if let Some(b) = battery {
         let state = format!("{}%   {}.{:02} V", b.percent, b.millivolts / 1000, b.millivolts % 1000 / 10);
-        v.middle(rect(EDGE, y + if v.wide() { 46 } else { 60 }, v.w - 2 * EDGE, 20), &BODY, TEXT, &state);
+        let line = rect(EDGE, y + if v.wide() { 46 } else { 60 }, v.w - 2 * EDGE, 20);
+        v.middle(line, &BODY, TEXT, &state);
+        if b.cable {
+            let text = v.say(if b.percent == 100 { Text::Charged } else { Text::Charging });
+            v.middle(rect(line.x, line.y + 20, line.w, 20), &BODY, GOOD, text);
+        }
     }
     v.button(low(v), Act::Yes, Look::Plain, Text::TurnOff);
 }
