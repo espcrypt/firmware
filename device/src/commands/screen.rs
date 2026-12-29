@@ -186,6 +186,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::PasskeyReset => (Ask::PasskeysErase, None),
             Command::RadioPair => (Ask::Pair, label.map(String::from)),
             Command::FactoryReset => (Ask::EraseAll, None),
+            Command::OtaBegin => (Ask::Update, label.map(String::from)),
             Command::DangerConfirm => (Ask::Danger, label.map(String::from)),
             Command::ChipKeyBurn | Command::SecureBootEnd => (Ask::Danger, None),
             Command::Ask => {

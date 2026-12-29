@@ -870,6 +870,31 @@ impl<T: Platform> PersistentStore<T> {
     /// Bytes that can be filled. A page stays free for cleaning up, and four
     /// for the list of items, settings and what is lost at the end of pages.
     #[inline(never)]
+    /// Whole pages that nothing is kept on.
+    #[cfg(feature = "chip-esp32")]
+    pub fn free_pages(&self) -> usize {
+        self.nvs.free_page_count()
+    }
+
+    /// Keeps something in a free page that is no part of the storage. Gives
+    /// its place, for `give_back`.
+    #[cfg(feature = "chip-esp32")]
+    pub fn keep_page(&mut self, page: &[u8], spare: usize) -> Option<u32> {
+        let place = self.nvs.lend_page(spare).ok()?;
+        if self.nvs.write_lent(place, page).is_err() {
+            self.nvs.take_back(place);
+            return None;
+        }
+        Some(place as u32)
+    }
+
+    #[cfg(feature = "chip-esp32")]
+    pub fn give_back(&mut self, places: &[u32]) {
+        for place in places {
+            self.nvs.take_back(*place as usize);
+        }
+    }
+
     pub fn room_bytes(&mut self) -> usize {
         const KEPT_ENTRIES: u32 = 640;
         let free = self.entry_counts().map_or(0, |(_, free, _)| free);

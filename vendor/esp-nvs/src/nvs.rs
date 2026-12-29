@@ -287,6 +287,43 @@ impl<T: Platform> Nvs<T> {
         Ok(())
     }
 
+    /// How many pages nothing is stored on.
+    pub fn free_page_count(&self) -> usize {
+        self.free_pages.len()
+    }
+
+    /// Lends an erased page for something that is not a value, as long as `spare` others stay
+    /// free: gives its address. Without a page header of its own the next start takes it back.
+    pub fn lend_page(&mut self, spare: usize) -> Result<usize, Error> {
+        if self.faulted {
+            return Err(Error::FlashError);
+        }
+        if self.free_pages.len() <= spare {
+            return Err(Error::FlashFull);
+        }
+        let page = self.take_free_page().ok_or(Error::FlashFull)?;
+        if page.header.state != ThinPageState::Uninitialized
+            && self
+                .hal
+                .erase(page.address as _, (page.address + FLASH_SECTOR_SIZE) as _)
+                .is_err()
+        {
+            self.free_pages.push(FreePage::new(&page));
+            return Err(Error::FlashError);
+        }
+        Ok(page.address)
+    }
+
+    /// Writes all of a lent page.
+    pub fn write_lent(&mut self, address: usize, bytes: &[u8]) -> Result<(), Error> {
+        self.hal.write(address as u32, bytes).map_err(|_| Error::FlashError)
+    }
+
+    /// Takes a lent page back, whatever is on it.
+    pub fn take_back(&mut self, address: usize) {
+        self.free_pages.push(FreePage { address: address as u32, blank: false });
+    }
+
     /// Consume the NVS instance and return the underlying platform / HAL.
     ///
     /// This is useful for extracting the flash data after writing entries

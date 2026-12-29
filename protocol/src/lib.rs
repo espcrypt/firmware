@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod frames;
 mod line;
 mod message;
 pub mod pace;

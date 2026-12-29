@@ -1,6 +1,7 @@
 //! The parts of the board with a screen: the picture (ST7789), its light and
 //! the touch panel (XPT2046).
 
+use embassy_futures::yield_now;
 use embassy_time::Timer;
 use esp_hal::{
     Async,
@@ -180,6 +181,8 @@ impl Screen {
             let points = &mut points[..w as usize * LINES];
             let top = i * LINES;
             ui.draw(&mut Strip { top: top as i32, width: w, points });
+            // All else waits while it draws, also what comes in over the cable.
+            yield_now().await;
             let sum = points.iter().fold(1u32, |sum, p| (sum.rotate_left(5) ^ u32::from(*p)).wrapping_mul(0x9e37_79b1));
             if core::mem::replace(&mut self.seen[i], sum) == sum {
                 continue;

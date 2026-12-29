@@ -1,8 +1,9 @@
 #![no_std]
 #![no_main]
 //! The smallest program that can put the firmware back. It takes it over USB,
-//! only starts firmware signed with the release key, has no radio, and never
-//! reads or writes the storage.
+//! or from the pages of the storage where the firmware left it. It only starts
+//! firmware signed with the release key, has no radio, and never writes the
+//! storage or reads what is kept there.
 
 extern crate alloc;
 
@@ -16,6 +17,8 @@ use espcrypt_slots::{
     Flash, Image, MAIN, MAIN_SIZE, SECTOR, Slot, clear_request, select, signed_image,
     update_requested,
 };
+#[cfg(feature = "chip-esp32")]
+use espcrypt_slots::staged;
 
 esp_bootloader_esp_idf::esp_app_desc!(
     match option_env!("FIRMWARE_VERSION") {
@@ -113,7 +116,20 @@ struct Port(esp_hal::uart::Uart<'static, esp_hal::Blocking>);
 
 #[cfg(feature = "chip-esp32")]
 impl Port {
+    /// The count of the chip is wrong right after a read, a known fault of the
+    /// ESP32. The places where it writes and reads are right, but the same when
+    /// it is full as when it is empty; only a count that stays tells those apart.
     fn read_byte(&mut self) -> Result<u8, ()> {
+        let uart = esp_hal::peripherals::UART0::regs();
+        let same = || {
+            let status = uart.mem_rx_status().read();
+            status.mem_rx_rd_addr().bits() == status.mem_rx_wr_addr().bits()
+        };
+        if same() && !(0..32).all(|_| uart.status().read().rxfifo_cnt().bits() > 0 && same()) {
+            // Clears an error, also that of a line that is full.
+            let _ = self.0.check_for_rx_errors();
+            return Err(());
+        }
         let mut byte = [0];
         match self.0.read_buffered(&mut byte) {
             Ok(1) => Ok(byte[0]),
@@ -149,6 +165,14 @@ fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
     esp_alloc::heap_allocator!(size: 48 * 1024);
     let mut flash = Chip(esp_storage::FlashStorage::new());
+    // The screen still has the last picture of the firmware, which says that
+    // an update is on its way: this gives it light.
+    #[cfg(feature = "chip-esp32")]
+    let _light = esp_hal::gpio::Output::new(peripherals.GPIO21, esp_hal::gpio::Level::High, Default::default());
+    #[cfg(feature = "chip-esp32")]
+    if let Some((id, length)) = staged::requested(&mut flash) {
+        put_in_place(&mut flash, id, length);
+    }
 
     // It stays only when an update was asked for or there is nothing to start.
     if !update_requested(&mut flash) {
@@ -158,10 +182,6 @@ fn main() -> ! {
     take_usb();
     #[cfg(not(feature = "chip-esp32"))]
     let usb = Port::new(peripherals.USB_DEVICE);
-    // The screen still has the last picture of the firmware, which says that
-    // an update is on its way: this gives it light.
-    #[cfg(feature = "chip-esp32")]
-    let _light = esp_hal::gpio::Output::new(peripherals.GPIO21, esp_hal::gpio::Level::High, Default::default());
     #[cfg(feature = "chip-esp32")]
     let usb = {
         let config = esp_hal::uart::Config::default().with_baudrate(460_800);
@@ -171,6 +191,24 @@ fn main() -> ! {
         Port(uart.with_tx(peripherals.GPIO1).with_rx(peripherals.GPIO3))
     };
     serve(usb, flash)
+}
+
+/// An update that came in without a cable. All of it is checked before the
+/// firmware that is there goes; after a power cut it simply starts again.
+#[cfg(feature = "chip-esp32")]
+#[inline(never)]
+fn put_in_place(flash: &mut Chip, id: u32, length: usize) {
+    if let Some(mut update) = staged::Staged::find(flash, id, length)
+        && update.check(CHIP_ID).is_some()
+    {
+        for _ in 0..3 {
+            if update.install().is_ok() {
+                start_firmware(update.flash);
+            }
+        }
+    }
+    // Then the firmware from before goes on, or a cable has to help.
+    let _ = clear_request(flash);
 }
 
 /// The value of a text or number field in a flat JSON object.

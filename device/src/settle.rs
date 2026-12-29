@@ -64,6 +64,16 @@ pub fn request_wipe() -> Result<(), &'static str> {
     espcrypt_slots::request_wipe(&mut flash).map_err(|()| "could not start the reset; nothing was erased")
 }
 
+/// Whether the recovery on the board is that of this firmware. An older one
+/// does not know updates that wait in the storage.
+#[cfg(feature = "chip-esp32")]
+static RECOVERY_KNOWS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "chip-esp32")]
+pub fn takes_updates() -> bool {
+    RECOVERY_KNOWS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The size of the storage, with the board settled as far as it goes.
 #[inline(never)]
 pub fn run(flash: &mut Chip) -> Option<usize> {
@@ -77,8 +87,17 @@ pub fn run(flash: &mut Chip) -> Option<usize> {
             esp_hal::system::software_reset();
         }
     }
+    // The firmware runs, so nothing waits to be put in place any more.
+    if espcrypt_slots::staged::requested(flash).is_some() {
+        let _ = espcrypt_slots::clear_request(flash);
+    }
     if espcrypt_slots::settle(flash, &RECOVERY_IMAGE, &RELEASE_KEY) == Next::Restart {
         esp_hal::system::software_reset();
     }
+    #[cfg(feature = "chip-esp32")]
+    RECOVERY_KNOWS.store(
+        espcrypt_slots::Source::length(&RECOVERY_IMAGE) > 0 && espcrypt_slots::Source::matches(&RECOVERY_IMAGE, flash),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     Some(if espcrypt_slots::large_storage(flash) { crate::layout::LARGE } else { crate::layout::SMALL })
 }

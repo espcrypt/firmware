@@ -124,6 +124,8 @@ pub enum Ask {
     VaultOpen,
     VaultMake,
     VaultDelete,
+    /// New firmware comes in without a cable.
+    Update,
     /// Something else that a computer wants to do.
     Action,
     PasskeysErase,

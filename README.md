@@ -15,7 +15,8 @@ installs and updates it for you.
 ## Updates and storage
 
 The app updates a board over USB, only with firmware signed by espcrypt, and
-everything on the board stays. While an update runs, a small recovery takes
+everything on the board stays. `espcrypt cyd` also takes an update over Wi-Fi or
+Bluetooth, after a yes on its screen: it first keeps and checks all of it. While an update runs, a small recovery takes
 over; when the update breaks off, the board waits there until the app puts the
 firmware back. From version 0.1.70 this recovery replaces the second copy of the
 firmware, which leaves 2.4 MB for your data instead of 0.4. Older boards change

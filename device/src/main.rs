@@ -309,7 +309,7 @@ async fn radio_task(
 #[cfg(feature = "chip-esp32")]
 #[embassy_executor::task]
 async fn cable_task(mut handler: commands::SharedDeviceHandler<'static, crate::layout::Board>) {
-    let mut rx = uart::reader();
+    let mut rx = uart::Reader::new();
     let _ = espcrypt_protocol::serve_lines::<12_288, 12_288, _, _, _>(&mut rx, &mut uart::Writer, &mut handler).await;
 }
 

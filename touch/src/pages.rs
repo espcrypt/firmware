@@ -931,6 +931,7 @@ pub fn question(v: &mut View, question: &Question, held: u8) {
         Ask::VaultOpen => (Icon::Vault, Text::AskVaultOpen, Text::AskVaultOpenMore),
         Ask::VaultMake => (Icon::Vault, Text::AskVaultMake, Text::AskVaultMakeMore),
         Ask::VaultDelete => (Icon::Trash, Text::AskVaultDelete, Text::AskVaultDeleteMore),
+        Ask::Update => (Icon::Computer, Text::AskUpdate, Text::AskUpdateMore),
         Ask::Action => (Icon::Action, Text::AskAction, Text::AskActionMore),
         Ask::PasskeysErase => (Icon::Trash, Text::AskPasskeysErase, Text::AskPasskeysEraseMore),
         Ask::EraseAll => (Icon::Trash, Text::AskEraseAll, Text::AskEraseAllMore),

@@ -85,6 +85,8 @@ mod card;
 #[cfg(feature = "chip-esp32")]
 mod screen;
 #[cfg(feature = "chip-esp32")]
+mod update;
+#[cfg(feature = "chip-esp32")]
 pub use screen::{do_job, plain};
 
 pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
@@ -109,6 +111,8 @@ pub struct DeviceCommands<T: esp_nvs::platform::Platform> {
     ota_received: usize,
     ota_active: bool,
     ota_first_byte: Option<u8>,
+    #[cfg(feature = "chip-esp32")]
+    coming: Option<update::Coming>,
     boot_image: Option<Vec<u8>>,
     boot_expected: usize,
     boot_button: Boot,
@@ -247,6 +251,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             ota_received: 0,
             ota_active: false,
             ota_first_byte: None,
+            #[cfg(feature = "chip-esp32")]
+            coming: None,
             boot_image: None,
             boot_expected: 0,
             boot_button,
@@ -955,6 +961,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (false, Some("unknown command"), Value::Null);
         }
         if self.via != crate::usage::VIA_USB
+            && !(cfg!(feature = "chip-esp32") && command != Command::Recovery)
             && matches!(
                 command,
                 Command::OtaBegin | Command::OtaWrite | Command::OtaAbort | Command::OtaEnd | Command::Recovery
@@ -1238,13 +1245,21 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::LedSet => self.set_led_levels(request.data.as_deref()),
             // There never was a layout without the recovery for this chip.
             #[cfg(feature = "chip-esp32")]
-            Command::OtaBegin | Command::OtaWrite | Command::OtaEnd => {
-                (false, Some("updates go through the recovery: update the app"), Value::Null)
+            Command::OtaBegin => alloc::boxed::Box::pin(self.update_begin(request.size)).await,
+            #[cfg(feature = "chip-esp32")]
+            Command::OtaWrite => self.update_write(request.data.as_deref()),
+            #[cfg(feature = "chip-esp32")]
+            Command::OtaEnd => self.update_end(),
+            #[cfg(feature = "chip-esp32")]
+            Command::OtaAbort => {
+                self.update_stop();
+                (true, None, Value::Null)
             }
             #[cfg(not(feature = "chip-esp32"))]
             Command::OtaBegin => self.ota_begin(request.size),
             #[cfg(not(feature = "chip-esp32"))]
             Command::OtaWrite => self.ota_write(request.data.as_deref()),
+            #[cfg(not(feature = "chip-esp32"))]
             Command::OtaAbort => self.ota_abort(),
             #[cfg(not(feature = "chip-esp32"))]
             Command::OtaEnd => self.ota_end(),
@@ -2764,6 +2779,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         )))]
         let trigger = Value::Null;
         let heap_free = esp_alloc::HEAP.free();
+        #[cfg(feature = "chip-esp32")]
+        let air_updates = crate::storage::nvs_size() >= crate::layout::LARGE && crate::settle::takes_updates();
+        #[cfg(not(feature = "chip-esp32"))]
+        let air_updates = false;
         crate::note_heap(heap_free);
         let fuses = crate::devkey::fuses();
         let no_passphrase = self.no_passphrase();
@@ -2865,6 +2884,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "firmware": env!("ESPCRYPT_FIRMWARE_NAME"),
             // Asks on its screen, and takes a passphrase of digits only.
             "screen": cfg!(feature = "chip-esp32"),
+            // Its cable takes long questions in pieces.
+            "pieces": cfg!(feature = "chip-esp32"),
+            // Updates can come in over Wi-Fi and Bluetooth as well.
+            "airUpdates": air_updates,
             "battery": battery,
             "radio": radio,
             "diag": crate::diag::report(),

@@ -5,8 +5,9 @@
 //! ```text
 //! 0x009000  storage, part 1
 //! 0x070000  otadata: which of the two starts
-//! 0x073000  request: the recovery has to wait for an update, or the firmware
-//!           has to erase the storage as it starts
+//! 0x073000  request: the recovery has to wait for an update or put one in
+//!           place that is in the storage, or the firmware has to erase the
+//!           storage as it starts
 //! 0x080000  firmware (ota_0)
 //! 0x1f0000  storage, part 2
 //! 0x240000  recovery (ota_1)
@@ -18,6 +19,7 @@
 //! part is used for a program, so no board ever has its table rewritten.
 
 pub mod signature;
+pub mod staged;
 
 use sha2::{Digest, Sha256};
 
@@ -244,7 +246,7 @@ pub fn update_requested(flash: &mut impl Flash) -> bool {
 }
 
 pub fn clear_request(flash: &mut impl Flash) -> Result<(), ()> {
-    if update_requested(flash) { flash.erase_sector(REQUEST) } else { Ok(()) }
+    if update_requested(flash) || staged::requested(flash).is_some() { flash.erase_sector(REQUEST) } else { Ok(()) }
 }
 
 const WIPE_MAGIC: [u8; 16] = *b"espcrypt:reset!!";
