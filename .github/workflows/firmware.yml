@@ -77,7 +77,7 @@ jobs:
           unzip -o espup.zip -d "$HOME/.cargo/bin"
           rm -f espup.zip
           chmod +x "$HOME/.cargo/bin/espup"
-          espup install -l debug --targets esp32s2,esp32s3
+          espup install -l debug --targets esp32,esp32s2,esp32s3
           . "$ESPUP_EXPORT_FILE"
           echo "$PATH" >> "$GITHUB_PATH"
           echo "LIBCLANG_PATH=${LIBCLANG_PATH:-}" >> "$GITHUB_ENV"

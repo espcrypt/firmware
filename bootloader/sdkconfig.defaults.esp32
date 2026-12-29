@@ -1,0 +1,3 @@
+# The RSA signatures are only there for revision 3 and later, which every
+# ESP32-WROOM-32E has.
+CONFIG_ESP32_REV_MIN_3=y
