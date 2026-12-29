@@ -97,6 +97,8 @@ pub const GAP: i32 = 8;
 pub const HEAD: i32 = 40;
 pub const ROW: i32 = 46;
 pub const BUTTON: i32 = 46;
+/// The room for `tools` next to a list.
+pub const TOOLS: i32 = 54;
 /// The width of the mark of the app.
 const LOGO: i32 = 75;
 
@@ -108,20 +110,36 @@ pub struct View<'a> {
     pub language: Language,
     pub w: i32,
     pub h: i32,
+    /// Where the page ends, when there are buttons next to it.
+    pub right: i32,
+    /// How high the rows of a list are.
+    pub row: i32,
 }
 
 impl<'a> View<'a> {
     pub fn draw(canvas: &'a mut dyn Canvas, size: (i32, i32), language: Language, pressed: Option<Act>) -> Self {
-        Self { canvas: Some(canvas), finger: (0, 0), found: None, pressed, language, w: size.0, h: size.1 }
+        Self { canvas: Some(canvas), finger: (0, 0), found: None, pressed, language, w: size.0, h: size.1, right: size.0, row: ROW }
     }
 
     /// To find what is under a finger.
     pub fn search(finger: (i32, i32), size: (i32, i32), language: Language) -> Self {
-        Self { canvas: None, finger, found: None, pressed: None, language, w: size.0, h: size.1 }
+        Self { canvas: None, finger, found: None, pressed: None, language, w: size.0, h: size.1, right: size.0, row: ROW }
     }
 
     pub fn found(&self) -> Option<Act> {
         self.found
+    }
+
+    /// The picture is on its side.
+    pub fn wide(&self) -> bool {
+        self.w > self.h
+    }
+
+    /// Leaves room for buttons next to the page, where there is none under it.
+    pub fn beside(&mut self, wide: i32) {
+        if self.wide() {
+            self.right = self.w - wide;
+        }
     }
 
     pub fn say(&self, text: Text) -> &'static str {
@@ -186,7 +204,7 @@ impl<'a> View<'a> {
 
     /// The same, every line in the middle.
     pub fn center(&mut self, y: i32, font: &Font, color: Color, text: &str) -> i32 {
-        let (left, w) = (EDGE, self.w - 2 * EDGE);
+        let (left, w) = (EDGE, self.right - 2 * EDGE);
         let mut y = y;
         for line in lines(text, (w / font.step()).max(1) as usize) {
             self.text(left + (w - font.width(line)) / 2, y, font, color, line);
@@ -296,61 +314,75 @@ impl<'a> View<'a> {
 
     /// One of a list of things to choose from.
     pub fn row(&mut self, y: i32, act: Act, icon: Option<Icon>, title: &str, detail: &str) {
-        let at = rect(0, y, self.w, ROW);
+        let (at, high) = (rect(0, y, self.right, self.row), self.row);
         if self.touch(at, act) {
             self.fill(at, CARD);
         }
         let mut x = EDGE;
         if let Some(icon) = icon {
-            self.icon(x, y + (ROW - 22) / 2, icon, ACCENT);
+            self.icon(x, y + (high - 22) / 2, icon, ACCENT);
             x += 32;
         }
-        let w = self.w - x - 26;
+        let w = self.right - x - 26;
         if detail.is_empty() {
-            self.line(rect(x, y, w, ROW), &BODY, INK, title);
+            self.line(rect(x, y, w, high), &BODY, INK, title);
         } else {
-            self.line(rect(x, y + 5, w, 19), &BODY, INK, title);
-            self.line(rect(x, y + 24, w, 16), &SMALL, MUTE, detail);
+            self.line(rect(x, y + high / 2 - 18, w, 19), &BODY, INK, title);
+            self.line(rect(x, y + high / 2 + 1, w, 16), &SMALL, MUTE, detail);
         }
-        self.icon(self.w - 24, y + (ROW - 22) / 2, Icon::Chevron, MUTE);
-        self.fill(rect(EDGE, y + ROW - 1, self.w - 2 * EDGE, 1), LINE);
+        self.icon(self.right - 24, y + (high - 22) / 2, Icon::Chevron, MUTE);
+        self.fill(rect(EDGE, y + high - 1, self.right - 2 * EDGE, 1), LINE);
     }
 
     /// One of a few choices, with a mark on the one that is taken.
     pub fn choice(&mut self, y: i32, act: Act, title: &str, detail: &str, chosen: bool) {
-        let at = rect(0, y, self.w, ROW);
+        let (at, high) = (rect(0, y, self.right, self.row), self.row);
         if self.touch(at, act) {
             self.fill(at, CARD);
         }
-        let w = self.w - EDGE - 40;
+        let w = self.right - EDGE - 40;
         if detail.is_empty() {
-            self.line(rect(EDGE, y, w, ROW), &BODY, INK, title);
+            self.line(rect(EDGE, y, w, high), &BODY, INK, title);
         } else {
-            self.line(rect(EDGE, y + 5, w, 19), &BODY, INK, title);
-            self.line(rect(EDGE, y + 24, w, 16), &SMALL, MUTE, detail);
+            self.line(rect(EDGE, y + high / 2 - 18, w, 19), &BODY, INK, title);
+            self.line(rect(EDGE, y + high / 2 + 1, w, 16), &SMALL, MUTE, detail);
         }
         if chosen {
-            self.icon(self.w - 32, y + (ROW - 22) / 2, Icon::Check, ACCENT);
+            self.icon(self.right - 32, y + (high - 22) / 2, Icon::Check, ACCENT);
         }
-        self.fill(rect(EDGE, y + ROW - 1, self.w - 2 * EDGE, 1), LINE);
+        self.fill(rect(EDGE, y + high - 1, self.right - 2 * EDGE, 1), LINE);
     }
 
-    /// A value between a minus and a plus.
-    pub fn steps(&mut self, y: i32, which: u16, title: Text, value: &str) {
-        self.line(rect(EDGE, y, self.w - 2 * EDGE, 18), &SMALL, MUTE, self.say(title));
+    /// A value between a minus and a plus. `place` gives where it starts and
+    /// how wide it is.
+    pub fn steps(&mut self, place: (i32, i32, i32), which: u16, title: Text, value: &str) {
+        let (left, y, w) = place;
+        self.line(rect(left, y, w, 18), &SMALL, MUTE, self.say(title));
         let y = y + 19;
-        for (x, act, sign) in [(EDGE, Act::Less(which), "–"), (self.w - EDGE - 56, Act::More(which), "+")] {
-            let at = rect(x, y, 56, 38);
+        let button = if w < 200 { 40 } else { 56 };
+        for (x, act, sign) in [(left, Act::Less(which), "–"), (left + w - button, Act::More(which), "+")] {
+            let at = rect(x, y, button, 38);
             let down = self.touch(at, act);
             self.round(at, 8, if down { PRESSED } else { CARD });
             self.middle(at, &LARGE, INK, sign);
         }
-        self.middle(rect(EDGE + 60, y, self.w - 2 * EDGE - 120, 38), &BODY, INK, value);
+        self.middle(rect(left + button + 2, y, w - 2 * button - 4, 38), &BODY, INK, value);
     }
 
-    /// The buttons under a list. Each has its place, also when it does nothing.
+    /// The buttons under a list, or next to it. Each has its place, also when
+    /// it does nothing.
     pub fn tools(&mut self, buttons: &[Option<(Act, Icon)>]) {
         let count = buttons.len() as i32;
+        if self.wide() {
+            let high = (self.h - HEAD - 2) / 4;
+            for (i, button) in buttons.iter().enumerate() {
+                if let Some((act, icon)) = button {
+                    let y = self.h - (count - i as i32) * high;
+                    self.icon_button(rect(self.w - TOOLS + 2, y, TOOLS - 6, high - 4), *act, *icon, INK);
+                }
+            }
+            return;
+        }
         let wide = (self.w - 2 * EDGE - (count - 1) * GAP) / count;
         for (i, button) in buttons.iter().enumerate() {
             if let Some((act, icon)) = button {

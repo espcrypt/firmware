@@ -252,8 +252,10 @@ pub struct Settings {
     /// Which way round the colours, black and white, and the picture are:
     /// `panel` below.
     pub panel: u8,
-    /// Letters on a screen on its side, so the keys are wider.
+    /// The picture is on its side.
     pub wide: bool,
+    /// Only while somebody types letters, so the keys are wider.
+    pub wide_keys: bool,
     /// The passphrase is typed on large digits.
     pub digits: bool,
     /// Quarters of an hour from UTC.
@@ -280,8 +282,9 @@ impl Default for Settings {
             dark_after: 30,
             lock_after: 5,
             off_after: 10,
-            panel: 0,
+            panel: panel::BGR,
             wide: false,
+            wide_keys: false,
             digits: false,
             zone: 4,
             calibration: None,
@@ -310,7 +313,7 @@ impl Settings {
     /// For the storage of the board.
     pub fn to_bytes(&self) -> Vec<u8> {
         let [dark, lock, off] = [self.dark_after, self.lock_after, self.off_after].map(u16::to_le_bytes);
-        let switches = u8::from(self.wide) | u8::from(self.digits) << 1;
+        let switches = u8::from(self.wide_keys) | u8::from(self.digits) << 1 | u8::from(self.wide) << 2;
         let mut out = Vec::from([self.language as u8, self.light, dark[0], dark[1], lock[0], lock[1], off[0], off[1]]);
         out.extend([self.panel, switches, self.zone as u8]);
         out.extend(self.calibration.iter().flat_map(Calibration::to_bytes));
@@ -331,7 +334,8 @@ impl Settings {
             lock_after: two(4),
             off_after: two(6),
             panel: s[8] & 15,
-            wide: s[9] & 1 != 0,
+            wide: s[9] & 4 != 0,
+            wide_keys: s[9] & 1 != 0,
             digits: s[9] & 2 != 0,
             zone: (s[10] as i8).clamp(-48, 56),
             calibration: Calibration::from_bytes(rest),

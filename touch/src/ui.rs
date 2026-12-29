@@ -131,9 +131,19 @@ impl Ui {
         if self.dark { 0 } else { self.settings.light }
     }
 
-    /// Whether the picture is on its side, for wider keys.
+    /// Whether the picture is on its side.
     pub fn on_side(&self) -> bool {
-        self.settings.wide && self.typing() && matches!(self.pages.last(), Some(Page::Type(t)) if !t.digits)
+        match self.pages.last() {
+            _ if self.covered() => self.settings.wide,
+            // These find out how the panel is, before it is turned.
+            Some(Page::Cross(..) | Page::Colours) => false,
+            Some(Page::Type(typing)) if !typing.digits => self.settings.wide || self.settings.wide_keys,
+            _ => self.settings.wide,
+        }
+    }
+
+    fn rows(&self) -> usize {
+        rows(self.settings.wide)
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -544,8 +554,9 @@ impl Ui {
     }
 
     fn scroll_to(&mut self, top: i32) {
+        let rows = self.rows();
         if let Some(Page::List(list)) = self.pages.last_mut() {
-            let top = (top.max(0) as usize).min(list.total.saturating_sub(ROWS));
+            let top = (top.max(0) as usize).min(list.total.saturating_sub(rows));
             if top != list.top {
                 list.top = top;
                 list.stale = true;
@@ -571,6 +582,7 @@ impl Ui {
             return;
         }
         self.message = None;
+        let rows = self.rows();
         if act == Act::Back {
             if self.pages.len() > 1 {
                 self.pages.pop();
@@ -617,12 +629,21 @@ impl Ui {
                 _ => {}
             },
             Page::Menu(top) => match act {
-                Act::Up => *top = 0,
-                Act::Down => *top = ROWS,
+                Act::Up => *top = top.saturating_sub(rows),
+                Act::Down => *top += rows,
                 Act::Pick(i) => self.menu_act(usize::from(i), board),
                 _ => {}
             },
             Page::Screen => self.screen_act(act, board),
+            Page::Direction => {
+                if let Act::Pick(i) = act
+                    && let Some((_, wide, turned)) = DIRECTIONS.get(usize::from(i))
+                {
+                    self.settings.wide = *wide;
+                    self.settings.panel = self.settings.panel & !panel::TURNED | if *turned { panel::TURNED } else { 0 };
+                    board.save(&self.settings);
+                }
+            }
             Page::Power => {
                 match act {
                     Act::Less(0) => self.settings.lock_after = step(&LOCK, self.settings.lock_after, false),
@@ -635,9 +656,11 @@ impl Ui {
                 board.save(&self.settings);
             }
             Page::Wireless => self.wireless_act(act, board),
-            Page::Networks(networks) => match act {
+            Page::Networks(networks, top) => match act {
+                Act::Up => *top = top.saturating_sub(rows),
+                Act::Down => *top += rows,
                 Act::Pick(i) => {
-                    if let Some(network) = networks.as_ref().and_then(|n| n.get(usize::from(i))).cloned() {
+                    if let Some(network) = networks.as_ref().and_then(|n| n.get(*top + usize::from(i))).cloned() {
                         if network.open {
                             self.sure_radio(Radio::Wifi, Some((network.name, Secret::default())));
                         } else {
@@ -647,14 +670,16 @@ impl Ui {
                 }
                 Act::Add => self.type_page(Typing::new(Goal::WifiName, Text::NetworkName, 1, 32)),
                 Act::Find => {
-                    *networks = None;
+                    (*networks, *top) = (None, 0);
                     self.load(Job::Networks, board);
                 }
                 _ => {}
             },
-            Page::Computers(computers) => match act {
+            Page::Computers(computers, top) => match act {
+                Act::Up => *top = top.saturating_sub(rows),
+                Act::Down => *top += rows,
                 Act::Pick(i) => {
-                    if let Some(computer) = computers.as_ref().and_then(|c| c.get(usize::from(i))) {
+                    if let Some(computer) = computers.as_ref().and_then(|c| c.get(*top + usize::from(i))) {
                         let sure = Sure { about: computer.label.clone(), then: Then::Unpair(computer.id) };
                         self.open_page(Page::Sure(sure));
                     }
@@ -710,7 +735,8 @@ impl Ui {
         }
     }
 
-    fn type_page(&mut self, typing: Typing<Goal>) {
+    fn type_page(&mut self, mut typing: Typing<Goal>) {
+        typing.turns = !self.settings.wide;
         self.open_page(Page::Type(typing));
     }
 
@@ -752,7 +778,7 @@ impl Ui {
         };
         match act {
             Act::Turn => {
-                self.settings.wide = !self.settings.wide;
+                self.settings.wide_keys = !self.settings.wide_keys;
                 board.save(&self.settings);
             }
             Act::Enter if typing.enough() => {
@@ -842,9 +868,10 @@ impl Ui {
     }
 
     fn load_list(&mut self, board: &mut dyn Board) {
+        let rows = self.rows();
         if let Some(Page::List(list)) = self.pages.last_mut() {
             list.stale = false;
-            let job = Job::List { group: list.group, find: list.find.clone(), first: list.top, count: ROWS };
+            let job = Job::List { group: list.group, find: list.find.clone(), first: list.top, count: rows };
             self.load(job, board);
         }
     }
@@ -853,19 +880,20 @@ impl Ui {
     fn refresh(&mut self, board: &mut dyn Board) {
         match self.pages.last() {
             Some(Page::List(_)) => self.load_list(board),
-            Some(Page::Computers(_)) => self.load(Job::Computers, board),
+            Some(Page::Computers(..)) => self.load(Job::Computers, board),
             _ => {}
         }
     }
 
     fn list_act(&mut self, act: Act, board: &mut dyn Board) {
+        let rows = self.rows() as i32;
         let Some(Page::List(list)) = self.pages.last_mut() else {
             return;
         };
         let (top, group) = (list.top as i32, list.group);
         match act {
-            Act::Up => self.scroll_to(top - ROWS as i32 + 1),
-            Act::Down => self.scroll_to(top + ROWS as i32 - 1),
+            Act::Up => self.scroll_to(top - rows + 1),
+            Act::Down => self.scroll_to(top + rows - 1),
             Act::Find => {
                 let mut typing = Typing::name(Goal::Find, Text::Find, &list.find);
                 typing.least = 0;
@@ -942,7 +970,7 @@ impl Ui {
             Text::LockAndPower => self.open_page(Page::Power),
             Text::Wireless => self.open_page(Page::Wireless),
             Text::Computers => {
-                self.open_page(Page::Computers(None));
+                self.open_page(Page::Computers(None, 0));
                 self.load(Job::Computers, board);
             }
             Text::Language => self.open_page(Page::Languages),
@@ -965,7 +993,7 @@ impl Ui {
             Act::More(0) => settings.light = (settings.light + 1).min(10),
             Act::Less(_) => settings.dark_after = step(&DARK, settings.dark_after, false),
             Act::More(_) => settings.dark_after = step(&DARK, settings.dark_after, true),
-            Act::Pick(0) => settings.panel ^= panel::TURNED,
+            Act::Pick(0) => return self.open_page(Page::Direction),
             Act::Pick(_) => return self.pages.extend([Page::Cross(Vec::new(), None), Page::Colours]),
             _ => return,
         }
@@ -979,7 +1007,7 @@ impl Ui {
             Act::Pick(1) if now != Radio::Wifi && self.status.network => self.sure_radio(Radio::Wifi, None),
             Act::Pick(2) if now != Radio::Bluetooth => self.sure_radio(Radio::Bluetooth, None),
             Act::Pick(1 | 3) => {
-                self.open_page(Page::Networks(None));
+                self.open_page(Page::Networks(None, 0));
                 self.load(Job::Networks, board);
             }
             _ => {}
@@ -1006,12 +1034,13 @@ impl Ui {
 
     /// What the board says about the work it did.
     fn answer(&mut self, reply: Reply, board: &mut dyn Board) {
+        let fit = self.rows();
         match (self.pages.last_mut(), reply) {
             (Some(Page::List(list)), Reply::Items { rows, total }) => {
                 list.rows = rows;
                 list.total = total;
                 list.ready = true;
-                let last = total.saturating_sub(ROWS);
+                let last = total.saturating_sub(fit);
                 if list.top > last {
                     list.top = last;
                     list.stale = true;
@@ -1023,9 +1052,9 @@ impl Ui {
             }
             // The page says it, with a way to set the time.
             (Some(Page::Item(page)), open @ Reply::Failed(Problem::NoTime)) => page.open = Some(open),
-            (Some(Page::Networks(networks)), Reply::Networks(found)) => *networks = Some(found),
-            (Some(Page::Computers(computers)), Reply::Computers(found)) => *computers = Some(found),
-            (Some(Page::Computers(_)), Reply::PairCode(code)) => self.open_page(Page::PairCode(code)),
+            (Some(Page::Networks(networks, _)), Reply::Networks(found)) => *networks = Some(found),
+            (Some(Page::Computers(computers, _)), Reply::Computers(found)) => *computers = Some(found),
+            (Some(Page::Computers(..)), Reply::PairCode(code)) => self.open_page(Page::PairCode(code)),
             (Some(Page::About(about)), Reply::About(found)) => *about = Some(found),
             (Some(Page::Home), Reply::Done) => {}
             (Some(page), Reply::Done) => {

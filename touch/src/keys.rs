@@ -30,6 +30,8 @@ pub struct Typing<G> {
     pub digits: bool,
     /// Letters or digits can be chosen.
     pub both: bool,
+    /// The picture can be put on its side for this page alone.
+    pub turns: bool,
     /// The last sign is shown for a moment.
     pub peek: u8,
 }
@@ -60,6 +62,7 @@ impl<G> Typing<G> {
             shift: Shift::Off,
             digits: false,
             both: false,
+            turns: false,
             peek: 0,
         }
     }
@@ -138,17 +141,22 @@ impl<G> Typing<G> {
             let icon = if self.digits { Icon::Keyboard } else { Icon::Pad };
             v.icon_button(rect(x, 2, 36, 36), Act::Pad, icon, TEXT);
         }
-        if !self.digits {
+        if self.turns && !self.digits {
             x -= 39;
             v.icon_button(rect(x, 2, 36, 36), Act::Turn, Icon::Again, TEXT);
         }
         v.title(v.say(self.title), v.w - x);
-        self.field(v, HEAD + 6);
-        if v.w < v.h || self.digits {
-            if let Some(hint) = self.hint {
-                let hint = v.say(hint);
-                let color = if self.wrong { BAD_HI } else { MUTE };
-                v.block(EDGE, HEAD + 51, v.w - 2 * EDGE, &SMALL, color, hint);
+        self.field(v, HEAD + if v.wide() { 3 } else { 6 });
+        if let Some(hint) = self.hint {
+            let hint = v.say(hint);
+            let color = if self.wrong { BAD_HI } else { MUTE };
+            let wide = v.w - 2 * EDGE;
+            if !v.wide() {
+                v.block(EDGE, HEAD + 51, wide, &SMALL, color, hint);
+            } else if self.digits {
+                v.block(EDGE, HEAD + 54, 92, &SMALL, color, hint);
+            } else if SMALL.width(hint) <= wide {
+                v.text(EDGE, HEAD + 47, &SMALL, color, hint);
             }
         }
         if self.digits { self.pad(v) } else { self.keyboard(v) }
@@ -180,15 +188,18 @@ impl<G> Typing<G> {
     }
 
     fn pad(&self, v: &mut View) {
-        let (wide, high, top) = (70, 44, v.h - 4 * 49);
-        let signs = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
-        let at = |i: i32| rect(EDGE + i % 3 * (wide + 5), top + i / 3 * (high + 5), wide, high);
-        for (i, sign) in signs.into_iter().enumerate() {
-            key(v, at(i as i32), Act::Key(sign), sign.encode_utf8(&mut [0; 4]), CARD);
+        // Next to the digits when there is no room under them.
+        let on_side = v.wide();
+        let (left, wide, high, top) = if on_side { (108, 48, 45, v.h - 3 * 50) } else { (EDGE, 70, 44, v.h - 4 * 49) };
+        let at = |column: i32, row: i32| rect(left + column * (wide + 5), top + row * (high + 5), wide, high);
+        for (i, sign) in ('1'..='9').enumerate() {
+            let i = i as i32;
+            key(v, at(i % 3, i / 3), Act::Key(sign), sign.encode_utf8(&mut [0; 4]), CARD);
         }
-        v.icon_button(at(9), Act::Erase, Icon::Erase, INK);
-        key(v, at(10), Act::Key('0'), "0", CARD);
-        self.enter(v, at(11));
+        let [erase, zero, enter] = if on_side { [(3, 0), (3, 1), (3, 2)] } else { [(0, 3), (1, 3), (2, 3)] };
+        v.icon_button(at(erase.0, erase.1), Act::Erase, Icon::Erase, INK);
+        key(v, at(zero.0, zero.1), Act::Key('0'), "0", CARD);
+        self.enter(v, at(enter.0, enter.1));
     }
 
     fn enter(&self, v: &mut View, at: Rect) {
@@ -203,7 +214,7 @@ impl<G> Typing<G> {
     }
 
     fn keyboard(&self, v: &mut View) {
-        let high = if v.w > v.h { 37 } else { 44 };
+        let high = if v.wide() { 34 } else { 44 };
         let top = v.h - 4 * high;
         let rows = rows(self.layer, v.language);
         let wide = v.w / 10;
