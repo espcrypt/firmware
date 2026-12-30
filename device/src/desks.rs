@@ -375,6 +375,7 @@ pub fn look(sort: Sort) -> Reply {
                 sort,
                 computer: desk.name.clone(),
                 id: id.into(),
+                others: Vec::new(),
                 name: name.into(),
                 at: String::new(),
                 state: State::Off,
@@ -408,6 +409,7 @@ pub fn look(sort: Sort) -> Reply {
                 });
             }
         }
+        let mut rows = Remote::join(rows);
         rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.computer.clone()));
         let spot = |computer: &str, (server, name): (&str, &str)| Spot {
             computer: computer.into(),

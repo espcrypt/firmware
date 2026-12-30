@@ -270,6 +270,9 @@ impl Ui {
             Going::Restart => return Some(Text::Restarting),
             Going::Update => return Some(Text::Updating),
         }
+        if self.status.update.is_some() {
+            return Some(Text::Receiving);
+        }
         let waits = self.next.as_ref().and_then(|(_, work)| work.text);
         self.work.as_ref().and_then(|work| work.text).or(waits)
     }
@@ -459,15 +462,19 @@ impl Ui {
         self.changed = true;
     }
 
-    /// Ten times a second.
-    pub fn tick(&mut self, board: &mut dyn Board) {
+    /// Takes how the board is now.
+    fn see(&mut self, board: &mut dyn Board) {
         let status = board.status();
         if status != self.status {
             let relocked = status.lock != self.status.lock;
+            let stopped = self.status.update.is_some() && status.update.is_none() && status.going == Going::No;
             self.status = status;
             self.changed = true;
-            if self.status.going != Going::No {
+            if self.status.going != Going::No || self.status.update.is_some() || stopped {
                 self.dark = false;
+            }
+            if stopped {
+                self.tell(Text::UpdateStopped);
             }
             if relocked {
                 self.idle = 0;
@@ -478,6 +485,11 @@ impl Ui {
                 }
             }
         }
+    }
+
+    /// Ten times a second.
+    pub fn tick(&mut self, board: &mut dyn Board) {
+        self.see(board);
         self.hear(board);
         self.tell_done();
         self.question_tick(board);
@@ -525,6 +537,9 @@ impl Ui {
     /// so that a page is there at once.
     pub fn hear(&mut self, board: &mut dyn Board) {
         while let Some(reply) = board.reply() {
+            // The work can have opened or locked the vault: without this the
+            // page of before is there again for a moment.
+            self.see(board);
             let work = self.work.take();
             self.halted = false;
             if let Some((job, next)) = self.next.take()
@@ -996,6 +1011,7 @@ impl Ui {
             },
             Page::Remote(remote, able) => {
                 let wish = match (act, remote.sort, remote.state) {
+                    (Act::Less(_) | Act::More(_), ..) => return remote.through(""),
                     (Act::Yes, Sort::Server, _) => Wish::Check,
                     (Act::Yes, _, State::On) => Wish::Close,
                     (Act::Yes, ..) => Wish::Open,
@@ -1202,7 +1218,7 @@ impl Ui {
                 self.open_page(Page::Reading(name, None, 0));
                 self.load(Job::ReadFile(path), board);
             }
-            Text::IntoVault => {
+            Text::Restore => {
                 self.wait(Job::Import { file: path, passphrase: None }, Text::Copying, After::Say(1, Text::NowAll), board);
             }
             Text::Copy | Text::Move => {
@@ -1799,7 +1815,20 @@ impl Ui {
             }
             (Some(Page::Remote(remote, spots)), Reply::Remotes { rows, able, .. }) => {
                 *spots = able;
-                match rows.into_iter().find(|v| v.id == remote.id && v.computer == remote.computer) {
+                let now = rows.into_iter().find(|v| v.is(remote)).map(|mut now| {
+                    if now.busy.is_none() && now.state != State::On {
+                        // The one that somebody chose here.
+                        now.through(&remote.computer);
+                    }
+                    now
+                });
+                let was = core::mem::replace(&mut remote.busy, None);
+                match now {
+                    // What was asked is done, so there is nothing more to do here.
+                    Some(now) if was.is_some_and(|was| was != Wish::Check) && now.busy.is_none() && now.why.is_empty() => {
+                        self.pages.pop();
+                        self.refresh(board);
+                    }
                     Some(now) => *remote = now,
                     // Its computer is gone, or the vault is.
                     None => {
@@ -1835,10 +1864,6 @@ impl Ui {
             }
             (Some(Page::Computers(..)), Reply::PairCode(code)) => self.open_page(Page::PairCode(code)),
             (Some(Page::About(about)), Reply::About(found)) => *about = Some(found),
-            (_, Reply::Kept(kind)) => {
-                let text = if kind == Kind::Static { Text::NowStatic } else { Text::NowFile };
-                self.worked(After::Say(1, text), board);
-            }
             // A page is not filled with that: the card is still in.
             (_, Reply::Done) if work.text.is_none() => {}
             (_, Reply::Done) => self.worked(work.after, board),

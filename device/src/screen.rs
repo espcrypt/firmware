@@ -25,7 +25,7 @@ use espcrypt_touch::{
 use crate::{
     card::BANDS,
     commands::{SharedDeviceCommands, lock_shared},
-    panel::{Light, Parts, Screen, Touch, sleep_until_touched},
+    panel::{Early, Light, Parts, STEP, Screen, Touch, sleep_until_touched},
 };
 
 type Shared = SharedDeviceCommands<crate::layout::Board>;
@@ -52,6 +52,11 @@ static HURRY: AtomicBool = AtomicBool::new(false);
 static GOING: AtomicU8 = AtomicU8::new(Going::No as u8);
 /// How far a long copy is, and one more than that; 0 is nothing.
 static COPIED: AtomicU8 = AtomicU8::new(0);
+/// The same for new firmware that a computer sends, and when the last of it came.
+static UPDATE: AtomicU8 = AtomicU8::new(0);
+static UPDATE_AT: AtomicU32 = AtomicU32::new(0);
+/// A computer that is quiet for this many seconds is not sending any more.
+const SENDS: u32 = 20;
 /// How many passphrases the work makes a key of, for the progress of it.
 static KEYS: AtomicU32 = AtomicU32::new(1);
 
@@ -109,6 +114,16 @@ pub fn copied(percent: Option<u8>) {
     COPIED.store(percent.map_or(0, |percent| percent.min(100) + 1), Ordering::Relaxed);
 }
 
+pub fn receives(percent: Option<u8>) {
+    UPDATE_AT.store(seconds(), Ordering::Relaxed);
+    UPDATE.store(percent.map_or(0, |percent| percent.min(100) + 1), Ordering::Relaxed);
+}
+
+fn update() -> Option<u8> {
+    let sends = seconds().saturating_sub(UPDATE_AT.load(Ordering::Relaxed)) < SENDS;
+    UPDATE.load(Ordering::Relaxed).checked_sub(1).filter(|_| sends)
+}
+
 /// Before work that makes `keys` keys of a passphrase.
 pub fn counts(keys: u32) {
     KEYS.store(keys, Ordering::Relaxed);
@@ -160,6 +175,7 @@ impl Board for Device {
                 going if going == Going::Update as u8 => Going::Update,
                 _ => Going::No,
             },
+            update: update(),
             doing: if lock == Lock::Open { crate::desks::doing() } else { None },
         }
     }
@@ -344,8 +360,9 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     };
     let mut board = Device { battery: None, off: false };
     let mut ui = Ui::new(saved, held);
+    let mut early = Early::new();
     if ui.changed() {
-        screen.show(&ui).await;
+        screen.show(&ui, &mut touch, &mut early).await;
     }
     let dark = meter.average().await;
     light.set(100);
@@ -353,7 +370,7 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     let lit = meter.average().await;
     light.set(ui.light());
     meter.gauge.start(dark, lit);
-    let mut ticker = Ticker::every(Duration::from_millis(20));
+    let mut ticker = Ticker::every(STEP);
     let mut round = 0u32;
     // A photo is on the screen, which the pages do not know the points of.
     let mut photo = false;
@@ -382,7 +399,11 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
         }
         photo &= ui.shows_photo();
         if ui.changed() && !photo {
-            screen.show(&ui).await;
+            early.clear();
+            screen.show(&ui, &mut touch, &mut early).await;
+            for raw in &early {
+                ui.touch(raw.filter(|_| !waking || held), &mut board);
+            }
             // Not all the rounds that the picture took at once.
             ticker.reset();
         }

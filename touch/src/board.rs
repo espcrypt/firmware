@@ -63,6 +63,8 @@ pub struct Status {
     pub working: bool,
     pub question: Option<Question>,
     pub going: Going,
+    /// How much of new firmware is here, of 100, while a computer sends it.
+    pub update: Option<u8>,
     /// The last that a computer began with.
     pub doing: Option<Doing>,
 }
@@ -351,8 +353,6 @@ pub enum Job {
 
 pub enum Reply {
     Done,
-    /// A file is an item of this kind now.
-    Kept(Kind),
     Tags(Vec<String>),
     /// "" is none.
     Known { first: String, spare: String },
@@ -484,6 +484,8 @@ pub struct Remote {
     /// Empty for a server that only this vault knows of now.
     pub computer: String,
     pub id: String,
+    /// Other computers that have the same one, and what they call it.
+    pub others: Vec<(String, String)>,
     pub name: String,
     /// The server it is on, or what the computer says about it.
     pub at: String,
@@ -495,6 +497,53 @@ pub struct Remote {
     pub note: String,
     /// Why the last thing did not work, as the computer says it.
     pub why: String,
+}
+
+impl Remote {
+    /// Something on a server is one thing, also when more computers tell of it.
+    /// The one where something happens with it, or that has it open, goes first.
+    pub fn join(rows: Vec<Remote>) -> Vec<Remote> {
+        let mut all: Vec<Remote> = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let same = |other: &&mut Remote| {
+                let known = other.computer == row.computer || other.others.iter().any(|(computer, _)| *computer == row.computer);
+                let far = !row.id.is_empty() && !other.id.is_empty() && !row.at.is_empty();
+                !known && far && (other.id == row.id || row.sort != Sort::Server && other.at == row.at && other.name == row.name)
+            };
+            let Some(place) = all.iter_mut().find(same) else {
+                all.push(row);
+                continue;
+            };
+            let first = |v: &Remote| (v.busy.is_some(), v.state as u8);
+            if first(&row) > first(place) {
+                core::mem::swap(place, &mut row);
+            }
+            place.others.push((row.computer, row.id));
+            place.others.append(&mut row.others);
+        }
+        all
+    }
+
+    /// The same thing, maybe through another computer.
+    pub fn is(&self, other: &Remote) -> bool {
+        let at = |computer: &str, id: &str| self.computer == computer && self.id == id || self.others.iter().any(|v| v.0 == computer && v.1 == id);
+        self.sort == other.sort && at(&other.computer, &other.id)
+    }
+
+    /// Goes on with it through this computer, or without a name through the
+    /// next one.
+    pub fn through(&mut self, computer: &str) {
+        if self.others.is_empty() || self.computer == computer {
+            return;
+        }
+        let place = self.others.iter().position(|v| v.0 == computer);
+        if place.is_none() && !computer.is_empty() {
+            return;
+        }
+        let (computer, id) = self.others.remove(place.unwrap_or(0));
+        let before = (core::mem::replace(&mut self.computer, computer), core::mem::replace(&mut self.id, id));
+        self.others.push(before);
+    }
 }
 
 /// Open, on or there; what that is called depends on its sort.

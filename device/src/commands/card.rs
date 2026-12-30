@@ -9,7 +9,7 @@ use espcrypt_touch::board::{Kind, Problem, Reply, Secret};
 use espcrypt_vault_core::{HEADER_BYTES, NONCE_BYTES, SALT_BYTES, Splitter, Stream, TAG_BYTES, same};
 
 use super::{
-    screen::{STATIC, done, problem},
+    screen::{done, problem},
     *,
 };
 use crate::{
@@ -20,8 +20,6 @@ use crate::{
 
 /// The end of the name of such a file.
 const SEALED: &str = ".espcrypt";
-/// The most an item can hold.
-const LARGEST: u64 = 4096;
 
 /// Base64 that is written in pieces of any size.
 struct Coder<'a, 'b> {
@@ -372,32 +370,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Ok(files) => files,
             Err(problem) => return Reply::Failed(problem),
         };
-        let reply = if path.to_lowercase().ends_with(SEALED) {
-            let result = match files.root_dir().open_file(card::inside(path)).map_err(wrong) {
-                Ok(mut file) => Box::pin(self.import_backup(&mut file, passphrase)).await,
-                Err(problem) => Err(problem),
-            };
-            result.map_or_else(Reply::Failed, |()| Reply::Done)
-        } else {
-            match card::read(&files, path, LARGEST).map(Zeroizing::new) {
-                Ok(bytes) => {
-                    let name = path.rsplit('/').next().unwrap_or_default();
-                    // Text shows as text, also in the app; the rest is a file.
-                    let (app, kind) = match plain(&bytes) {
-                        Reply::Text(_) => (STATIC, Kind::Static),
-                        _ => ("", Kind::File),
-                    };
-                    let data = Zeroizing::new(STANDARD.encode(&*bytes));
-                    match done(self.create_keyfile(Some(name), Some(app), Some(&data)).await) {
-                        Reply::Done => Reply::Kept(kind),
-                        reply => reply,
-                    }
-                }
-                Err(problem) => Reply::Failed(problem),
-            }
+        let result = match files.root_dir().open_file(card::inside(path)).map_err(wrong) {
+            Ok(mut file) => Box::pin(self.import_backup(&mut file, passphrase)).await,
+            Err(problem) => Err(problem),
         };
         let _ = card::close(files);
-        reply
+        result.map_or_else(Reply::Failed, |()| Reply::Done)
     }
 
     async fn import_backup(&mut self, file: &mut File<'_>, passphrase: Option<Secret>) -> Result<()> {

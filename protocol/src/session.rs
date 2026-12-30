@@ -2,7 +2,7 @@ use alloc::{string::String, vec::Vec};
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit},
+    aead::{AeadInPlace, KeyInit},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hkdf::Hkdf;
@@ -12,6 +12,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
 const SESSION_VERSION: u8 = 1;
+const TAG_BYTES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionError {
@@ -25,6 +26,8 @@ pub enum SessionError {
     Authentication,
     Crypto,
     Encode,
+    /// Too little of it for this answer; the session goes on.
+    Memory,
 }
 
 #[derive(Deserialize)]
@@ -66,11 +69,6 @@ struct HsReply {
 struct ErrorReply {
     hs: &'static str,
     error: &'static str,
-}
-
-#[derive(Serialize)]
-struct EncryptedReply {
-    e: String,
 }
 
 pub struct VaultSession {
@@ -215,36 +213,48 @@ impl VaultSession {
         let Some(encoded) = input.e else {
             return self.kill(SessionError::BadFrame);
         };
-        let ciphertext = match STANDARD.decode(encoded) {
-            Ok(v) if v.len() > 16 => v,
+        let mut text = match STANDARD.decode(encoded) {
+            Ok(v) if v.len() > TAG_BYTES => v,
             _ => return self.kill(SessionError::BadFrame),
         };
         let nonce = make_nonce(b"C2D\0", self.recv_seq);
-        let plaintext = match self
-            .recv
-            .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
-        {
-            Ok(v) => v,
-            Err(_) => return self.kill(SessionError::Authentication),
-        };
+        if self.recv.decrypt_in_place(Nonce::from_slice(&nonce), b"", &mut text).is_err() {
+            return self.kill(SessionError::Authentication);
+        }
         self.recv_seq = self.recv_seq.wrapping_add(1);
-        Ok(plaintext)
+        Ok(text)
     }
 
-    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, SessionError> {
+    /// The line for an answer, which is encrypted where it is. A long one does
+    /// not fit in the memory of every board a few times, so it asks for the
+    /// line once, at the length that it gets, with room for its end.
+    pub fn encrypt(&mut self, answer: &mut [u8]) -> Result<Vec<u8>, SessionError> {
+        const HEAD: &[u8] = b"{\"e\":\"";
+        const TAIL: &[u8] = b"\"}";
         if !self.ready || self.dead {
             return Err(SessionError::NotReady);
         }
+        let coded = (answer.len() + TAG_BYTES).div_ceil(3) * 4;
+        let mut line = Vec::new();
+        line.try_reserve_exact(HEAD.len() + coded + TAIL.len() + 1).map_err(|_| SessionError::Memory)?;
         let nonce = make_nonce(b"D2C\0", self.send_seq);
         self.send_seq = self.send_seq.wrapping_add(1);
-        let ciphertext = self
+        let tag = self
             .send
-            .encrypt(Nonce::from_slice(&nonce), plaintext)
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", answer)
             .map_err(|_| SessionError::Crypto)?;
-        let reply = EncryptedReply {
-            e: STANDARD.encode(ciphertext),
-        };
-        serde_json::to_vec(&reply).map_err(|_| SessionError::Encode)
+        // Three bytes make four letters. What is left over goes with the tag.
+        let (whole, rest) = answer.split_at(answer.len() / 3 * 3);
+        let mut end = [0u8; 2 + TAG_BYTES];
+        end[..rest.len()].copy_from_slice(rest);
+        end[rest.len()..rest.len() + TAG_BYTES].copy_from_slice(&tag);
+        line.extend_from_slice(HEAD);
+        line.resize(HEAD.len() + coded, 0);
+        let (first, last) = line[HEAD.len()..].split_at_mut(whole.len() / 3 * 4);
+        STANDARD.encode_slice(whole, first).map_err(|_| SessionError::Encode)?;
+        STANDARD.encode_slice(&end[..rest.len() + TAG_BYTES], last).map_err(|_| SessionError::Encode)?;
+        line.extend_from_slice(TAIL);
+        Ok(line)
     }
 
     pub fn error_line(reason: &'static str) -> Result<Vec<u8>, SessionError> {

@@ -1,5 +1,6 @@
-//! The letters and signs: pictures made by glyphs/make.py, that are packed
-//! because together they are large.
+//! The letters and signs: pictures made by glyphs/make.py. Those of a few
+//! sizes are packed, because together they are large; the ones that most of a
+//! page is made of are not, as unpacking them takes longer than drawing them.
 //! Text is in Inter, which looks like the letters of the app. Secrets and codes
 //! are in IBM Plex Mono: there every sign can be told from the others.
 
@@ -40,6 +41,8 @@ pub struct Glyph {
     pub h: i32,
     /// How far the next letter is.
     pub step: i32,
+    /// Two points in a byte, and not packed.
+    plain: bool,
     points: &'static [u8],
 }
 
@@ -90,6 +93,20 @@ impl Glyph {
     /// Gives how much ink there is on the points of these lines, 1 to 15; not
     /// those without any.
     pub fn points(&self, lines: core::ops::Range<i32>, mut put: impl FnMut(i32, i32, u32)) {
+        if self.plain {
+            let bytes = (self.w as usize).div_ceil(2);
+            for y in lines.start.max(0)..self.h.min(lines.end) {
+                let row = self.points.get(y as usize * bytes..).unwrap_or_default();
+                for (i, both) in row.iter().take(bytes).enumerate() {
+                    for (x, ink) in [(2 * i, both >> 4), (2 * i + 1, both & 15)] {
+                        if ink > 0 {
+                            put(x as i32, y, ink.into());
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let mut from = Unpacker { bytes: self.points.iter(), value: 0, wide: u32::MAX };
         (0..4).for_each(|_| from.more());
         let level = |ink: u8| match ink {
@@ -150,7 +167,12 @@ impl Font {
         let (table, points) = data[HEAD..].split_at(count * ENTRY);
         let (entries, _) = table.as_chunks::<ENTRY>();
         let place = |entry: &[u8; ENTRY]| u32::from(u16::from_le_bytes([entry[0], entry[1]]));
-        let at = &entries[entries.binary_search_by_key(&code, place).ok()?];
+        // Most of them are in their place, counted from the first.
+        let near = code.wrapping_sub(place(entries.first()?)) as usize;
+        let at = match entries.get(near).filter(|entry| place(entry) == code) {
+            Some(at) => at,
+            None => &entries[entries.binary_search_by_key(&code, place).ok()?],
+        };
         let start = usize::from(u16::from_le_bytes([at[8], at[9]]));
         Some(Glyph {
             x: i32::from(at[2]) - BEFORE,
@@ -158,6 +180,7 @@ impl Font {
             w: at[4].into(),
             h: at[5].into(),
             step: at[6].into(),
+            plain: data[1] == 1,
             points: &points[start..],
         })
     }

@@ -54,3 +54,7 @@ opt-level = 3
 
 [profile.release.package.esp-storage]
 opt-level = 3
+
+# Somebody waits for every page that this draws.
+[profile.release.package.espcrypt-touch]
+opt-level = 3

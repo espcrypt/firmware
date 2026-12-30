@@ -2,7 +2,7 @@
 //! the touch panel (XPT2046).
 
 use embassy_futures::yield_now;
-use embassy_time::Timer;
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{
     Async,
     dma::DmaTxBuf,
@@ -58,6 +58,11 @@ const FLIP_ROWS: u8 = 0x80;
 const FLIP_COLUMNS: u8 = 0x40;
 const SWAP: u8 = 0x20;
 const BLUE_FIRST: u8 = 0x08;
+
+/// The panel is measured this often.
+pub const STEP: Duration = Duration::from_millis(20);
+/// What it said while a picture was made.
+pub type Early = heapless::Vec<Option<Raw>, 32>;
 
 /// What the screen is connected to.
 pub struct Parts {
@@ -162,9 +167,11 @@ impl Screen {
         self.seen = [0; STRIPS];
     }
 
-    /// Sends the strips that are not on the screen yet.
-    pub async fn show(&mut self, ui: &Ui) {
+    /// Sends the strips that are not on the screen yet. A finger can touch the
+    /// panel meanwhile: what was measured is kept, or a quick tap gets lost.
+    pub async fn show(&mut self, ui: &Ui, touch: &mut Touch, early: &mut Early) {
         let first = self.way.is_none();
+        let mut since = Instant::now();
         let way = (ui.on_side(), ui.settings.panel);
         if self.way != Some(way) {
             self.turn(way.0, way.1).await;
@@ -198,6 +205,10 @@ impl Screen {
             self.order(ROWS, &[from[0], from[1], to[0], to[1]]).await;
             self.order(POINTS, &[]).await;
             self.send(true, count).await;
+            if since.elapsed() >= STEP {
+                since += STEP;
+                let _ = early.push(touch.read().map(|(raw, _)| raw));
+            }
         }
         if first {
             // Not before there is a picture: its memory starts with noise.

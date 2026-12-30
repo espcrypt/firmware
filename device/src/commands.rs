@@ -4152,29 +4152,19 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         error: Option<&'static str>,
         result: Value,
     ) -> Result<FixedVec<u8, N>, Infallible> {
-        let mut reply = VaultReply {
-            id: id as u32,
-            ok,
-            error,
-            result: Some(result),
-        };
-        let mut encoded = serde_json::to_vec(&reply).unwrap_or_else(|_| Vec::from(&b"{}"[..]));
-        if let Some(result) = reply.result.as_mut() {
-            wipe_value(result);
-        }
+        // Straight into the answer: a long one twice in memory is too much for a
+        // small board.
+        let mut result = result;
         let mut out = FixedVec::new();
-        if out.extend_from_slice(&encoded).is_err() {
-            let mut fallback = serde_json::to_vec(&VaultReply {
-                id: id as u32,
-                ok: false,
-                error: Some("response too large"),
-                result: Some(Value::Null),
-            })
-            .unwrap_or_default();
-            let _ = out.extend_from_slice(&fallback);
-            fallback.fill(0);
+        let head = |ok, error| serde_json::to_vec(&VaultReply { id: id as u32, ok, error, result: Some(Value::Null) }).unwrap_or_default();
+        let start = head(ok, error);
+        let _ = out.extend_from_slice(start.strip_suffix(b"null}").unwrap_or_default());
+        if core::fmt::write(&mut out, format_args!("{result}}}")).is_err() {
+            out.as_mut_slice().fill(0);
+            out.clear();
+            let _ = out.extend_from_slice(&head(false, Some("response too large")));
         }
-        encoded.fill(0);
+        wipe_value(&mut result);
         Ok(out)
     }
 }

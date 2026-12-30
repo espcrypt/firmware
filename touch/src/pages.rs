@@ -804,6 +804,8 @@ fn whereabouts(remote: &Remote) -> String {
     match (remote.at.is_empty(), remote.computer.is_empty()) {
         (true, _) => remote.computer.clone(),
         (_, true) => remote.at.clone(),
+        // A server is the same one through every computer.
+        _ if remote.sort == Sort::Server => remote.at.clone(),
         _ => format!("{} · {}", remote.at, remote.computer),
     }
 }
@@ -944,12 +946,22 @@ fn remote_page(v: &mut View, remote: &Remote, able: &[Spot]) {
         v.center(y + 4, &SMALL, MUTE, if remote.note.is_empty() { v.say(Text::ComputerBusy) } else { &remote.note });
         return;
     }
-    let low = low(v);
+    let mut low = low(v);
     if known {
         v.center(y, &SMALL, MUTE, v.say(Text::NeedsApp));
         return;
     }
-    let room = (low.y - y) / SMALL.line();
+    let mut end = low.y;
+    if !remote.others.is_empty() && remote.sort != Sort::Server && remote.state != State::On {
+        // Which computer opens it.
+        let mut at = low;
+        if v.wide() {
+            (at, low) = halves(v);
+        }
+        end = at.y - if v.wide() { 22 } else { 70 };
+        v.steps((at.x, end, at.w), 0, Text::Place, &remote.computer);
+    }
+    let room = (end - y) / SMALL.line();
     let mut y = y;
     for line in lines(&remote.why, &SMALL, v.w - 2 * EDGE - 8).take(room.max(0) as usize) {
         y = v.center(y, &SMALL, BAD_INK, line);
@@ -1078,12 +1090,7 @@ fn file_page(v: &mut View, file: &File) {
     v.line(rect(EDGE + 2, HEAD - 4, v.w - 2 * EDGE, 18), &SMALL, MUTE, &line);
     let sealed = file.name.ends_with(SEALED);
     let first = (!sealed).then_some((Text::Look, Look::Main));
-    let into = match () {
-        () if sealed => Some((Text::IntoVault, Look::Main)),
-        () if file.encrypted() => None,
-        // An item of the vault holds no more than this.
-        () => (file.bytes <= 4096).then_some((Text::IntoVault, Look::Plain)),
-    };
+    let into = sealed.then_some((Text::Restore, Look::Main));
     let rest = [
         (!sealed).then_some((if file.encrypted() { Text::Unseal } else { Text::Seal }, Look::Plain)),
         Some((Text::Copy, Look::Plain)),
@@ -1225,7 +1232,9 @@ fn home(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
         for (i, text) in place.shown(&HOME, fit) {
             v.row(i, Act::Say(*text), Row { icon: Some(icon(*text)), title: v.say(*text), next: true, ..Row::default() });
         }
-        return v.tools(&[(Text::Lock, Look::Main)], place.scroll(fit));
+        v.icon_button(v.tool(0), Act::Say(Text::Lock), Icon::Lock, Look::Main);
+        v.icon_button(v.tool(1), Act::Say(Text::TurnOff), Icon::Power, Look::Off);
+        return v.arrows(TOOL, place.scroll(fit));
     }
     v.state(status, HEAD);
     let new = status.lock == Lock::New;
@@ -1768,6 +1777,12 @@ pub fn busy(v: &mut View, text: Text, status: &Status, stop: bool) {
         return;
     }
     v.center(top + 70, &TITLE, INK, v.say(text));
+    if let (Text::Receiving, Some(part)) = (text, status.update) {
+        v.bar(rect(30, top + 104, v.w - 60, 10), part, ACCENT);
+        let y = v.center(top + 124, &BODY, INK, &format!("{part}%"));
+        v.center(y + 4, &SMALL, MUTE, v.say(Text::ReceivingMore));
+        return;
+    }
     if status.wait > 0 {
         let y = v.center(top + 100, &BODY, MUTE, v.say(Text::WaitRule));
         v.center(y + 6, &BODY, INK, &format!("{} s", status.wait));

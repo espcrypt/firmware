@@ -46,7 +46,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let mut id = [0; 4];
         self.rng.fill_random(&mut id);
         self.coming = Some(Coming { id: u32::from_le_bytes(id), size, ..Default::default() });
-        crate::screen::copied(Some(0));
+        crate::screen::receives(Some(0));
         (true, None, Value::Null)
     }
 
@@ -62,7 +62,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         coming.received += part.len();
         let last = coming.received == coming.size;
-        crate::screen::copied(Some((coming.received * 100 / coming.size) as u8));
+        crate::screen::receives(Some((coming.received * 100 / coming.size) as u8));
         let mut rest = part.as_slice();
         while !rest.is_empty() {
             if coming.page.is_empty() {
@@ -116,14 +116,14 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         self.coming = None;
         self.vault.lock();
         self.restart_after_response = true;
-        crate::screen::copied(None);
         crate::screen::leaves(espcrypt_touch::board::Going::Update);
+        crate::screen::receives(None);
         (true, None, Value::Null)
     }
 
     pub(super) fn update_stop(&mut self) {
         if let Some(coming) = self.coming.take() {
-            crate::screen::copied(None);
+            crate::screen::receives(None);
             if let Some(store) = self.store.as_mut() {
                 store.give_back(&coming.places);
             }

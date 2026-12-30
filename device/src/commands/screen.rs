@@ -54,6 +54,8 @@ pub(super) struct Kept {
     found: Option<Found>,
     /// The servers in this vault, as it was then.
     servers: Option<(u32, Vec<Remote>)>,
+    /// It was locked on this screen: an app that keeps it open stays away.
+    by_hand: bool,
 }
 
 fn key(name: &str) -> esp_nvs::Key {
@@ -256,11 +258,14 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }),
             Command::RemoteState => {
                 let told = request.data.as_deref().and_then(|data| serde_json::from_str(data).ok());
+                // Also locked: the app shows at once what somebody does here.
                 let answer = if open {
+                    self.kept.by_hand = false;
                     let name = self.paired_as(&self.who.clone());
                     desks::report(self.who, name, told.unwrap_or_default())
                 } else {
-                    serde_json::json!({ "actions": [], "again": 4 })
+                    let again = if screen::is_lit() { 1 } else { 4 };
+                    serde_json::json!({ "actions": [], "again": again, "open": false, "byHand": self.kept.by_hand })
                 };
                 Some((true, None, answer))
             }
@@ -385,7 +390,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 let (old, new) = (Cow::Owned(old.to_string()), Cow::Owned(new.to_string()));
                 done(self.ask_self("change_pin", |r| (r.pin, r.new_pin) = (Some(old), Some(new))).await)
             }
-            Job::Lock => done(self.ask_self("lock", |_| {}).await),
+            Job::Lock => {
+                self.kept.by_hand = true;
+                done(self.ask_self("lock", |_| {}).await)
+            }
             Job::List { group, only, find, first, count } => {
                 self.list(group, only, find, first, count).unwrap_or_else(|error| Reply::Failed(problem(Some(error))))
             }
@@ -689,6 +697,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     sort: Sort::Server,
                     computer: String::new(),
                     id: server.id,
+                    others: Vec::new(),
                     name: said(&item, "label").into(),
                     at: format!("{}@{}{port}", server.user, server.host),
                     state: State::Unknown,

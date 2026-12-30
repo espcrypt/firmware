@@ -100,6 +100,8 @@ pub enum Look {
     Plain,
     Main,
     Danger,
+    /// All red: the button that turns the board off.
+    Off,
 }
 
 /// The space at the sides, and between things.
@@ -111,6 +113,9 @@ pub const HEAD: i32 = 42;
 pub const BUTTON: i32 = 44;
 /// The strip above the first page.
 pub const TOP: i32 = 28;
+
+/// A square button under a list.
+pub const TOOL: i32 = 38;
 
 /// So many rows of a list are on the screen.
 pub const fn fit(wide: bool) -> usize {
@@ -305,6 +310,8 @@ impl<'a> View<'a> {
             Look::Main if down => (ACCENT_HI, ACCENT_HI, ON_ACCENT),
             Look::Main => (ACCENT, ACCENT, ON_ACCENT),
             Look::Danger if down => (BAD, BAD, ON_BAD),
+            Look::Off if down => (BAD_INK, BAD_INK, ON_BAD),
+            Look::Off => (BAD, BAD, ON_BAD),
             Look::Danger => (BAD_SOFT, BAD_SOFT, BAD_INK),
         };
         self.edged(at, 8, under, edge);
@@ -333,6 +340,29 @@ impl<'a> View<'a> {
         let down = self.touch(at, act);
         let ink = self.plate(at, look, down);
         self.icon(at, icon, ink);
+    }
+
+    /// The place of a square button under a list, counted from the left.
+    pub fn tool(&self, number: i32) -> Rect {
+        rect(EDGE + number * (TOOL + GAP), self.h - TOOL - 5, TOOL, TOOL)
+    }
+
+    /// Up and down through a list, at the right end, when there is more of it.
+    pub fn arrows(&mut self, wide: i32, scroll: (bool, bool)) {
+        if !scroll.0 && !scroll.1 {
+            return;
+        }
+        let left = self.w - EDGE - 2 * wide - GAP;
+        let both = [(scroll.0, Act::Up, Icon::Up), (scroll.1, Act::Down, Icon::Down)];
+        for (i, (there, act, icon)) in both.into_iter().enumerate() {
+            let at = rect(left + i as i32 * (wide + GAP), self.h - TOOL - 5, wide, TOOL);
+            if there {
+                self.icon_button(at, act, icon, Look::Plain);
+            } else {
+                self.edged(at, 8, SURFACE, LINE);
+                self.icon(at, icon, FAINT);
+            }
+        }
     }
 
     /// Things to do, side by side in `at`: an icon with its name under it.
@@ -396,7 +426,7 @@ impl<'a> View<'a> {
             _ => None,
         };
         let name = self.say(text);
-        let wide = if icon.is_some() { 42 } else { SMALL.width(name) + 16 };
+        let wide = if icon.is_some() { 34 } else { SMALL.width(name) + 16 };
         let at = rect(self.w - EDGE - wide, 4, wide, 34);
         let down = self.touch(rect(at.x - 6, 0, wide + 6 + EDGE, HEAD), act);
         let look = match text {
@@ -543,7 +573,7 @@ impl<'a> View<'a> {
         let (left, y, w) = place;
         self.line(rect(left + 2, y, w - 2, 18), &SMALL, MUTE, self.say(title));
         let y = y + 20;
-        let button = if w < 200 { 42 } else { 56 };
+        let button = 40;
         self.card(rect(left, y, w, 40));
         for (x, act, sign) in [(left, Act::Less(which), "–"), (left + w - button, Act::More(which), "+")] {
             let at = rect(x, y, button, 40);
@@ -574,25 +604,14 @@ impl<'a> View<'a> {
     /// The buttons under a list; the arrows are there when it goes on above or
     /// below the screen. Words without enough room are only an icon.
     pub fn tools(&mut self, words: &[(Text, Look)], scroll: (bool, bool)) {
-        let y = self.h - 43;
+        let y = self.h - TOOL - 5;
         let mut room = self.w - 2 * EDGE;
         let count = words.len() as i32;
         if scroll.0 || scroll.1 {
             // Without other buttons they take all of it.
-            let half = if count > 0 { 39 } else { (room - GAP) / 2 };
-            let left = self.w - EDGE - 2 * half - GAP;
-            for (i, (there, act, icon)) in
-                [(scroll.0, Act::Up, Icon::Up), (scroll.1, Act::Down, Icon::Down)].into_iter().enumerate()
-            {
-                let at = rect(left + i as i32 * (half + GAP), y, half, 38);
-                if there {
-                    self.icon_button(at, act, icon, Look::Plain);
-                } else {
-                    self.edged(at, 8, SURFACE, LINE);
-                    self.icon(at, icon, FAINT);
-                }
-            }
-            room = left - GAP - EDGE;
+            let half = if count > 0 { TOOL } else { (room - GAP) / 2 };
+            self.arrows(half, scroll);
+            room -= 2 * half + 2 * GAP;
         }
         if count > 0 {
             // A longer word gets more of it than a short one.
@@ -631,8 +650,8 @@ pub fn icon(text: Text) -> Icon {
         Text::Card => Icon::Card,
         Text::NewFolder | Text::Move => Icon::Folder,
         Text::Settings | Text::Direction | Text::SetUpPanel | Text::Filter => Icon::Sliders,
-        Text::Lock | Text::IntoVault | Text::Seal | Text::CloseThem => Icon::Lock,
-        Text::Unseal => Icon::Unlock,
+        Text::Lock | Text::Seal | Text::CloseThem => Icon::Lock,
+        Text::Unseal | Text::Restore => Icon::Unlock,
         Text::LockAndPower | Text::TurnOff => Icon::Power,
         Text::Wireless | Text::ChooseNetwork | Text::Tools => Icon::Wifi,
         Text::Language | Text::Sort | Text::ByName | Text::Everything => Icon::List,

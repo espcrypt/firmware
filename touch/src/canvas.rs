@@ -94,6 +94,7 @@ tones! {
 
 impl Color {
     /// `part` of 15 of this colour over another one.
+    #[inline(always)]
     pub fn over(self, under: Color, part: u32) -> Color {
         let mix = |shift: u32, mask: u32| {
             let (a, b) = (u32::from(self.0) >> shift & mask, u32::from(under.0) >> shift & mask);
@@ -123,6 +124,7 @@ impl Strip<'_> {
         self.points.len() as i32 / self.width
     }
 
+    #[inline(always)]
     fn blend(&mut self, x: i32, y: i32, color: Color, part: u32) {
         if part > 0 && x >= 0 && x < self.width {
             let point = &mut self.points[((y - self.top) * self.width + x) as usize];
@@ -174,7 +176,9 @@ impl Canvas for Strip<'_> {
     }
 
     fn text(&mut self, x: i32, y: i32, font: &Font, color: Color, text: &str) {
-        if y >= self.top + self.rows() {
+        // An icon can be higher than a line of its font.
+        let above = text.len() > 4 && y + font.line() <= self.top;
+        if above || y >= self.top + self.rows() {
             return;
         }
         let mut left = x;

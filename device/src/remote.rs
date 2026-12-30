@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use embedded_io_async::{Read, Write};
-use espcrypt_protocol::{AsyncLineHandler, VaultSession};
+use espcrypt_protocol::{AsyncLineHandler, SessionError, VaultSession};
 use zeroize::Zeroize;
 
 use crate::commands::{SharedDeviceCommands, SharedDeviceHandler, lock_shared};
@@ -53,6 +53,12 @@ fn error_vec(reason: &'static str) -> Result<Vec<u8>, ()> {
     VaultSession::error_line(reason).map_err(|_| ())
 }
 
+/// Instead of an answer that there is no memory for, to the same question.
+fn no_room(answer: &[u8]) -> Vec<u8> {
+    let id = answer.iter().position(|byte| *byte == b',').unwrap_or(0);
+    [&answer[..id], br#","ok":false,"error":"not enough free memory; try again","result":null}"#].concat()
+}
+
 impl SessionHandler {
     /// One request, answered with a reply on the heap.
     async fn handle_line(&mut self, request: &[u8]) -> Result<Vec<u8>, ()> {
@@ -95,8 +101,16 @@ impl SessionHandler {
                 crate::harden::remote_request_finished();
                 plain.zeroize();
                 let Ok(mut response) = response;
-                let sealed = session.encrypt(&response);
-                response.as_mut_slice().fill(0);
+                let mut sealed = session.encrypt(&mut response);
+                if matches!(sealed, Err(SessionError::Memory)) {
+                    // The computer hears it, and asks again.
+                    let mut short = no_room(&response);
+                    response.as_mut_slice().fill(0);
+                    drop(response);
+                    sealed = session.encrypt(&mut short);
+                } else {
+                    response.as_mut_slice().fill(0);
+                }
                 let sealed = sealed.map_err(|_| ())?;
                 self.phase = Phase::Ready(session);
                 Ok(sealed)
@@ -169,6 +183,8 @@ pub async fn serve<R: Read, W: Write>(
                 b'\n' => {
                     let reply = Box::pin(handler.handle_line(&request)).await;
                     request.zeroize();
+                    // A long one does not keep its memory.
+                    request.shrink_to(HELLO_CAP);
                     reply
                 }
                 _ if request.len() >= if handler.ready() { REQUEST_CAP } else { HELLO_CAP } => {

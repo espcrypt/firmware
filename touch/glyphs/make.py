@@ -67,6 +67,9 @@ def steps(ink):
 
 
 QUESTIONS = 17
+# Most of the text and the icons are in these. They are not packed: unpacking
+# takes much longer than drawing, and somebody notices that on every page.
+PLAIN = {"small.bin", "body.bin", "title.bin", "icons.bin"}
 found = []
 
 
@@ -78,7 +81,7 @@ def write():
     """Line height and number of glyphs; then for each its code, place, size,
     how far the next one is and where its points start; then the points, that
     are packed with an arithmetic coder. How likely an answer is no, of 256,
-    is in odds.bin, the same for all."""
+    is in odds.bin, the same for all. Those of PLAIN have two points in a byte."""
     count = [[1, 1] for _ in range(64 * QUESTIONS)]
     for _, _, glyphs in found:
         for *_, rows in glyphs:
@@ -91,11 +94,16 @@ def write():
         table, points = bytearray(), bytearray()
         for code, advance, (x, y, w, h), rows in glyphs:
             table += struct.pack("<HBBBBBxH", code, x, y, w, h, advance, len(points))
-            points += packed(rows, odds)
-        # The last one is read a little further than it is.
-        points += bytes(4)
+            points += plain(rows) if name in PLAIN else packed(rows, odds)
+        if name not in PLAIN:
+            # The last one is read a little further than it is.
+            points += bytes(4)
         assert len(points) < 1 << 16
-        (HERE / name).write_bytes(struct.pack("<BxH", line, len(glyphs)) + table + points)
+        (HERE / name).write_bytes(struct.pack("<BBH", line, name in PLAIN, len(glyphs)) + table + points)
+
+
+def plain(rows):
+    return b"".join(bytes(a << 4 | b for a, b in zip(row[::2], [*row[1::2], 0])) for row in rows)
 
 
 def packed(rows, odds):
