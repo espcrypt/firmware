@@ -10,6 +10,8 @@ use crate::{
     kit::*,
     pages::{self, *},
     pen::{CROSSES, Calibration, Pen, Raw},
+    scan::Scan,
+    spectrum::Spectrum,
     text::{Text, say},
     time,
 };
@@ -26,6 +28,8 @@ const QUESTION_WAIT: u32 = 6;
 pub const SHOWN: u32 = 20 * TICKS;
 /// Minutes. A locked board has nothing to stay on for.
 const LOCKED_OFF: u16 = 2;
+/// Seconds. The screen stays on for so long during the signal scan.
+const WALK: u16 = 300;
 /// How far a finger moves before it scrolls: on a row, and on a button, where
 /// it more often only rolls.
 const DRAG: i32 = 8;
@@ -763,6 +767,18 @@ impl Ui {
             Some(Page::Tools(page)) if self.idle.is_multiple_of(if page.open.is_empty() { TICKS } else { TICKS / 2 }) && self.message.is_none() => {
                 self.relisten(board);
             }
+            Some(Page::Scan(page)) => {
+                self.changed |= page.tick();
+                if self.idle.is_multiple_of(TICKS / 5) && self.message.is_none() {
+                    self.rescan(board);
+                }
+            }
+            Some(Page::Spectrum(page)) => {
+                self.changed |= page.tick();
+                if self.idle.is_multiple_of(TICKS / 5) && self.message.is_none() {
+                    self.sweep(board);
+                }
+            }
             _ => {}
         }
     }
@@ -803,7 +819,11 @@ impl Ui {
         }
         let passed = |ticks: u32, time: u16, unit: u32| time > 0 && ticks >= u32::from(time) * unit * TICKS;
         let open = self.status.lock == Lock::Open;
-        let off = if open { self.settings.off_after } else { self.settings.off_after.min(LOCKED_OFF) };
+        // Somebody walks around with it and only looks.
+        let scans = matches!(self.pages.last(), Some(Page::Scan(_) | Page::Spectrum(_)));
+        let dark = self.settings.dark_after;
+        let dark = if scans && dark > 0 { dark.max(WALK) } else { dark };
+        let off = if open || scans { self.settings.off_after } else { self.settings.off_after.min(LOCKED_OFF) };
         // On the cable it stays on, so that a computer finds it.
         if passed(self.idle.min(self.loose), off, 60) && !self.status.talking && self.status.battery.is_some() {
             return board.turn_off();
@@ -812,7 +832,7 @@ impl Ui {
         if open && passed(self.unused, lock, 60) && self.work.is_none() {
             self.run(Job::Lock(Why::Quiet(lock)), None, After::Stay, board);
         }
-        if !self.dark && !self.setting_up() && passed(self.idle, self.settings.dark_after, 1) {
+        if !self.dark && !self.setting_up() && passed(self.idle, dark, 1) {
             self.dark = true;
             self.changed = true;
             while self.pages.last().is_some_and(Page::private) {
@@ -963,6 +983,8 @@ impl Ui {
                 _ => {}
             },
             Page::Tools(_) => self.tools_act(act, board),
+            Page::Scan(_) => self.scan_act(act, board),
+            Page::Spectrum(_) => self.spectrum_act(act, board),
             Page::Menu(_) => {
                 if let Act::Say(text) = act {
                     self.menu_act(text, board);
@@ -1223,6 +1245,7 @@ impl Ui {
                 self.load_list(board);
             }
             Some(Page::Tools(page)) if !page.open.is_empty() => _ = page.open.pop(),
+            Some(Page::Scan(page)) if page.inside() => page.back(),
             Some(Page::Card(card)) if card.chosen.is_some() => card.chosen = None,
             Some(Page::Card(card)) if !card.find.is_empty() => {
                 card.open(card.folder.clone());
@@ -1626,6 +1649,8 @@ impl Ui {
             Some(Page::Wireless(..)) => self.load(Job::Known, board),
             Some(Page::Firmware(_)) => self.load(Job::FirmwareFiles, board),
             Some(Page::Tools(_)) => self.relisten(board),
+            Some(Page::Scan(_)) => self.rescan(board),
+            Some(Page::Spectrum(_)) => self.sweep(board),
             _ => {}
         }
     }
@@ -1877,15 +1902,73 @@ impl Ui {
             Act::Say(Text::Wifi) => Band::Wifi,
             Act::Say(Text::Bluetooth) => Band::Bluetooth,
             Act::Say(Text::Mesh) => Band::Mesh,
+            Act::Say(Text::SignalScan) => {
+                match Scan::new(page.network()) {
+                    Some(scan) => self.open_page(Page::Scan(scan)),
+                    None => self.tell(Text::NoMemory),
+                }
+                return self.rescan(board);
+            }
+            Act::Say(Text::Spectrum) => {
+                match Spectrum::new(page.band, page.part()) {
+                    Some(spectrum) => self.open_page(Page::Spectrum(spectrum)),
+                    None => self.tell(Text::NoMemory),
+                }
+                return self.sweep(board);
+            }
             Act::Say(text) => return self.menu_act(text, board),
             Act::Pick(i) => return page.pick(i),
-            Act::More(_) => return page.open.push((pages::CHANNELS, Place::default())),
             _ => return,
         };
         if page.band != band {
             *page = Tools::new(band);
-            self.run(Job::Listen(band, pages::CHANNELS), None, After::Stay, board);
+            self.run(Job::Listen(band, [0; 6]), None, After::Stay, board);
         }
+    }
+
+    /// Asks what the signal scan measured. It first wants to know which
+    /// networks the board goes to, and that is only told while the vault is
+    /// open.
+    fn rescan(&mut self, board: &mut dyn Board) {
+        if self.work.is_some() || self.next.is_some() {
+            return;
+        }
+        if let Some(Page::Scan(page)) = self.pages.last_mut() {
+            let job = if self.status.lock == Lock::Open && page.asks() { Job::Known } else { Job::Scan(page.watch()) };
+            self.load(job, board);
+        }
+    }
+
+    /// Asks what was on the air for the spectrogram.
+    fn sweep(&mut self, board: &mut dyn Board) {
+        if self.work.is_some() || self.next.is_some() {
+            return;
+        }
+        if let Some(Page::Spectrum(page)) = self.pages.last() {
+            let job = page.job();
+            self.load(job, board);
+        }
+    }
+
+    fn spectrum_act(&mut self, act: Act, board: &mut dyn Board) {
+        if act == Act::Say(Text::Wireless) {
+            return self.menu_act(Text::Wireless, board);
+        }
+        if let Some(Page::Spectrum(page)) = self.pages.last_mut() {
+            page.act(act);
+        }
+        self.sweep(board);
+    }
+
+    fn scan_act(&mut self, act: Act, board: &mut dyn Board) {
+        if act == Act::Say(Text::Wireless) {
+            return self.menu_act(Text::Wireless, board);
+        }
+        if let Some(Page::Scan(page)) = self.pages.last_mut() {
+            page.act(act);
+        }
+        // What is on the screen now needs something else of the radio.
+        self.rescan(board);
     }
 
     fn screen_act(&mut self, act: Act, board: &mut dyn Board) {
@@ -2006,13 +2089,16 @@ impl Ui {
             (Some(Page::Reading(_, shown, _)), Reply::Text(text)) => *shown = Some(text),
             (Some(Page::Secret(shown)), Reply::Text(text)) => (shown.text, shown.age) = (Some(text), 0),
             // One that was asked before the switch to the other band is of no use.
-            (Some(Page::Tools(page)), Reply::Heard { band, devices, attacks, busy, listening }) if band == page.band => {
-                (page.devices, page.attacks, page.busy, page.listening) = (Some(devices), attacks, busy, listening);
+            (Some(Page::Tools(page)), Reply::Heard { band, devices, attacks, listening }) if band == page.band => {
+                (page.devices, page.attacks, page.listening) = (Some(devices), attacks, listening);
                 let (count, fit) = (page.count(), page.fit(wide));
                 if let Some(place) = self.pages.last_mut().and_then(Page::place) {
                     place.all(count, fit);
                 }
             }
+            (Some(Page::Scan(page)), Reply::Signal(signal)) => page.hear(signal, wide),
+            (Some(Page::Spectrum(page)), Reply::Slice(slice)) => page.hear(slice),
+            (Some(Page::Scan(page)), Reply::Known { first, spare }) => page.known([first, spare]),
             (Some(Page::Remotes(page)), Reply::Remotes { mut rows, able, heard }) => {
                 let find = page.find.to_lowercase();
                 rows.retain(|row| [&row.name, &row.at, &row.computer].iter().any(|text| text.to_lowercase().contains(&find)));

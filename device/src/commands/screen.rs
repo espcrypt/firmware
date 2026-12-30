@@ -1089,6 +1089,16 @@ pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
             crate::wifi::SNIFF.signal(());
             reply
         }
+        Job::Scan(watch) => {
+            let reply = crate::sniff::scan(watch);
+            crate::wifi::SNIFF.signal(());
+            reply
+        }
+        Job::Spectrum(band, part) => {
+            let reply = crate::sniff::spectrum(band, part);
+            crate::wifi::SNIFF.signal(());
+            reply
+        }
         Job::Hush => {
             crate::sniff::end();
             Reply::Done

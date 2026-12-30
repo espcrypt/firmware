@@ -1,6 +1,6 @@
 //! What the pages look like.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use crate::{
     board::*,
@@ -10,6 +10,8 @@ use crate::{
     keys::Typing,
     kit::*,
     pen::{CROSSES, Raw},
+    scan::Scan,
+    spectrum::Spectrum,
     text::{Text, say},
     time,
     ui::{Goal, SHOWN, Ui, problem_text},
@@ -55,6 +57,10 @@ pub enum Page {
     Remote(Remote, Vec<Spot>),
     /// The listening tools: what is in the air around the board.
     Tools(Tools),
+    /// Why the Wi-Fi is bad, over that.
+    Scan(Box<Scan>),
+    /// What is on the air over time, over that as well.
+    Spectrum(Box<Spectrum>),
     NewVault(NewVault),
     Card(CardPage),
     /// Something on the card.
@@ -264,17 +270,12 @@ pub struct Tools {
     pub band: Band,
     pub devices: Option<Vec<Device>>,
     pub attacks: u32,
-    pub busy: [u16; 13],
     /// False when wireless is on and the radio cannot listen.
     pub listening: bool,
     pub place: Place,
     /// What somebody looks at, and on top of that a device of that network.
-    /// `CHANNELS` is how busy they are.
     pub open: Vec<([u8; 6], Place)>,
 }
-
-/// No device has this address.
-pub const CHANNELS: [u8; 6] = [0; 6];
 
 /// What is on a row of the listening tools.
 enum Air {
@@ -536,6 +537,7 @@ impl Page {
             | Page::Actions(Actions { place, .. })
             | Page::Item(ItemPage { place, .. }) => place.total,
             Page::Tools(tools) => return tools.fit(wide),
+            Page::Scan(scan) => return scan.fit(wide),
             Page::Home(_) => return fit(wide) + usize::from(!wide),
             _ => usize::MAX,
         };
@@ -559,6 +561,7 @@ impl Page {
             | Page::Actions(Actions { place, .. })
             | Page::Remotes(Remotes { place, .. }) => Some(place),
             Page::Tools(tools) => Some(tools.open.last_mut().map_or(&mut tools.place, |(_, place)| place)),
+            Page::Scan(scan) => Some(&mut scan.place),
             Page::Item(ItemPage { place, open: Some(Reply::Login(_)), .. }) => Some(place),
             _ => None,
         }
@@ -663,6 +666,8 @@ impl Page {
             Page::Sure(sure) => sure.view(v, ui),
             Page::Remotes(page) => page.view(v),
             Page::Tools(page) => page.view(v, ui),
+            Page::Scan(page) => page.view(v, &ui.status),
+            Page::Spectrum(page) => page.view(v, &ui.status),
             Page::Remote(remote, able) => remote_page(v, remote, able),
             Page::NewVault(new) => new.view(v),
             Page::Card(page) => page.view(v),
@@ -906,7 +911,7 @@ impl Remotes {
     }
 }
 
-fn address(mac: &[u8; 6]) -> String {
+pub fn address(mac: &[u8; 6]) -> String {
     let [a, b, c, d, e, f] = mac;
     format!("{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X}")
 }
@@ -918,7 +923,7 @@ impl Device {
     }
 
     /// What to call it.
-    fn title(&self, language: Language) -> String {
+    pub fn title(&self, language: Language) -> String {
         match self.own_name() {
             "" if self.network => say(language, Text::HiddenName).into(),
             "" if self.label.is_empty() => {
@@ -930,7 +935,7 @@ impl Device {
     }
 
     /// What it is, or else who made it; or how a network is closed.
-    fn sort(&self, language: Language) -> &'static str {
+    pub fn sort(&self, language: Language) -> &'static str {
         self.kind.map_or(self.label, |kind| say(language, kind))
     }
 
@@ -939,7 +944,7 @@ impl Device {
         (i32::from(self.rssi) + 90).clamp(0, 60)
     }
 
-    fn level(&self) -> String {
+    pub fn level(&self) -> String {
         if self.rssi == FAR { "–".into() } else { format!("{} dBm", self.rssi) }
     }
 
@@ -955,7 +960,7 @@ fn both(first: String, second: &str) -> String {
 
 impl Tools {
     pub fn new(band: Band) -> Self {
-        Self { band, devices: None, attacks: 0, busy: [0; 13], listening: true, place: Place::default(), open: Vec::new() }
+        Self { band, devices: None, attacks: 0, listening: true, place: Place::default(), open: Vec::new() }
     }
 
     fn at(&self, mac: [u8; 6]) -> Option<&Device> {
@@ -964,7 +969,23 @@ impl Tools {
 
     /// What somebody looks at, or zeros.
     pub fn look(&self) -> [u8; 6] {
-        self.open.last().map_or(CHANNELS, |(mac, _)| *mac)
+        self.open.last().map_or([0; 6], |(mac, _)| *mac)
+    }
+
+    /// The network that is open, for the signal scan.
+    pub fn network(&self) -> Option<Point> {
+        let d = self.at(self.look()).filter(|d| d.network)?;
+        let ago = (d.last * 10).min(255) as u8;
+        Some(Point { mac: d.mac, name: d.name, channel: d.channel, side: d.side, rssi: d.rssi, ago, clients: 0 })
+    }
+
+    /// Which part of the air what is open is on, for the spectrogram.
+    pub fn part(&self) -> Focus {
+        match self.at(self.look()) {
+            Some(d) if self.band == Band::Bluetooth => Focus::Device(d.mac),
+            Some(d) if (1..=13).contains(&d.channel) => Focus::Channel(d.channel),
+            _ => Focus::All,
+        }
     }
 
     /// The rows of the page that is open now.
@@ -1037,9 +1058,6 @@ impl Tools {
 
     fn view(&self, v: &mut View, ui: &Ui) {
         let look = self.open.last().map(|(mac, _)| *mac);
-        if look == Some(CHANNELS) {
-            return self.channels(v);
-        }
         let place = self.open.last().map_or(&self.place, |(_, place)| place);
         let (rows, fit, high) = (self.rows(), self.fit(v.wide()), v.row_high());
         let mut y = HEAD;
@@ -1091,15 +1109,9 @@ impl Tools {
         if rows.is_empty() {
             v.center(y + 40, &BODY, MUTE, v.say(if self.devices.is_none() { Text::Listening } else { Text::NoDevices }));
         }
-        if look.is_none() && self.band == Band::Wifi {
-            let at = v.tool(0);
-            let down = v.touch(at, Act::More(0));
-            v.edged(at, 8, if down { PRESSED } else { RAISED }, LINE);
-            for (i, tall) in [8, 16, 5, 12].into_iter().enumerate() {
-                v.fill(rect(at.x + 10 + 5 * i as i32, at.y + 27 - tall, 3, tall), INK);
-            }
-        }
-        v.arrows(TOOL, place.scroll(fit));
+        let more = [(Text::SignalScan, Look::Plain), (Text::Spectrum, Look::Plain)];
+        let scans = self.band == Band::Wifi && (look.is_none() || self.network().is_some());
+        v.tools(&more[usize::from(!scans)..], place.scroll(fit));
     }
 
     fn row(&self, v: &mut View, place: usize, i: u16, d: &Device) {
@@ -1122,19 +1134,6 @@ impl Tools {
         let (strong, weak) = (d.strength() >= 30, d.strength() < 15);
         let row = Row { icon: Some(icon), dim: weak, title: &title, detail: &detail, value: &d.level(), below: &below, lit: strong, ..Row::default() };
         v.row(place, Act::Pick(i), Row { danger: d.attacks >= ATTACK, ..row });
-    }
-
-    /// How busy every channel is.
-    fn channels(&self, v: &mut View) {
-        v.head(v.say(Text::ChannelUse), None);
-        let (wide, foot) = ((v.w - 2 * EDGE) / 13, v.h - 32);
-        let most = self.busy.iter().copied().max().unwrap_or(0).max(20);
-        for (i, busy) in (1..).zip(self.busy) {
-            let x = EDGE + (i - 1) * wide;
-            let tall = (foot - HEAD - 10) * i32::from(busy) / i32::from(most);
-            v.fill(rect(x + 2, foot - tall, wide - 4, tall + 1), ACCENT);
-            v.middle(rect(x, foot + 4, wide, 16), &SMALL, TEXT, &format!("{i}"));
-        }
     }
 
     /// The choice at the top takes the place of a row, and so does the warning

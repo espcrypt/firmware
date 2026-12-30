@@ -32,6 +32,7 @@ use esp_wifi_sys::include::{
     esp_wifi_set_promiscuous_rx_cb,
     wifi_promiscuous_pkt_t,
     wifi_promiscuous_pkt_type_t,
+    wifi_promiscuous_pkt_type_t_WIFI_PKT_MISC,
 };
 use num_derive::FromPrimitive;
 #[doc(hidden)]
@@ -2020,7 +2021,10 @@ impl PromiscuousPkt<'_> {
         frame_type: wifi_promiscuous_pkt_type_t,
     ) -> Self {
         let rx_cntl = unsafe { RxControlInfo::from_raw(&(*buf).rx_ctrl) };
-        let len = rx_cntl.sig_len as usize;
+        // espcrypt: of a frame that the radio cannot read the driver gives
+        // nothing but this, so there is no data behind it.
+        let whole = frame_type != wifi_promiscuous_pkt_type_t_WIFI_PKT_MISC;
+        let len = if whole { rx_cntl.sig_len as usize } else { 0 };
         PromiscuousPkt {
             rx_cntl,
             frame_type,

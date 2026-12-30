@@ -157,6 +157,8 @@ mod ble;
 #[cfg(feature = "chip-esp32")]
 mod air;
 #[cfg(feature = "chip-esp32")]
+mod airtime;
+#[cfg(feature = "chip-esp32")]
 mod scan;
 #[cfg(feature = "chip-esp32")]
 mod sniff;

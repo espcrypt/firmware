@@ -16,8 +16,11 @@ mod kit;
 mod pages;
 pub mod pen;
 pub mod photo;
+mod scan;
+mod spectrum;
 pub mod text;
 mod time;
 mod ui;
+pub mod verdict;
 
 pub use ui::{TICKS, Ui};

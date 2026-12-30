@@ -7,9 +7,11 @@
 use alloc::vec::Vec;
 
 use espcrypt_touch::{
-    board::{Band, Device, FAR, Name},
+    board::{Band, Channel, Device, FAR, Name, Focus, Point, STEPS, Signal, Slice, WEAKEST, Watch},
     text::Text,
 };
+
+use crate::airtime::{Meter, Sign};
 
 /// So many of both are kept.
 const NETWORKS: usize = 32;
@@ -24,6 +26,14 @@ const ORDER: u32 = 4_000;
 const STRONGER: i32 = 5;
 /// Frames of an attack come faster after each other than this.
 const APART: u32 = 10_000;
+/// A strength that is older than this says nothing of now.
+const OLD: u32 = 500;
+/// An access point that is watched can be on another channel by now when it is
+/// silent for this long.
+const LOST: u32 = 4_000;
+/// In microseconds: an answer to somebody who asks for the channel comes
+/// sooner than this, also a slow one.
+const ANSWER: u32 = 330;
 
 pub struct Air {
     pub band: Band,
@@ -33,17 +43,54 @@ pub struct Air {
     pub attacks: u32,
     attacked: u32,
     sorted: u32,
-    /// Frames on every channel, each time that it was listened to.
-    pub busy: [u16; 13],
-    /// Of the channel that it listens to now.
-    pub frames: u16,
+    /// What was measured on every channel, and when.
+    channels: [(Channel, u32); 13],
+    /// The channel that the radio is on, and how busy that is.
+    here: u8,
+    meter: Meter,
+    /// For the signal scan, or else for the lists.
+    watch: Option<Watch>,
     /// Somebody looks at this one.
-    pub look: [u8; 6],
+    look: [u8; 6],
+    /// The sum of how strong that was in the signal scan, and how many times.
+    levels: (i32, i32),
+    /// How many times the radio went on, and the last channel of its round.
+    step: u8,
+    round: u8,
+    /// For the spectrogram.
+    part: Option<Focus>,
+    /// For how many microseconds something was on the air at every strength,
+    /// or only in the first of them, on the channel where the radio is now.
+    times: [u32; STEPS],
+    /// The same of every channel the last time, of 1000.
+    shares: [u16; STEPS],
+    /// When it began to count.
+    since: u32,
 }
+
+const NOTHING: (Channel, u32) = (Channel { noise: None, busy: 0, own: 0, turn: 0, ago: 0 }, 0);
 
 impl Air {
     pub const fn new() -> Self {
-        Self { band: Band::Wifi, seen: Vec::new(), attacks: 0, attacked: 0, sorted: 0, busy: [0; 13], frames: 0, look: [0; 6] }
+        Self {
+            band: Band::Wifi,
+            seen: Vec::new(),
+            attacks: 0,
+            attacked: 0,
+            sorted: 0,
+            channels: [NOTHING; 13],
+            here: 0,
+            meter: Meter::new(),
+            watch: None,
+            look: [0; 6],
+            levels: (0, 0),
+            step: 0,
+            round: 0,
+            part: None,
+            times: [0; STEPS],
+            shares: [0; STEPS],
+            since: 0,
+        }
     }
 
     /// Forgets all. False when there is no memory for the list.
@@ -52,14 +99,118 @@ impl Air {
         self.seen.try_reserve_exact(NETWORKS + DEVICES).is_ok()
     }
 
-    /// The channel of what somebody looks at.
-    pub fn near(&self) -> Option<u8> {
-        self.seen.iter().find(|d| d.mac == self.look).map(|d| d.channel)
+    /// What somebody looks at now.
+    pub fn look_at(&mut self, watch: Option<Watch>, look: [u8; 6]) {
+        if (self.watch, self.look) != (watch, look) {
+            (self.watch, self.look, self.levels, self.step) = (watch, look, (0, 0), 0);
+        }
+    }
+
+    /// Which part of the air the spectrogram is of now, when there is one.
+    pub fn look_into(&mut self, now: u32, part: Option<Focus>) {
+        if self.part != part {
+            (self.part, self.times, self.shares, self.since) = (part, [0; STEPS], [0; STEPS], now);
+        }
+    }
+
+    /// The radio goes from one channel to another for the spectrogram.
+    pub fn sweeps(&self) -> bool {
+        self.part == Some(Focus::All) && self.band != Band::Bluetooth
+    }
+
+    /// Something was on the air for so many microseconds.
+    fn count(&mut self, rssi: i8, lasts: u32) {
+        if self.part.is_some() {
+            let step = (i32::from(rssi) - i32::from(WEAKEST)).max(0) as usize / 5;
+            let time = &mut self.times[if self.sweeps() { 0 } else { step.min(STEPS - 1) }];
+            *time = time.saturating_add(lasts);
+        }
+    }
+
+    /// What was heard for the spectrogram, which begins to count again then.
+    pub fn slice(&mut self, now: u32, listening: bool) -> Option<Slice> {
+        /// What is silent for longer is not there now.
+        const HERE: u32 = 8_000;
+        self.tidy(now);
+        let (part, band) = (self.part?, self.band);
+        let there = |d: &&Device| match part {
+            Focus::Channel(channel) => d.channel == channel && now.wrapping_sub(d.last) < HERE,
+            _ => band == Band::Bluetooth,
+        };
+        let mut devices = Vec::new();
+        devices.try_reserve_exact(self.seen.iter().filter(there).count()).ok()?;
+        let ago = |then: u32| now.wrapping_sub(then) / 1000;
+        devices.extend(self.seen.iter().filter(there).map(|d| Device { first: ago(d.first), last: ago(d.last), ..*d }));
+        if !self.sweeps() {
+            // Just after it began one thing would seem to be all there is.
+            let passed = now.wrapping_sub(self.since).max(100).saturating_mul(1000);
+            self.shares = core::mem::replace(&mut self.times, [0; STEPS]).map(|time| share(time, passed));
+            self.since = now;
+        }
+        let channel = match part {
+            Focus::Channel(channel) => self.channels.get(usize::from(channel).wrapping_sub(1)),
+            _ => None,
+        };
+        let channel = channel.map(|(channel, at)| Channel { ago: (now.wrapping_sub(*at) / 100).min(255) as u8, ..*channel });
+        Some(Slice { band, part, now, listening, shares: self.shares, channel: channel.unwrap_or_default(), devices })
+    }
+
+    /// Where the radio goes now.
+    pub fn next(&mut self, now: u32) -> u8 {
+        self.step = self.step.wrapping_add(1);
+        let step = usize::from(self.step);
+        let known = |d: &&Device| (1..=13).contains(&d.channel);
+        let look = self.seen.iter().find(|d| d.mac == self.look).filter(known);
+        let to = match (self.watch, look) {
+            (Some(Watch::One(channel)), _) => Some(channel).filter(|channel| (1..=13).contains(channel)),
+            // One in the lists gets half of the time.
+            (None, Some(d)) if step % 2 == 0 => Some(d.channel),
+            (Some(Watch::Point(_) | Watch::Compare(_)), Some(d)) if now.wrapping_sub(d.at) > LOST && step % 2 == 0 => None,
+            (Some(Watch::Point(_)), Some(d)) if step % 8 == 0 => {
+                let same = |other: &&Device| other.network && other.channel != d.channel && other.name.text() == d.name.text();
+                let others = || self.seen.iter().filter(|_| !d.name.text().is_empty()).filter(same).filter(known);
+                let other = others().nth(step / 8 % others().count().max(1));
+                Some(other.unwrap_or(d).channel)
+            }
+            // The others are only heard now and then, to know who is there.
+            (Some(Watch::Compare(_)), Some(_)) if step % 2 == 0 => [Some(1), Some(6), Some(11), None][step / 2 % 4],
+            (Some(Watch::Point(_) | Watch::Compare(_)), Some(d)) => Some(d.channel),
+            _ => None,
+        };
+        to.unwrap_or_else(|| {
+            self.round = self.round % 13 + 1;
+            self.round
+        })
+    }
+
+    /// The radio is on this channel from now on.
+    pub fn come(&mut self, channel: u8) {
+        (self.here, self.meter) = (channel, Meter::new());
+    }
+
+    /// It was there for so many microseconds, and this is the noise.
+    pub fn leave(&mut self, now: u32, passed: u32, noise: Option<i8>) {
+        if let Some((channel, at)) = self.channels.get_mut(usize::from(self.here).wrapping_sub(1)) {
+            let turn = channel.turn.checked_add(1).unwrap_or(1);
+            let (busy, own) = self.meter.share(passed);
+            (*channel, *at) = (Channel { noise, busy, own, turn, ago: 0 }, now);
+        }
+        if self.sweeps() {
+            let time = core::mem::take(&mut self.times[0]);
+            if let Some(at) = self.shares.get_mut(usize::from(self.here).wrapping_sub(1)) {
+                *at = share(time, passed);
+            }
+        }
     }
 
     /// Finds one or adds it. `None` when all the places are of others that
-    /// were just heard.
+    /// were just heard. `FAR` is a strength that is not known.
     fn note(&mut self, now: u32, mac: [u8; 6], network: bool, rssi: i8) -> Option<&mut Device> {
+        if network {
+            // One that was taken for a device needs a place among these. Else
+            // it counts for neither, and the list can grow without an end.
+            self.seen.retain(|d| d.mac != mac || d.network);
+        }
         let mut at = self.seen.iter().position(|d| d.mac == mac);
         if at.is_none() {
             let like = |d: &&Device| d.network == network;
@@ -74,7 +225,9 @@ impl Air {
                 mesh: false,
                 random: mac[0] & 2 > 0,
                 channel: 0,
+                side: 0,
                 rssi,
+                at: now,
                 name: Name::default(),
                 of: [0; 6],
                 label: "",
@@ -88,12 +241,11 @@ impl Air {
         }
         let d = self.seen.get_mut(at?)?;
         d.last = now;
-        d.network |= network;
-        if d.rssi == FAR {
-            d.rssi = rssi;
-        } else if rssi != FAR {
-            // One odd frame hardly moves it.
-            d.rssi = ((i32::from(d.rssi) * 3 + i32::from(rssi)) / 4) as i8;
+        if rssi != FAR {
+            // One odd frame hardly moves it, but somebody can walk around.
+            let old = d.rssi == FAR || now.wrapping_sub(d.at) > OLD;
+            d.rssi = if old { rssi } else { ((i32::from(d.rssi) * 3 + i32::from(rssi)) / 4) as i8 };
+            d.at = now;
         }
         Some(d)
     }
@@ -115,8 +267,8 @@ impl Air {
         at
     }
 
-    /// What is there now, or `None` without the memory to tell it.
-    pub fn rows(&mut self, now: u32) -> Option<Vec<Device>> {
+    /// Forgets what is gone, and puts the rest in order now and then.
+    fn tidy(&mut self, now: u32) {
         let look = self.look;
         self.seen.retain(|d| now.wrapping_sub(d.last) < GONE || d.mac == look);
         if now.wrapping_sub(self.sorted) > ORDER {
@@ -125,6 +277,11 @@ impl Air {
                 self.settle(at);
             }
         }
+    }
+
+    /// What is there now, or `None` without the memory to tell it.
+    pub fn rows(&mut self, now: u32) -> Option<Vec<Device>> {
+        self.tidy(now);
         let mut rows = Vec::new();
         rows.try_reserve_exact(self.seen.len()).ok()?;
         let ago = |then: u32| now.wrapping_sub(then) / 1000;
@@ -132,17 +289,56 @@ impl Air {
         Some(rows)
     }
 
-    /// The radio goes on to another channel.
-    pub fn leave(&mut self, channel: u8) {
-        if let Some(busy) = self.busy.get_mut(usize::from(channel).wrapping_sub(1)) {
-            *busy = busy.div_ceil(2) + self.frames.min(9_999) / 2;
-        }
-        self.frames = 0;
+    /// The same for the signal scan.
+    pub fn signal(&mut self, now: u32, listening: bool) -> Option<Signal> {
+        self.tidy(now);
+        let ago = |then: u32| (now.wrapping_sub(then) / 100).min(255) as u8;
+        let networks = || self.seen.iter().filter(|d| d.network);
+        let mut points = Vec::new();
+        points.try_reserve_exact(networks().count()).ok()?;
+        points.extend(networks().map(|d| Point {
+            mac: d.mac,
+            name: d.name,
+            channel: d.channel,
+            side: d.side,
+            rssi: d.rssi,
+            ago: if d.rssi == FAR { 255 } else { ago(d.at) },
+            clients: self.seen.iter().filter(|of| !of.network && of.of == d.mac).count() as u8,
+        }));
+        let (sum, count) = core::mem::take(&mut self.levels);
+        let level = if count > 0 { (sum / count) as i8 } else { FAR };
+        let channels = self.channels.map(|(channel, at)| Channel { ago: ago(at), ..channel });
+        Some(Signal { watch: self.watch.unwrap_or(Watch::All), now, listening, channels, points, level })
     }
 
-    /// A frame of Wi-Fi, without the four bytes at its end.
-    pub fn frame(&mut self, now: u32, channel: u8, rssi: i8, body: &[u8]) {
-        self.frames = self.frames.saturating_add(1);
+    /// A frame of Wi-Fi, without the four bytes at its end. Nothing is in it
+    /// when the radio only saw that it went by.
+    pub fn frame(&mut self, now: u32, sign: &Sign, body: &[u8]) {
+        let Sign { channel, rssi, .. } = *sign;
+        let (before, lasts) = sign.lasts();
+        if channel == self.here {
+            if self.band != Band::Mesh {
+                self.count(rssi, before + lasts);
+            }
+            // The highest bit is for a number that is not a time.
+            let takes = match body {
+                [_, _, low, high @ ..0x80, ..] => u16::from_le_bytes([*low, *high]).into(),
+                _ => 0,
+            };
+            let macs = body.get(4..).unwrap_or_default().as_chunks::<6>().0;
+            let macs = &macs[..macs.len().min(3)];
+            // With only one in it, that is for whom it is.
+            let ours = macs.contains(&self.look).then_some(true).or((macs.len() > 1).then_some(false));
+            match body.first() {
+                // It asks for the channel. Without an answer it does not get
+                // that, and the answer says again for how long.
+                Some(0xb4) => self.meter.add(sign, takes.min(ANSWER), ours),
+                _ => self.meter.add(sign, takes, ours),
+            }
+            if body.first() == Some(&0xe4) {
+                self.meter.free();
+            }
+        }
         // For whom it is, who sends it, and mostly the network.
         let Some((&[first, way, _, _, ref head @ ..], body)) = body.split_at_checked(24) else { return };
         let &[to, from, third] = head.as_chunks().0 else { return };
@@ -154,8 +350,13 @@ impl Air {
         let data = sort == 8;
         // Of the maker, as ESP-NOW is, or of a mesh.
         let mesh = !data && sub == 13 && matches!(body, [127 | 13, ..]);
-        if self.band == Band::Mesh && !mesh {
-            return;
+        if self.band == Band::Mesh {
+            if !mesh {
+                return;
+            }
+            if channel == self.here {
+                self.count(rssi, before + lasts);
+            }
         }
         if !data && matches!(sub, 10 | 12) {
             // The sender of these is easily a lie, so only the network counts.
@@ -169,7 +370,17 @@ impl Air {
         let tells = !data && matches!(sub, 5 | 8);
         // To the network, from it, or neither.
         let way = if data { way & 3 } else { 0 };
-        let Some(d) = self.note(now, from, tells || way == 2, rssi) else { return };
+        // The other frames of a network can be sent with less power than a
+        // beacon, and one that is heard from the channel next to its own
+        // sounds weaker than it is.
+        let level = match () {
+            () if tells => own_channel(body).is_none_or(|own| own == channel),
+            () => !self.seen.iter().any(|d| d.mac == from && d.network && d.rssi != FAR),
+        };
+        if tells && level && from == self.look {
+            self.levels = (self.levels.0 + i32::from(rssi), self.levels.1 + 1);
+        }
+        let Some(d) = self.note(now, from, tells || way == 2, if level { rssi } else { FAR }) else { return };
         // A beacon tells the channel of a network itself: it is also heard on
         // those next to its own.
         if !d.network || d.channel == 0 {
@@ -203,7 +414,12 @@ impl Air {
     pub fn advert(&mut self, now: u32, packet: &[u8]) {
         let &[4, 0x3e, _, 2, 1, _, address, a, b, c, d, e, f, long, ref rest @ ..] = packet else { return };
         let Some((data, &[rssi, ..])) = rest.split_at_checked(long.into()) else { return };
-        let Some(d) = self.note(now, [f, e, d, c, b, a], false, (rssi as i8).min(0)) else { return };
+        let (mac, rssi) = ([f, e, d, c, b, a], (rssi as i8).min(0));
+        if !matches!(self.part, Some(Focus::Device(one)) if one != mac) {
+            // Every byte takes 8 microseconds, and there are 16 around it.
+            self.count(rssi, 8 * (16 + u32::from(long)));
+        }
+        let Some(d) = self.note(now, mac, false, rssi) else { return };
         d.random = address & 1 > 0;
         for (sort, data) in parts(data, true) {
             match (sort, data) {
@@ -230,6 +446,11 @@ impl Air {
     }
 }
 
+/// A part of the time, of 1000. What was there at all is never nothing.
+fn share(time: u32, passed: u32) -> u16 {
+    (u64::from(time) * 1000).div_ceil(passed.max(1).into()).min(1000) as u16
+}
+
 fn group(mac: &[u8; 6]) -> bool {
     mac[0] & 1 > 0
 }
@@ -246,11 +467,23 @@ fn parts(mut rest: &[u8], advert: bool) -> impl Iterator<Item = (u8, &[u8])> {
     })
 }
 
+/// The channel that a beacon says it is on.
+fn own_channel(body: &[u8]) -> Option<u8> {
+    parts(body.get(12..)?, false).find_map(|part| match part {
+        (3, &[channel]) | (61, &[channel, ..]) => Some(channel),
+        _ => None,
+    })
+}
+
 /// What a network tells of itself: its name, its channel and how it is closed.
 fn beacon(d: &mut Device, body: &[u8]) {
     let Some((fixed, rest)) = body.split_first_chunk::<12>() else { return };
     let mut keys = 0;
+    d.side = 0;
     for (sort, part) in parts(rest, false) {
+        if let (61, &[_, more, ..]) = (sort, part) {
+            d.side = [0, 1, 0, -1][usize::from(more & 3)];
+        }
         match (sort, part) {
             // One that hides its name can still tell it to a device that asks.
             (0, _) => {

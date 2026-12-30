@@ -195,7 +195,7 @@ impl<'a> View<'a> {
 
     /// Whether something of this place is drawn now. Letters can be a little
     /// higher than their place.
-    fn sees(&self, at: Rect) -> bool {
+    pub fn sees(&self, at: Rect) -> bool {
         const MORE: i32 = 8;
         at.y - MORE < self.lines.end && at.bottom() + MORE > self.lines.start
     }
@@ -238,6 +238,11 @@ impl<'a> View<'a> {
         if let Some(canvas) = &mut self.canvas {
             canvas.round(at, radius, tone.color(self.light));
         }
+    }
+
+    /// `part` of 15 of a tone over another one.
+    pub fn mixed(&self, tone: Tone, under: Tone, part: u32) -> Tone {
+        Tone::Own(tone.color(self.light).over(under.color(self.light), part))
     }
 
     /// With a thin line around it.
@@ -680,20 +685,31 @@ impl<'a> View<'a> {
             // A longer word gets more of it than a short one.
             let language = self.language;
             let need = |text: Text| SMALL.width(say(language, text)) + 12;
-            let left = room - (count - 1) * GAP - words.iter().map(|(text, _)| need(*text)).sum::<i32>();
+            let left = |name: fn(Text) -> Text| room - (count - 1) * GAP - words.iter().map(|(text, _)| need(name(*text))).sum::<i32>();
+            let name: fn(Text) -> Text = if left(|text| text) >= 0 { |text| text } else { brief };
+            let left = left(name);
             let fits = left >= 0;
             let mut x = EDGE;
             for (text, look) in words {
-                let wide = if fits { need(*text) + left / count } else { (room - (count - 1) * GAP) / count };
+                let wide = if fits { need(name(*text)) + left / count } else { (room - (count - 1) * GAP) / count };
                 let at = rect(x, y, wide, 38);
                 x += wide + GAP;
                 if fits {
-                    self.button(at, Act::Say(*text), *look, *text);
+                    self.button(at, Act::Say(*text), *look, name(*text));
                 } else {
                     self.icon_button(at, Act::Say(*text), icon(*text), *look);
                 }
             }
         }
+    }
+}
+
+/// A shorter word for the same.
+fn brief(text: Text) -> Text {
+    match text {
+        Text::SignalScan => Text::ScanShort,
+        Text::Spectrum => Text::SpectrumShort,
+        text => text,
     }
 }
 
@@ -716,7 +732,7 @@ pub fn icon(text: Text) -> Icon {
         Text::Lock | Text::Seal | Text::CloseThem => Icon::Lock,
         Text::Unseal | Text::Restore => Icon::Unlock,
         Text::LockAndPower | Text::TurnOff => Icon::Power,
-        Text::Wireless | Text::ChooseNetwork | Text::Tools => Icon::Wifi,
+        Text::Wireless | Text::ChooseNetwork | Text::Tools | Text::SignalScan => Icon::Wifi,
         Text::Tailnet => Icon::Sync,
         Text::Language | Text::Sort | Text::ByName | Text::Everything => Icon::List,
         Text::Delete | Text::EraseAll | Text::Format | Text::Remove => Icon::Trash,

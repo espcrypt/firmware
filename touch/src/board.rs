@@ -452,6 +452,10 @@ pub enum Job {
     /// Listen to the air, or keep on with it. With the device that somebody
     /// looks at, or zeros.
     Listen(Band, [u8; 6]),
+    /// The same for the signal scan.
+    Scan(Watch),
+    /// The same for the spectrogram, of this part of the air.
+    Spectrum(Band, Focus),
     /// Stop listening.
     Hush,
     Update(Update),
@@ -490,9 +494,11 @@ pub enum Reply {
     Space { free: u32, total: u32 },
     /// What the listening tools heard, in a calm order with the strongest
     /// first; how many frames in a row tried to kick a device off a network;
-    /// how busy every channel of Wi-Fi is; and whether the board listens at
-    /// all, which it only can with wireless off.
-    Heard { band: Band, devices: Vec<Device>, attacks: u32, busy: [u16; 13], listening: bool },
+    /// and whether the board listens at all, which it only can with wireless
+    /// off.
+    Heard { band: Band, devices: Vec<Device>, attacks: u32, listening: bool },
+    Signal(Signal),
+    Slice(Slice),
     FirmwareFiles(Vec<FirmwareFile>),
 }
 
@@ -636,6 +642,99 @@ pub enum Band {
     Mesh,
 }
 
+/// Where the signal scan has the radio.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Watch {
+    /// On one channel after another.
+    All,
+    One(u8),
+    /// On the channel of this access point, now and then on that of another
+    /// one with the same name.
+    Point([u8; 6]),
+    /// The same, but in between on 1, 6 and 11, to compare them.
+    Compare([u8; 6]),
+}
+
+/// What the signal scan measured.
+pub struct Signal {
+    /// What was asked for.
+    pub watch: Watch,
+    /// In milliseconds, on the clock of the board.
+    pub now: u32,
+    /// False when wireless is on.
+    pub listening: bool,
+    /// From 1 on.
+    pub channels: [Channel; 13],
+    /// In a calm order with the strongest first.
+    pub points: Vec<Point>,
+    /// Of the access point that is watched: how strong it was on average
+    /// since the last time that somebody asked, or `FAR`.
+    pub level: i8,
+}
+
+/// Which part of the air the spectrogram is of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    /// Every channel, one after another. For Bluetooth everything.
+    All,
+    Channel(u8),
+    /// The radio does not tell on which of its three channels it heard
+    /// something of Bluetooth, so there it goes by device.
+    Device([u8; 6]),
+}
+
+/// The steps of 5 dB from `WEAKEST` on that the spectrogram tells apart.
+pub const STEPS: usize = 14;
+pub const WEAKEST: i8 = -100;
+
+/// What the spectrogram heard since the last time that somebody asked.
+pub struct Slice {
+    pub band: Band,
+    pub part: Focus,
+    /// In milliseconds, on the clock of the board.
+    pub now: u32,
+    /// False when wireless is on.
+    pub listening: bool,
+    /// How much of the time something was on the air, of 1000: on every
+    /// channel for all of them, and else at every strength.
+    pub shares: [u16; STEPS],
+    /// What was measured on the one that it is of.
+    pub channel: Channel,
+    /// Who is on that channel, or everything of Bluetooth, in a calm order
+    /// with the strongest first.
+    pub devices: Vec<Device>,
+}
+
+/// What was measured on a channel, the last time that the radio was there.
+#[derive(Clone, Copy, Default)]
+pub struct Channel {
+    /// How strong the noise is between what is sent, in dBm.
+    pub noise: Option<i8>,
+    /// Which part of the time something was on the air, of 100, and how much
+    /// of that is of the access point that is watched and what talks to it.
+    pub busy: u8,
+    pub own: u8,
+    /// Another number for every time that the radio was there; 0 is never.
+    pub turn: u8,
+    /// So many tenths of a second ago.
+    pub ago: u8,
+}
+
+/// An access point: a network can have more of them.
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub mac: [u8; 6],
+    pub name: Name,
+    pub channel: u8,
+    /// It also takes the 20 MHz above that, or below: 1 or -1.
+    pub side: i8,
+    pub rssi: i8,
+    /// That strength was measured so many tenths of a second ago.
+    pub ago: u8,
+    /// How many devices talk to it.
+    pub clients: u8,
+}
+
 /// A name from the air: at most 32 bytes, and always text that can be shown.
 #[derive(Clone, Copy, Default)]
 pub struct Name {
@@ -673,9 +772,13 @@ pub struct Device {
     /// The address is not of the maker: it made one up, and mostly changes it.
     pub random: bool,
     pub channel: u8,
+    /// A network that also takes the 20 MHz above that, or below: 1 or -1.
+    pub side: i8,
     /// How strong it comes in, in dBm. `FAR` when only the network was heard
-    /// that sends to it.
+    /// that sends to it, or a network only from the channel next to its own.
     pub rssi: i8,
+    /// When that was measured, on the clock of the board.
+    pub at: u32,
     /// Its own, or for something without one the network it looks for.
     pub name: Name,
     /// The network it talks to, or zeros.
