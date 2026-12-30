@@ -43,6 +43,10 @@ sign in, sign, fill in a password or open a vault gets its answer on the screen:
 yes or no. It can also ask the app on a paired computer to open, close or make a
 vault, over the cable, Wi-Fi or Bluetooth.
 
+The screen wakes with a touch. In the settings the BOOT button can take that
+over, for a case where it can be reached: one press turns the screen off and
+locks the vault, the next one turns the screen on again.
+
 A memory card (FAT32) can hold encrypted backups and single items, and the board
 can copy, move, rename and delete what is on the card, or format it. The files
 open with the PIN the board had when it made them, so a short PIN also makes a

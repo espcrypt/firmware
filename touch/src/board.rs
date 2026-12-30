@@ -968,6 +968,9 @@ pub struct Settings {
     pub ask_inside: bool,
     /// Look for newer firmware once a day.
     pub daily: bool,
+    /// The BOOT button turns the screen off and locks the vault, and turns it
+    /// on again. A touch does that no more.
+    pub button: bool,
     /// Quarters of an hour from UTC.
     pub zone: i8,
     pub calibration: Calibration,
@@ -1000,6 +1003,7 @@ impl Default for Settings {
             day: false,
             ask_inside: false,
             daily: false,
+            button: false,
             zone: 4,
             calibration: Calibration::default(),
         }
@@ -1027,7 +1031,7 @@ impl Settings {
     /// For the storage of the board.
     pub fn to_bytes(&self) -> Vec<u8> {
         let [dark, lock, off] = [self.dark_after, self.lock_after, self.off_after].map(u16::to_le_bytes);
-        let switches = u8::from(self.wide) << 1 | u8::from(self.day) << 2 | u8::from(self.ask_inside) << 3 | u8::from(self.daily) << 6;
+        let switches = u8::from(self.wide) << 1 | u8::from(self.day) << 2 | u8::from(self.ask_inside) << 3 | u8::from(self.daily) << 6 | u8::from(self.button) << 7;
         let mut out = Vec::from([self.language as u8, self.light, dark[0], dark[1], lock[0], lock[1], off[0], off[1]]);
         out.extend([self.panel, switches, self.zone as u8]);
         out.extend(self.calibration.to_bytes());
@@ -1052,6 +1056,7 @@ impl Settings {
             day: s[9] & 4 != 0,
             ask_inside: s[9] & 8 != 0,
             daily: s[9] & 64 != 0,
+            button: s[9] & 128 != 0,
             zone: (s[10] as i8).clamp(-48, 56),
             calibration: Calibration::from_bytes(rest).unwrap_or_default(),
         }

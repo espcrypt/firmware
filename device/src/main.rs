@@ -25,9 +25,9 @@ const RECLAIMED: usize = 20 * 1024;
 /// The heap of the ESP32 is what is left of the memory, in pieces.
 #[cfg(feature = "chip-esp32")]
 fn add_heap(heap: &esp_alloc::EspHeap, start: usize, end: usize) {
-    // There is no memory outside of the chip. That word is for the one place
-    // that others can ask for: see wifi::Place.
-    let sort = if (start, end) == wifi::PLACE {
+    // There is no memory outside of the chip. That word is for what lies
+    // between the places of Bluetooth: the radio asks for that first.
+    let sort = if start == wifi::TAIL.0 {
         esp_alloc::MemoryCapability::External | esp_alloc::MemoryCapability::Internal
     } else {
         esp_alloc::MemoryCapability::Internal.into()
@@ -472,11 +472,19 @@ async fn run(spawner: Spawner) {
     }
     let passkey_ready = commands.passkey_ready();
     let radio_mode = commands.radio_mode().filter(|_| commands.radio_permitted());
-    // Memory at a fixed place that only Bluetooth needs, or else the other
-    // stack of the ROM. The heap takes no more than three pieces.
+    // Memory that Bluetooth needs in part, at fixed places, or else the other
+    // stack of the ROM. The heap takes no more than three pieces. On Wi-Fi the
+    // radio alone has those places: when it makes room, nothing is left there.
     #[cfg(feature = "chip-esp32")]
     if matches!(radio_mode, Some(RadioMode::Wifi(_))) {
-        add_heap(&esp_alloc::HEAP, wifi::PLACE.0, wifi::PLACE.1);
+        add_heap(&esp_alloc::HEAP, wifi::TAIL.0, wifi::TAIL.1);
+        wifi::keep_hole();
+        for (start, end) in wifi::PLACES {
+            add_heap(&wifi::FIXED, start, end);
+        }
+        for (start, end) in [(wifi::PLACES[0].1, wifi::PLACES[1].0), (0x3FFE_0440, 0x3FFE_3F20)] {
+            add_heap(&wifi::BETWEEN, start, end);
+        }
     } else {
         add_heap(&esp_alloc::HEAP, 0x3FFE_0440, 0x3FFE_3F20);
         // Bluetooth runs, or the listening tools can start it at any time. The
@@ -530,6 +538,7 @@ async fn run(spawner: Spawner) {
             select: peripherals.GPIO5,
         });
         spawner.spawn(screen::task(hardware, settings)).unwrap();
+        spawner.spawn(screen::button(peripherals.GPIO0)).unwrap();
         spawner.spawn(screen::work(shared_commands)).unwrap();
         if radio_mode.is_none() {
             spawner.spawn(wifi::sniff_task()).unwrap();

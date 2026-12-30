@@ -6,7 +6,7 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{
     Async,
     dma::DmaTxBuf,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull, RtcPinWithResistors},
     ledc::{
         LSGlobalClkSource, Ledc, LowSpeed,
         channel::{self, ChannelIFace},
@@ -394,4 +394,11 @@ impl Touch {
 pub fn sleep_until_touched(power: chip::LPWR<'static>, down: chip::GPIO36<'static>) -> ! {
     let touched = Ext0WakeupSource::new(down, WakeupLevel::Low);
     Rtc::new(power).sleep_deep(&[&touched])
+}
+
+/// The same, for a press on BOOT.
+pub fn sleep_until_pressed(power: chip::LPWR<'static>, button: chip::GPIO0<'static>) -> ! {
+    button.rtcio_pullup(true);
+    let pressed = Ext0WakeupSource::new(button, WakeupLevel::Low);
+    Rtc::new(power).sleep_deep(&[&pressed])
 }

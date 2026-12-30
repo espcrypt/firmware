@@ -37,6 +37,9 @@ pub enum Page {
     Screen,
     Direction,
     Power,
+    /// Whether the button of the board can be reached, before it does what a
+    /// touch did.
+    Button,
     /// The names of the first network and the one for when that is not there.
     Wireless(Option<(String, String)>, Place),
     /// What was found, and whether it is for that second one.
@@ -479,9 +482,10 @@ pub struct Actions {
 }
 
 /// The settings, and whether they are only there while the vault is open.
-const MENU: [(Text, bool); 14] = [
+const MENU: [(Text, bool); 15] = [
     (Text::Screen, false),
     (Text::LockAndPower, false),
+    (Text::LockWith, true),
     (Text::Wireless, true),
     (Text::Computers, true),
     (Text::Tailnet, true),
@@ -607,6 +611,7 @@ impl Page {
                 }
             }
             Page::Power => power(v, &ui.settings, ui.status.battery),
+            Page::Button => button(v),
             Page::Wireless(known, place) => wireless(v, &ui.status, known.as_ref(), place, fit),
             Page::Networks(networks, place, _) => {
                 v.head(v.say(Text::Networks), None);
@@ -1762,6 +1767,7 @@ fn menu_page(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
             .into(),
             Text::Inside => v.say(if ui.settings.ask_inside { Text::Asks } else { Text::AsksNot }).into(),
             Text::LockAfter => span(v, u32::from(ui.settings.lock_after) * 60),
+            Text::LockWith => v.say(if ui.settings.button { Text::BootButton } else { Text::Touching }).into(),
             Text::Language => LANGUAGES[ui.settings.language as usize].1.into(),
             Text::Time => ui.status.time.map(|unix| time::show(unix, ui.settings.zone).1).unwrap_or_default(),
             Text::Firmware => match (ui.status.firmware.step, newer(&ui.status.firmware)) {
@@ -1772,7 +1778,7 @@ fn menu_page(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
             _ => String::new(),
         };
         let lit = text == Text::Firmware;
-        v.row(i, Act::Say(text), Row { value: &value, lit, next: text != Text::Inside && entry(v, text).next, ..entry(v, text) });
+        v.row(i, Act::Say(text), Row { value: &value, lit, next: !matches!(text, Text::Inside | Text::LockWith) && entry(v, text).next, ..entry(v, text) });
     }
     v.tools(&[], place.scroll(fit));
 }
@@ -1811,8 +1817,15 @@ fn power(v: &mut View, settings: &Settings, battery: Option<Battery>) {
         state = format!("{state}   {}", v.say(if b.percent == 100 { Text::Charged } else { Text::Charging }));
     }
     v.middle(rect(EDGE, y, v.w - 2 * EDGE, 20), &BODY, INK, &state);
-    v.center(y + 24, &SMALL, MUTE, v.say(if b.cable { Text::OnCable } else { Text::OffRule }));
+    v.center(y + 24, &SMALL, MUTE, v.say(if b.cable { Text::OnCable } else if settings.button { Text::OffRuleBoot } else { Text::OffRule }));
     v.button(low(v), Act::Yes, Look::Plain, Text::TurnOff);
+}
+
+fn button(v: &mut View) {
+    v.head(v.say(Text::LockWith), None);
+    let y = about(v, Icon::Power, v.say(Text::BootButton), false);
+    let y = v.block(EDGE + 2, y, v.w - 2 * EDGE - 4, &BODY, TEXT, v.say(Text::ButtonRule));
+    v.block(EDGE + 2, y + 10, v.w - 2 * EDGE - 4, &BODY, ACCENT, v.say(Text::ButtonNow));
 }
 
 fn wipe_code(v: &mut View, on: bool) {

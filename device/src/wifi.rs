@@ -655,25 +655,68 @@ pub async fn hear(controller: &EspWifiController<'_>) {
 #[cfg(feature = "chip-esp32")]
 async fn hear_one(controller: &EspWifiController<'_>, bluetooth: bool) -> bool {
     let own = if bluetooth && active() {
-        let Some(place) = Place::claim().await else { return false };
+        let Some(place) = Place::claim().await else {
+            REFUSED[0].store(FIXED.used() as u32, Ordering::Relaxed);
+            REFUSED[1].store(esp_wifi_free_internal_heap() as u32, Ordering::Relaxed);
+            return false;
+        };
         Some(place)
     } else {
         None
     };
     // Without enough of it the radio does not come back with an error.
-    if esp_wifi_free_internal_heap() < if own.is_some() { ENOUGH_BESIDES } else { ENOUGH } {
+    let free = esp_wifi_free_internal_heap();
+    if free < if own.is_some() { ENOUGH_BESIDES } else { ENOUGH } {
+        REFUSED[1].store(free as u32, Ordering::Relaxed);
         return false;
     }
     if bluetooth { crate::scan::run(controller).await } else { sniff_on(controller).await }
 }
 
-/// The part of the memory that Bluetooth needs at a fixed place. On a board
-/// with Wi-Fi it is heap, where the driver of that goes first and all others
-/// go last: without the driver it is most often free.
+/// The parts of the memory that Bluetooth needs, which are at fixed places. On
+/// a board with Wi-Fi only the large pieces of the driver of that go there: so
+/// without the driver they are free, whatever else the board does.
 #[cfg(feature = "chip-esp32")]
-struct Place(*mut u8);
+struct Place([*mut u8; 2]);
 #[cfg(feature = "chip-esp32")]
-pub const PLACE: (usize, usize) = (0x3FFB_0000, 0x3FFC_0000);
+pub const PLACES: [(usize, usize); 2] = [(0x3FFB_0000, 0x3FFB_6388), (0x3FFB_8000, 0x3FFB_9A20)];
+/// What is behind them, for everybody.
+#[cfg(feature = "chip-esp32")]
+pub const TAIL: (usize, usize) = (PLACES[1].1, 0x3FFC_0000);
+/// Bluetooth has a few bytes in the middle of that.
+#[cfg(feature = "chip-esp32")]
+const HOLE: (usize, usize) = (0x3FFB_DB28, 0x3FFB_DB5C);
+#[cfg(feature = "chip-esp32")]
+pub static FIXED: esp_alloc::EspHeap = esp_alloc::EspHeap::empty();
+
+/// Nobody ever gets those bytes. This has to be the first that takes something
+/// there.
+#[cfg(feature = "chip-esp32")]
+pub fn keep_hole() {
+    use core::alloc::{GlobalAlloc, Layout};
+    let tail = |layout| unsafe { esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout) };
+    // Safe: neither of them is empty.
+    let (before, hole) = unsafe {
+        (Layout::from_size_align_unchecked(HOLE.0 - TAIL.0, 4), Layout::from_size_align_unchecked(HOLE.1 - HOLE.0, 4))
+    };
+    let (first, kept) = (tail(before), tail(hole));
+    HOLE_KEPT.store(kept as usize == HOLE.0, Ordering::Relaxed);
+    unsafe { esp_alloc::HEAP.dealloc(first, before) };
+}
+/// The bytes above are kept, so Bluetooth can start.
+#[cfg(feature = "chip-esp32")]
+static HOLE_KEPT: AtomicBool = AtomicBool::new(false);
+/// What the driver takes from this size on it gives back when it stops.
+#[cfg(feature = "chip-esp32")]
+const LARGE: usize = 1024;
+/// Why Bluetooth could not have its places the last time: how much of them was
+/// still in use, and how much there was for the rest.
+#[cfg(feature = "chip-esp32")]
+static REFUSED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+#[cfg(feature = "chip-esp32")]
+pub fn refused() -> [u32; 2] {
+    [0, 1].map(|i| REFUSED[i].load(Ordering::Relaxed))
+}
 /// Long-lived things of the radio, from before the driver, do not go there.
 #[cfg(feature = "chip-esp32")]
 static OWN_PLACE: AtomicBool = AtomicBool::new(false);
@@ -681,10 +724,14 @@ static OWN_PLACE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "chip-esp32")]
 impl Place {
     /// It only fits when nothing at all is there.
-    const WHOLE: core::alloc::Layout = match core::alloc::Layout::from_size_align(PLACE.1 - PLACE.0, 4) {
-        Ok(whole) => whole,
-        Err(_) => panic!(),
-    };
+    const ALL: [core::alloc::Layout; 2] = [Self::all(0), Self::all(1)];
+
+    const fn all(i: usize) -> core::alloc::Layout {
+        match core::alloc::Layout::from_size_align(PLACES[i].1 - PLACES[i].0, 4) {
+            Ok(all) => all,
+            Err(_) => panic!(),
+        }
+    }
     /// The clocks of Bluetooth, which it shares with nothing.
     const CLOCKS: u32 = 0x0003_0800;
 
@@ -698,13 +745,21 @@ impl Place {
     }
 
     async fn claim() -> Option<Self> {
+        use core::alloc::GlobalAlloc;
+        if !HOLE_KEPT.load(Ordering::Relaxed) {
+            return None;
+        }
         // What the connections had there is gone a moment after them.
         for _ in 0..50 {
-            // Safe: it is not nothing.
-            let place = unsafe { esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), Self::WHOLE) };
-            if !place.is_null() {
+            // Safe: neither is nothing. The largest goes first, because it only
+            // fits in one of the two.
+            let places = Self::ALL.map(|all| unsafe { FIXED.alloc(all) });
+            if places.iter().zip(PLACES).all(|(place, (start, _))| *place as usize == start) {
                 Self::clocks(true);
-                return Some(Self(place));
+                return Some(Self(places));
+            }
+            for (place, all) in places.into_iter().zip(Self::ALL) {
+                unsafe { FIXED.dealloc(place, all) };
             }
             Timer::after_millis(100).await;
         }
@@ -717,8 +772,10 @@ impl Drop for Place {
     fn drop(&mut self) {
         // Whatever the radio still does, it cannot write there any more.
         Self::clocks(false);
-        // Safe: it came from there, and Bluetooth is off.
-        unsafe { core::alloc::GlobalAlloc::dealloc(&esp_alloc::HEAP, self.0, Self::WHOLE) };
+        for (place, all) in self.0.into_iter().zip(Self::ALL) {
+            // Safe: it came from there, and Bluetooth is off.
+            unsafe { core::alloc::GlobalAlloc::dealloc(&FIXED, place, all) };
+        }
     }
 }
 
@@ -1035,8 +1092,8 @@ async fn serve_computers(stack: Stack<'static>, shared: &'static Shared) {
     }
 }
 
-/// Without Wi-Fi: memory that only the radio uses. It lies between the fixed
-/// places that Bluetooth has.
+/// Memory that only the radio uses. It lies between the fixed places that
+/// Bluetooth has.
 #[cfg(feature = "chip-esp32")]
 pub static BETWEEN: esp_alloc::EspHeap = esp_alloc::EspHeap::empty();
 
@@ -1048,12 +1105,15 @@ pub extern "C" fn esp_wifi_allocate_from_internal_ram(size: usize) -> *mut u8 {
         let take = |heap: &esp_alloc::EspHeap| heap.alloc_caps(esp_alloc::MemoryCapability::Internal.into(), layout);
         #[cfg(feature = "chip-esp32")]
         let pointer = {
-            // See Place.
-            let mut pointer = if OWN_PLACE.load(Ordering::Relaxed) {
-                esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
-            } else {
-                take(&BETWEEN)
-            };
+            // See Place. Something small can stay after the driver is gone.
+            let own = OWN_PLACE.load(Ordering::Relaxed);
+            let mut pointer = if own && size >= LARGE { take(&FIXED) } else { core::ptr::null_mut() };
+            if pointer.is_null() {
+                pointer = take(&BETWEEN);
+            }
+            if pointer.is_null() && own {
+                pointer = esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout);
+            }
             if pointer.is_null() {
                 pointer = take(&esp_alloc::HEAP);
             }
@@ -1076,9 +1136,15 @@ pub extern "C" fn esp_wifi_deallocate_internal_ram(pointer: *mut u8) {
         let base = pointer.sub(4);
         let total = *(base as *const usize);
         let layout = core::alloc::Layout::from_size_align_unchecked(total, 4);
-        // Each of the two only takes back what is its own.
+        // Each of them only takes back what is its own, but it also thinks
+        // that of what begins right where it ends: so this one goes first.
         #[cfg(feature = "chip-esp32")]
-        BETWEEN.dealloc(base, layout);
+        {
+            if PLACES.iter().any(|(start, end)| (*start..*end).contains(&(base as usize))) {
+                return FIXED.dealloc(base, layout);
+            }
+            BETWEEN.dealloc(base, layout);
+        }
         esp_alloc::HEAP.dealloc(base, layout);
     }
 }
@@ -1087,6 +1153,6 @@ pub extern "C" fn esp_wifi_deallocate_internal_ram(pointer: *mut u8) {
 pub extern "C" fn esp_wifi_free_internal_heap() -> usize {
     let free = esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
     #[cfg(feature = "chip-esp32")]
-    let free = free + BETWEEN.free();
+    let free = free + BETWEEN.free() + FIXED.free();
     free
 }

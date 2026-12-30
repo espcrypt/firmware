@@ -368,6 +368,11 @@ impl Ui {
     pub fn touch(&mut self, raw: Option<Raw>, board: &mut dyn Board) {
         let there = raw.is_some();
         if let Some(raw) = self.pen.feed(raw) {
+            if self.dark && self.settings.button {
+                // Only the button wakes it, so nothing happens in a pocket.
+                self.ignore = true;
+                return;
+            }
             (self.idle, self.unused) = (0, 0);
             if self.dark {
                 // The first touch only wakes the screen.
@@ -393,6 +398,51 @@ impl Ui {
         self.held = 0;
         if self.pressed.take().is_some() {
             self.changed = true;
+        }
+    }
+
+    /// Somebody pressed the button of the board, and let go of it.
+    pub fn button(&mut self, board: &mut dyn Board) {
+        if !self.dark && !self.covered() && matches!(self.pages.last(), Some(Page::Button)) {
+            // That it was pressed also tells that somebody can reach it.
+            self.settings.button = true;
+            board.save(&self.settings);
+            self.pages.pop();
+            self.changed = true;
+            return;
+        }
+        if !self.settings.button || self.setting_up() {
+            return;
+        }
+        (self.idle, self.unused) = (0, 0);
+        if self.dark {
+            // A finger that lies on it already still does nothing.
+            self.dark = false;
+            self.changed = true;
+            return;
+        }
+        // Somebody has to see how an update goes, and that the battery is empty.
+        if self.status.going != Going::No || self.status.update.is_some() || self.empty > 0 {
+            return;
+        }
+        if let Some(id) = self.open_question().map(|q| q.id) {
+            self.answer_question(id, Answer::No, board);
+        }
+        self.go_dark();
+        (self.pressed, self.message) = (None, None);
+        self.ignore = true;
+        if self.status.lock == Lock::Open {
+            // Before all else that still waits.
+            self.next = None;
+            self.wait(Job::Lock(Why::Here), Text::Locking, After::Stay, board);
+        }
+    }
+
+    fn go_dark(&mut self) {
+        self.dark = true;
+        self.changed = true;
+        while self.pages.last().is_some_and(Page::private) {
+            self.pages.pop();
         }
     }
 
@@ -652,7 +702,7 @@ impl Ui {
             self.pressed = None;
             self.message = None;
             self.next = None;
-            self.ignore = self.start.is_some();
+            self.ignore |= self.start.is_some();
         }
     }
 
@@ -669,7 +719,7 @@ impl Ui {
             self.dark = false;
             self.pressed = None;
             // The finger that is down was meant for something else.
-            self.ignore = self.start.is_some();
+            self.ignore |= self.start.is_some();
             self.changed = true;
         }
         self.question.1 += 1;
@@ -837,11 +887,7 @@ impl Ui {
             self.run(Job::Lock(Why::Quiet(lock)), None, After::Stay, board);
         }
         if !self.dark && !self.setting_up() && passed(self.idle, dark, 1) {
-            self.dark = true;
-            self.changed = true;
-            while self.pages.last().is_some_and(Page::private) {
-                self.pages.pop();
-            }
+            self.go_dark();
         }
     }
 
@@ -1241,7 +1287,7 @@ impl Ui {
                     self.act(act, board);
                 }
             }
-            Page::About(_) | Page::Colours | Page::Cross(..) => {}
+            Page::About(_) | Page::Button | Page::Colours | Page::Cross(..) => {}
         }
     }
 
@@ -1826,6 +1872,11 @@ impl Ui {
         match text {
             Text::Screen => self.open_page(Page::Screen),
             Text::LockAndPower | Text::LockAfter => self.open_page(Page::Power),
+            Text::LockWith if self.settings.button => {
+                self.settings.button = false;
+                board.save(&self.settings);
+            }
+            Text::LockWith => self.open_page(Page::Button),
             Text::Wireless => {
                 self.open_page(Page::Wireless(None, Place::whole(5)));
                 self.load(Job::Known, board);

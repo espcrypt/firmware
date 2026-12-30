@@ -38,7 +38,11 @@ pub fn report() -> Value {
             "bleSleep": esp_wifi::ble::modem_sleep_stats(),
         })
     }
-    #[cfg(not(feature = "chip-s3"))]
+    #[cfg(feature = "chip-esp32")]
+    {
+        serde_json::json!({ "pauseRefused": crate::wifi::refused() })
+    }
+    #[cfg(not(any(feature = "chip-s3", feature = "chip-esp32")))]
     {
         Value::Null
     }

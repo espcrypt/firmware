@@ -19,7 +19,7 @@ use esp_hal::{
     Blocking,
     analog::adc::{Adc, AdcConfig, AdcPin, Attenuation},
     efuse::{ADC_VREF, Efuse},
-    gpio::{Level, Output, OutputConfig},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     peripherals as chip,
     rtc_cntl::Rtc,
 };
@@ -32,7 +32,7 @@ use espcrypt_touch::{
 use crate::{
     card::BANDS,
     commands::{SharedDeviceCommands, lock_shared},
-    panel::{Early, Light, Parts, STEP, Screen, Touch, sleep_until_touched},
+    panel::{Early, Light, Parts, STEP, Screen, Touch, sleep_until_pressed, sleep_until_touched},
 };
 
 type Shared = SharedDeviceCommands<crate::layout::Board>;
@@ -417,6 +417,38 @@ pub struct Hardware {
     pub quiet: (chip::GPIO4<'static>, chip::GPIO22<'static>, chip::GPIO16<'static>, chip::GPIO17<'static>),
 }
 
+static PRESSED: AtomicBool = AtomicBool::new(false);
+static DOWN: AtomicBool = AtomicBool::new(false);
+
+/// The BOOT button. On its own, because drawing a page can take longer than a
+/// press. The chip of the cable pulls on the same wire: much shorter while a
+/// computer opens it, or for as long as that has it open. Neither is a press.
+#[embassy_executor::task]
+pub async fn button(pin: chip::GPIO0<'static>) {
+    const SHORT: Duration = Duration::from_millis(40);
+    const LONG: Duration = Duration::from_secs(2);
+    let button = Input::new(pin, InputConfig::default().with_pull(Pull::Up));
+    // The press that woke the board is not one to turn it off.
+    let mut since = None;
+    let mut before = true;
+    loop {
+        let down = button.is_low();
+        DOWN.store(down, Ordering::Relaxed);
+        match (down, since) {
+            (true, None) if !before => since = Some(Instant::now()),
+            (false, Some(at)) => {
+                if (SHORT..LONG).contains(&Instant::elapsed(&at)) {
+                    PRESSED.store(true, Ordering::Relaxed);
+                }
+                since = None;
+            }
+            _ => {}
+        }
+        before = down;
+        Timer::after_millis(10).await;
+    }
+}
+
 #[embassy_executor::task]
 pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     let high = |pin: esp_hal::gpio::AnyPin<'static>| Output::new(pin, Level::High, OutputConfig::default());
@@ -457,6 +489,9 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
         round = round.wrapping_add(1);
         waking &= touch.is_down();
         ui.touch(if waking && !held { None } else { touch.read().map(|(raw, _)| raw) }, &mut board);
+        if PRESSED.swap(false, Ordering::Relaxed) {
+            ui.button(&mut board);
+        }
         ui.hear(&mut board);
         LIT.store(ui.light() > 0, Ordering::Relaxed);
         if round % 5 == 0 {
@@ -516,12 +551,18 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     let rest = async { loop { BANDS.receive().await; } };
     let _ = with_timeout(Duration::from_secs(20), select(READY.wait(), rest)).await;
     keep_time(&hardware.clock);
-    while touch.is_down() {
+    let by_button = ui.settings.button;
+    let since = Instant::now();
+    while if by_button { DOWN.load(Ordering::Relaxed) && since.elapsed() < Duration::from_secs(5) } else { touch.is_down() } {
         Timer::after_millis(50).await;
     }
     Timer::after_millis(200).await;
     drop(touch);
     esp_hal::rtc_cntl::Rwdt::new().disable();
+    if by_button {
+        // Safe: nothing reads the button after this.
+        unsafe { sleep_until_pressed(chip::LPWR::steal(), chip::GPIO0::steal()) }
+    }
     // Safe: nothing uses the pin of the panel after this.
     unsafe { sleep_until_touched(chip::LPWR::steal(), chip::GPIO36::steal()) }
 }

@@ -736,7 +736,7 @@ pub fn icon(text: Text) -> Icon {
         Text::Card => Icon::Card,
         Text::NewFolder | Text::Move => Icon::Folder,
         Text::Settings | Text::Direction | Text::SetUpPanel | Text::Filter => Icon::Sliders,
-        Text::Lock | Text::Seal | Text::CloseThem => Icon::Lock,
+        Text::Lock | Text::LockWith | Text::Seal | Text::CloseThem => Icon::Lock,
         Text::Unseal | Text::Restore => Icon::Unlock,
         Text::LockAndPower | Text::TurnOff => Icon::Power,
         Text::Wireless | Text::ChooseNetwork | Text::Tools | Text::SignalScan => Icon::Wifi,
