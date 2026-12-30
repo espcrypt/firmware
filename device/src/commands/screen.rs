@@ -56,8 +56,11 @@ pub(super) struct Kept {
     servers: Option<(u32, Vec<Remote>)>,
     /// Why the screen locks it now.
     why: Option<Why>,
-    /// The file on the card that a computer uses as a disk.
+    /// The file on the card that a computer reads now.
     pub(super) blocks: Option<crate::card::Blocks>,
+    /// The vaults on the card that computers use as disks, and when each was
+    /// used last.
+    pub(super) vaults: Vec<(crate::card::Blocks, Instant)>,
 }
 
 fn key(name: &str) -> esp_nvs::Key {

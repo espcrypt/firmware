@@ -252,8 +252,15 @@ impl Write for Disk {
         Ok(count)
     }
 
+    /// From front to back: where the parts of a file are comes before the
+    /// folder that says how long it is. When the power goes in between, the file
+    /// is shorter instead of not whole.
     fn flush(&mut self) -> core_io::Result<()> {
-        (0..self.kept.len()).try_for_each(|index| self.save(index))
+        let next = |kept: &[Sector]| (0..kept.len()).filter(|index| kept[*index].changed).min_by_key(|index| kept[*index].at);
+        while let Some(index) = next(&self.kept) {
+            self.save(index)?;
+        }
+        Ok(())
     }
 }
 
@@ -507,9 +514,12 @@ fn unix(changed: u32) -> i64 {
     days * 86_400 + seconds - i64::from(ZONE.load(Ordering::Relaxed)) * 900
 }
 
+/// Windows makes this folder on every card.
+const TRASH: &str = "System Volume Information";
+
 /// Something that computers and phones keep there for themselves.
 fn hidden(name: &str) -> bool {
-    name.starts_with('.') || name == "System Volume Information"
+    name.starts_with('.') || name == TRASH
 }
 
 fn ends(name: &str, end: &str) -> bool {
@@ -727,11 +737,8 @@ fn rename(files: &Files, path: &str, name: &str) -> Result<()> {
     if name == now {
         return Ok(());
     }
-    // Only another case is still the same name.
-    if name.to_lowercase() != now.to_lowercase() && look(files, &target)?.is_some() {
-        return Err(Problem::Exists);
-    }
     let root = files.root_dir();
+    // Only another case is still the same name.
     if name.to_lowercase() == now.to_lowercase() {
         let between = free_name(files, folder, "between")?;
         root.rename(inside(path), &root, &between).map_err(wrong)?;
@@ -1232,6 +1239,11 @@ async fn space() -> Result<Reply> {
 /// A file on the card that a computer uses as a disk: its sectors are read and
 /// written one by one, without the FAT code. That is only safe while nothing
 /// else used the card, so after that the file is looked up again.
+///
+/// After a ? the path has a mark: the number that the second sector of a vault
+/// has to begin with. Whoever opens the vault puts another one there, so a
+/// computer that had it before, or another card with a copy of the same file,
+/// is noticed before anything is read or written.
 pub struct Blocks {
     path: String,
     pub bytes: u32,
@@ -1240,12 +1252,16 @@ pub struct Blocks {
     woken: u32,
 }
 
+/// Where the mark of a vault is: VeraCrypt has only noise there.
+pub const MARK_AT: u32 = SECTOR as u32;
+
 impl Blocks {
     pub async fn open(path: &str) -> Result<Blocks> {
+        let (name, mark) = path.split_once('?').map_or((path, None), |(name, mark)| (name, Some(mark)));
         let files = open().await?;
-        let mut file = files.root_dir().open_file(inside(path)).map_err(wrong)?;
+        let mut file = files.root_dir().open_file(inside(name)).map_err(wrong)?;
         let bytes = file.seek(SeekFrom::End(0)).map_err(wrong)? as u32;
-        if bytes == 0 || bytes as usize % SECTOR != 0 {
+        if bytes == 0 {
             return Err(Problem::NotUsable);
         }
         file.seek(SeekFrom::Start(0)).map_err(wrong)?;
@@ -1287,11 +1303,24 @@ impl Blocks {
             let entry = &table[0].contents[place % SECTOR..];
             cluster = if layout.wide == 4 { number(entry) & 0x0fff_ffff } else { u32::from(entry[0]) | u32::from(entry[1]) << 8 };
         }
-        Ok(Blocks { path: path.into(), bytes, parts, woken: WOKEN.load(Ordering::Relaxed) })
+        let blocks = Blocks { path: path.into(), bytes, parts, woken: WOKEN.load(Ordering::Relaxed) };
+        if let Some(mark) = mark {
+            blocks.each(MARK_AT, SECTOR, |from, _| card.read(&mut table, from).map_err(wrong))?;
+            let there = table[0].contents.first_chunk().map(|bytes| u64::from_le_bytes(*bytes));
+            if u64::from_str_radix(mark, 16).ok() != there {
+                return Err(Problem::BadFile);
+            }
+        }
+        Ok(blocks)
     }
 
     pub fn is(&self, path: &str) -> bool {
         self.path == path
+    }
+
+    /// Whether it is this file, with whatever mark.
+    pub fn of(&self, file: &str) -> bool {
+        self.path.split('?').next().is_some_and(|name| name.eq_ignore_ascii_case(file))
     }
 
     /// The card, when all is still where it was.
@@ -1312,7 +1341,7 @@ impl Blocks {
     /// on the card, and which part of the bytes that is.
     fn each(&self, at: u32, bytes: usize, mut each: impl FnMut(u32, core::ops::Range<usize>) -> Result<()>) -> Result<()> {
         let whole = at as usize % SECTOR == 0 && bytes % SECTOR == 0;
-        if !whole || u64::from(at) + bytes as u64 > u64::from(self.bytes) {
+        if !whole || u64::from(at) + bytes as u64 > u64::from(self.bytes).next_multiple_of(SECTOR as u64) {
             return Err(Problem::NotUsable);
         }
         let (mut skip, mut done, all) = (at / SECTOR as u32, 0, (bytes / SECTOR) as u32);
@@ -1369,15 +1398,33 @@ fn room_for(bytes: usize) -> Result<Vec<Block>> {
     Ok(run)
 }
 
-/// What a computer sees of a folder: some rows from `first` on, by name.
-pub async fn show_folder(folder: &str, first: usize, count: usize) -> Result<(Vec<Row>, usize)> {
+/// Gives `take` what is in a folder, in no order and from this number on, until
+/// it has no more room: a large folder does not fit in the memory. Then it gives
+/// the number to go on with, and 0 at the end. A computer also gets the names
+/// with a dot: it takes folders away when it moved all that it saw in them.
+pub async fn show_folder(folder: &str, first: usize, mut take: impl FnMut(Row) -> bool) -> Result<usize> {
     let files = open().await?;
-    let reply = list(&files, folder, Order::Name, first, count)?;
-    close(files)?;
-    match reply {
-        Reply::Files { rows, total, .. } => Ok((rows, total)),
-        _ => Err(Problem::Other),
+    let mut next = 0;
+    for (number, row) in rows(&files, inside(folder))?.enumerate() {
+        let row = row?;
+        if number % 32 == 31 {
+            yield_now().await;
+        }
+        if number >= first && row.name != TRASH && !take(row) {
+            next = number;
+            break;
+        }
     }
+    close(files)?;
+    Ok(next)
+}
+
+/// What is at a place on the card, if anything.
+pub async fn look_at(path: &str) -> Result<Option<Row>> {
+    let files = open().await?;
+    let row = look(&files, path)?;
+    close(files)?;
+    Ok(row)
 }
 
 /// A part of a file, and how large all of it is.

@@ -2964,6 +2964,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "airPacked": air_updates,
             // Its owner can reach it through their Tailscale network.
             "tailnet": cfg!(feature = "chip-esp32"),
+            "card": cfg!(feature = "chip-esp32"),
             "battery": battery,
             "radio": radio,
             "diag": crate::diag::report(),

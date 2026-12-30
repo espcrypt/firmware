@@ -4,15 +4,21 @@
 
 use alloc::{boxed::Box, string::ToString};
 
-use espcrypt_touch::board::{Job, Problem, Reply};
+use embassy_time::{Duration, Instant};
+use espcrypt_touch::board::{File as Row, Job, Problem, Reply};
 
 use super::*;
 use crate::card::{self, Blocks};
 
 /// What goes over in one go: in the answer it is there a few times.
 const PIECE: usize = 4096;
-/// So much of a list fits in an answer.
-const LIST: usize = 6 * 1024;
+/// A computer that did nothing with its vault for so long can lose it to
+/// another one.
+const HELD: Duration = Duration::from_secs(60);
+/// The board knows of so many at once where they are; more only costs time.
+const VAULTS: usize = 4;
+/// So much of a list goes in one answer.
+const LIST: usize = 4 * 1024;
 
 fn why(problem: Problem) -> &'static str {
     match problem {
@@ -22,9 +28,16 @@ fn why(problem: Problem) -> &'static str {
         Problem::Full => "the memory card is full",
         Problem::Memory => "not enough free memory; try again",
         Problem::NotUsable => "this name or file cannot be used on the card",
+        // Nothing is decrypted here, so it only means the next.
+        Problem::OtherKey => "another computer uses this file",
         Problem::Damaged | Problem::BadFile => "this file on the card is not whole",
         _ => "this did not work on the memory card",
     }
+}
+
+/// The name, the size or -1 for a folder, and when it was changed.
+fn about(row: &Row) -> Value {
+    serde_json::json!([row.name, if row.folder { -1 } else { i64::from(row.bytes) }, card::when(row)])
 }
 
 fn most(wanted: Option<f64>) -> usize {
@@ -51,17 +64,22 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 return Ok(serde_json::json!({ "free": free, "total": total }));
             }
             "list" => {
-                let (rows, total) = Box::pin(card::show_folder(path, at as usize, 60)).await?;
                 let (mut out, mut room) = (Vec::new(), LIST);
-                for row in &rows {
+                let next = Box::pin(card::show_folder(path, at as usize, |row| {
                     let cost = row.name.len() + 40;
-                    if cost > room {
-                        break;
+                    let fits = cost <= room;
+                    if fits {
+                        room -= cost;
+                        out.push(about(&row));
                     }
-                    room -= cost;
-                    out.push(serde_json::json!([row.name, if row.folder { -1 } else { i64::from(row.bytes) }, card::when(row)]));
-                }
-                return Ok(serde_json::json!({ "rows": out, "total": total }));
+                    fits
+                }))
+                .await?;
+                return Ok(serde_json::json!({ "rows": out, "next": next }));
+            }
+            "look" => {
+                let row = Box::pin(card::look_at(path)).await?;
+                return Ok(row.map_or(Value::Null, |row| about(&row)));
             }
             "read" => {
                 let (part, size) = Box::pin(card::read_part(path, at, most(size))).await?;
@@ -77,29 +95,50 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 let now = Box::pin(card::grow(path, at, size as u32)).await?;
                 return Ok(serde_json::json!({ "size": now }));
             }
-            // A file as a disk: the first question finds out where it is.
+            // A vault as a disk. With a new sector for its mark it is taken,
+            // which a computer that is busy with it does not allow.
             "disk" => {
-                self.kept.blocks = None;
-                let blocks = Box::pin(Blocks::open(path)).await?;
-                let answer = serde_json::json!({ "size": blocks.bytes });
-                self.kept.blocks = Some(blocks);
-                return Ok(answer);
+                let sector = bytes()?;
+                if !sector.is_empty() {
+                    let file = path.split('?').next().unwrap_or("");
+                    let busy = |(blocks, since): &(Blocks, Instant)| blocks.of(file) && !blocks.is(path) && since.elapsed() < HELD;
+                    if self.kept.vaults.iter().any(busy) {
+                        return Err(Problem::OtherKey);
+                    }
+                    Box::pin(Blocks::open(file)).await?.write(card::MARK_AT, &sector).await?;
+                    self.kept.vaults.retain(|(blocks, _)| !blocks.of(file));
+                }
+                return Ok(serde_json::json!({ "size": self.blocks(path).await?.bytes }));
+            }
+            "free" => {
+                self.kept.vaults.retain(|(blocks, _)| !blocks.is(path));
+                return Ok(Value::Null);
             }
             "get" => {
+                // Who reads from the start may find another file with this name.
+                if at == 0 && !path.contains('?') {
+                    self.kept.blocks = None;
+                }
                 let blocks = self.blocks(path).await?;
                 let mut part = Zeroizing::new(alloc::vec![0; most(size)]);
-                blocks.read(at, &mut part).await?;
+                let read = blocks.read(at, &mut part).await;
+                self.known(path, read)?;
                 return Ok(Value::String(STANDARD.encode(&*part)));
             }
             "put" => {
                 let bytes = bytes()?;
-                self.blocks(path).await?.write(at, &bytes).await?;
+                let written = self.blocks(path).await?.write(at, &bytes).await;
+                self.known(path, written)?;
                 return Ok(Value::Null);
             }
             "folder" => job(Job::MakeFolder(path.into())).await,
             "rename" => {
                 let name = request.data.as_deref().unwrap_or("").to_string();
                 job(Job::RenameFile { file: path.into(), name }).await
+            }
+            "move" => {
+                let to = request.data.as_deref().unwrap_or("").to_string();
+                job(Job::Carry { files: alloc::vec![path.into()], to, keep: false }).await
             }
             "delete" => job(Job::DeleteFiles(alloc::vec![path.into()])).await,
             _ => return Err(Problem::Other),
@@ -112,9 +151,33 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     async fn blocks(&mut self, path: &str) -> card::Result<&mut Blocks> {
+        if path.contains('?') {
+            if !self.kept.vaults.iter().any(|(blocks, _)| blocks.is(path)) {
+                let blocks = Box::pin(Blocks::open(path)).await?;
+                let vaults = &mut self.kept.vaults;
+                if vaults.len() >= VAULTS
+                    && let Some((oldest, _)) = vaults.iter().enumerate().min_by_key(|(_, (_, since))| *since)
+                {
+                    vaults.swap_remove(oldest);
+                }
+                vaults.push((blocks, Instant::now()));
+            }
+            let (blocks, since) = self.kept.vaults.iter_mut().find(|(blocks, _)| blocks.is(path)).ok_or(Problem::Other)?;
+            *since = Instant::now();
+            return Ok(blocks);
+        }
         if !self.kept.blocks.as_ref().is_some_and(|blocks| blocks.is(path)) {
             self.kept.blocks = Some(Box::pin(Blocks::open(path)).await?);
         }
         self.kept.blocks.as_mut().ok_or(Problem::Other)
+    }
+
+    /// After a mistake nothing is sure: it can be another card by now, so the
+    /// next question looks for the file, and at its mark, again.
+    fn known(&mut self, path: &str, result: card::Result<()>) -> card::Result<()> {
+        if result.is_err() {
+            if path.contains('?') { self.kept.vaults.retain(|(blocks, _)| !blocks.is(path)) } else { self.kept.blocks = None }
+        }
+        result
     }
 }

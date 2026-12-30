@@ -294,10 +294,6 @@ impl<'a, T: ReadWriteSeek + 'a> Dir<'a, T> {
         if e.is_dir() && !e.to_dir().is_empty()? {
             return Err(io::Error::new(ErrorKind::Other, "Directory not empty"));
         }
-        // free data
-        if let Some(n) = e.first_cluster() {
-            self.fs.free_cluster_chain(n)?;
-        }
         // free long and short name entries
         let mut stream = self.stream.clone();
         stream.seek(SeekFrom::Start(e.offset_range.0 as u64))?;
@@ -308,6 +304,13 @@ impl<'a, T: ReadWriteSeek + 'a> Dir<'a, T> {
             data.set_deleted();
             stream.seek(SeekFrom::Current(-(DIR_ENTRY_SIZE as i64)))?;
             data.serialize(&mut stream)?;
+        }
+        // espcrypt: free the data only after the name is gone from the card. A
+        // card that is taken out in between would keep a name whose data the
+        // next file gets as well.
+        self.fs.disk.borrow_mut().flush()?;
+        if let Some(n) = e.first_cluster() {
+            self.fs.free_cluster_chain(n)?;
         }
         Ok(())
     }
@@ -349,10 +352,20 @@ impl<'a, T: ReadWriteSeek + 'a> Dir<'a, T> {
                 if e.is_same_entry(dst_e) {
                     return Ok(());
                 }
-                return Err(io::Error::new(ErrorKind::AlreadyExists, "Destination file already exists"));
+                // espcrypt: with the same data it is this file: the card was
+                // taken out before the old name was gone, which happens below.
+                if e.first_cluster().is_none() || e.first_cluster() != dst_e.first_cluster() {
+                    return Err(io::Error::new(ErrorKind::AlreadyExists, "Destination file already exists"));
+                }
+                None
             },
-            DirEntryOrShortName::ShortName(short_name) => short_name,
+            DirEntryOrShortName::ShortName(short_name) => Some(short_name),
         };
+        // espcrypt: first the new name, so that there is always one.
+        if let Some(short_name) = short_name {
+            dst_dir.write_entry(dst_name, e.data.renamed(short_name))?;
+            self.fs.disk.borrow_mut().flush()?;
+        }
         // free long and short name entries
         let mut stream = self.stream.clone();
         stream.seek(SeekFrom::Start(e.offset_range.0 as u64))?;
@@ -364,9 +377,6 @@ impl<'a, T: ReadWriteSeek + 'a> Dir<'a, T> {
             stream.seek(SeekFrom::Current(-(DIR_ENTRY_SIZE as i64)))?;
             data.serialize(&mut stream)?;
         }
-        // save new directory entry
-        let sfn_entry = e.data.renamed(short_name);
-        dst_dir.write_entry(dst_name, sfn_entry)?;
         Ok(())
     }
 
