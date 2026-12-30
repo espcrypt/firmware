@@ -158,20 +158,26 @@ pub enum Answer {
 /// The items are shown in these groups.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
-    Texts,
+    Logins,
     Codes,
-    Keys,
     Passkeys,
+    Keys,
+    Static,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Text,
+    /// A website or a program with a password.
+    Login,
     Code,
+    Passkey,
     Ssh,
     /// A key for signing or for certificates.
     Key,
-    Passkey,
+    /// The keyfile of a vault.
+    File,
+    /// A secret text without anything around it, such as an API key.
+    Static,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -179,8 +185,28 @@ pub struct Item {
     pub id: i64,
     pub kind: Kind,
     pub label: String,
-    /// The program it is for, the sort of key, or who a passkey is for.
+    /// Who signs in, or the sort of key.
     pub detail: String,
+}
+
+/// What is in a login.
+#[derive(Default)]
+pub struct Login {
+    pub username: String,
+    pub password: Secret,
+    pub site: String,
+    pub notes: Secret,
+    /// The code of now, how many seconds are left and how many it lasts.
+    pub code: Option<(Secret, u8, u8)>,
+}
+
+/// The texts of a login that can be changed here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Title,
+    Username,
+    Password,
+    Notes,
 }
 
 pub enum Job {
@@ -191,7 +217,11 @@ pub enum Job {
     /// The items of a group with this in their name, `count` from `first` on.
     List { group: Group, find: String, first: usize, count: usize },
     Open { id: i64, kind: Kind },
-    AddText { label: String, text: Secret },
+    AddLogin { title: String, username: String, password: Secret },
+    SetLogin { id: i64, part: Part, text: Secret },
+    AddStatic { label: String, text: Secret },
+    /// A static key becomes the password of a login with the same name.
+    ToLogins(i64),
     AddCode { label: String, secret: Secret },
     AddSsh { label: String },
     Rename { id: i64, kind: Kind, label: String },
@@ -205,10 +235,10 @@ pub enum Job {
     About,
     SetTime(u64),
     Erase,
-    /// The vaults on the computers that use this board.
-    Vaults,
-    /// Asks the computer to open it, or to close it.
-    Vault { computer: String, id: String, open: bool },
+    /// What the computers that use this board have.
+    Look(Sort),
+    /// Asks the computer of it to do this.
+    Wish { sort: Sort, computer: String, id: String, wish: Wish },
     CloseVaults,
     MakeVault { computer: String, name: String, megabytes: u32 },
     /// What is in a folder of the memory card, `count` from `first` on.
@@ -236,6 +266,7 @@ pub enum Reply {
     Failed(Problem),
     /// Because of `hurry`.
     Stopped,
+    Login(Login),
     /// `total` counts all of the group that match.
     Items { rows: Vec<Item>, total: usize },
     Text(Secret),
@@ -247,8 +278,9 @@ pub enum Reply {
     Computers(Vec<Computer>),
     PairCode(Secret),
     About(About),
-    /// The vaults, and the computers that can make one.
-    Vaults { rows: Vec<Vault>, computers: Vec<String> },
+    /// What the computers have. `able` are those that can make a vault, and
+    /// `heard` says whether there is any computer that tells about this.
+    Remotes { rows: Vec<Remote>, able: Vec<String>, heard: bool },
     Files { rows: Vec<File>, total: usize },
     /// In megabytes.
     Space { free: u32, total: u32 },
@@ -292,23 +324,47 @@ pub struct Computer {
     pub label: String,
 }
 
-/// A vault on a computer.
+/// The sorts of things on a computer that the board can work with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sort {
+    Vault,
+    Machine,
+    Server,
+}
+
+/// Something on a computer that uses this board.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Vault {
+pub struct Remote {
+    pub sort: Sort,
     pub computer: String,
     pub id: String,
     pub name: String,
-    pub state: VaultState,
+    /// The server it is on, or what the computer says about it.
+    pub at: String,
+    pub state: State,
+    /// What the computer is doing with it now.
+    pub busy: Option<Wish>,
+    /// Why the last thing did not work, as the computer says it.
+    pub why: String,
+}
+
+/// Open, on or there; what that is called depends on its sort.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum State {
+    #[default]
+    Unknown,
+    Off,
+    On,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum VaultState {
-    Closed,
+pub enum Wish {
+    /// Opens a vault or starts a machine.
     Open,
-    /// The computer did not do yet what was asked.
-    Busy,
-    /// It tried, and it did not work.
-    Failed,
+    Close,
+    Delete,
+    /// Looks whether a server is there.
+    Check,
 }
 
 /// Something on the memory card.
@@ -345,6 +401,8 @@ pub struct Settings {
     pub panel: u8,
     /// The picture is on its side.
     pub wide: bool,
+    /// Dark letters on a light screen.
+    pub day: bool,
     /// Only while somebody types letters, so the keys are wider.
     pub wide_keys: bool,
     /// Quarters of an hour from UTC.
@@ -373,6 +431,7 @@ impl Default for Settings {
             off_after: 10,
             panel: panel::BGR | panel::TURNED,
             wide: false,
+            day: false,
             wide_keys: false,
             zone: 4,
             calibration: Calibration::default(),
@@ -401,7 +460,7 @@ impl Settings {
     /// For the storage of the board.
     pub fn to_bytes(&self) -> Vec<u8> {
         let [dark, lock, off] = [self.dark_after, self.lock_after, self.off_after].map(u16::to_le_bytes);
-        let switches = u8::from(self.wide_keys) | u8::from(self.wide) << 1;
+        let switches = u8::from(self.wide_keys) | u8::from(self.wide) << 1 | u8::from(self.day) << 2;
         let mut out = Vec::from([self.language as u8, self.light, dark[0], dark[1], lock[0], lock[1], off[0], off[1]]);
         out.extend([self.panel, switches, self.zone as u8]);
         out.extend(self.calibration.to_bytes());
@@ -423,6 +482,7 @@ impl Settings {
             off_after: two(6),
             panel: s[8] & 15,
             wide: s[9] & 2 != 0,
+            day: s[9] & 4 != 0,
             wide_keys: s[9] & 1 != 0,
             zone: (s[10] as i8).clamp(-48, 56),
             calibration: Calibration::from_bytes(rest).unwrap_or_default(),

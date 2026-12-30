@@ -6,7 +6,7 @@ use aes_gcm::{
 };
 use espcrypt_vault_core::{RandomSource, Vault};
 use esp_nvs::Key;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::storage::{PW_NAMESPACE, PersistentStore};
 
@@ -62,7 +62,26 @@ pub fn parity<T: esp_nvs::platform::Platform>(store: &mut PersistentStore<T>) ->
         & 1
 }
 
+/// How much there is on a side, and of which revision that is.
+fn size_key(side: u8) -> Key {
+    Key::from_slice(&[b's', b'0' + side])
+}
+
+/// The side changes in one write, and its size is another one. So every side
+/// has a size of its own, that is written before the change. A program that
+/// does not know of it only writes `tot`, with a later revision.
 pub fn total<T: esp_nvs::platform::Platform>(store: &mut PersistentStore<T>) -> usize {
+    let side = parity(store);
+    let own = store.read_blob(&PW_NAMESPACE, &size_key(side)).ok().flatten();
+    let own = own.as_deref().and_then(|own| own.split_first_chunk::<4>());
+    if let Some((total, of)) = own
+        && let Some(of) = of.first_chunk::<4>()
+    {
+        let (total, of, now) = (u32::from_le_bytes(*total), u32::from_le_bytes(*of), revision(store));
+        if of == now || of == now.wrapping_add(1) {
+            return total as usize;
+        }
+    }
     read_u32(store, "tot") as usize
 }
 
@@ -196,31 +215,36 @@ pub fn write_chunk<T: esp_nvs::platform::Platform, R: RandomSource>(
 pub fn commit<T: esp_nvs::platform::Platform>(store: &mut PersistentStore<T>, target: u8, count: usize, total: usize) -> Result<u32, &'static str> {
     let old = parity(store);
     let old_count = read_u32(store, "cnt") as usize;
-    write_u32(store, "cnt", count as u32)?;
-    write_u32(store, "tot", total as u32)?;
+    let next = revision(store).wrapping_add(1);
+    let mut size = [0; 8];
+    size[..4].copy_from_slice(&(total as u32).to_le_bytes());
+    size[4..].copy_from_slice(&next.to_le_bytes());
+    store.write_blob(&PW_NAMESPACE, &size_key(target), &size).map_err(|_| "encrypted storage is full")?;
     store
         .write_u8(&PW_NAMESPACE, &key_gen(), target)
         .map_err(|_| "encrypted storage is full")?;
+    write_u32(store, "cnt", count as u32)?;
+    write_u32(store, "tot", total as u32)?;
     if old != target {
         for index in 0..old_count.max(MAX_CHUNKS) {
             let _ = store.delete(&PW_NAMESPACE, &chunk_key(old, index));
         }
     }
-    let revision = revision(store).wrapping_add(1);
-    write_u32(store, "rev", revision)?;
+    write_u32(store, "rev", next)?;
     bump_slots(store);
-    Ok(revision)
+    Ok(next)
 }
 
 pub fn clear<T: esp_nvs::platform::Platform>(store: &mut PersistentStore<T>) -> u32 {
+    let _ = write_u32(store, "tot", 0);
     for side in 0..2 {
+        let _ = store.delete(&PW_NAMESPACE, &size_key(side));
         for index in 0..MAX_CHUNKS {
             let _ = store.delete(&PW_NAMESPACE, &chunk_key(side, index));
         }
     }
     let _ = store.delete(&PW_NAMESPACE, &Key::from_str("dk"));
     let _ = write_u32(store, "cnt", 0);
-    let _ = write_u32(store, "tot", 0);
     let revision = revision(store).wrapping_add(1);
     let _ = write_u32(store, "rev", revision);
     bump_slots(store);
@@ -236,4 +260,32 @@ fn bump_slots<T: esp_nvs::platform::Platform>(store: &mut PersistentStore<T>) {
         .unwrap_or(0)
         .wrapping_add(1);
     let _ = store.write_u32(&crate::storage::SLOT_NAMESPACE, &key, next);
+}
+
+/// What is there, and the other side to write to.
+#[cfg(feature = "chip-esp32")]
+pub struct Sides<'a, T: esp_nvs::platform::Platform, R> {
+    pub store: &'a mut PersistentStore<T>,
+    pub vault: &'a Vault,
+    pub rng: &'a mut R,
+}
+
+#[cfg(feature = "chip-esp32")]
+impl<T: esp_nvs::platform::Platform, R: RandomSource> espcrypt_vault_core::logins::Pieces for Sides<'_, T, R> {
+    fn size(&self) -> usize {
+        CHUNK
+    }
+
+    fn total(&mut self) -> usize {
+        total(self.store)
+    }
+
+    fn read(&mut self, index: usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        read_chunk(self.store, self.vault, self.rng, index).map(Zeroizing::new)
+    }
+
+    fn write(&mut self, index: usize, mut piece: Zeroizing<Vec<u8>>) -> Result<(), &'static str> {
+        let target = 1 - parity(self.store);
+        write_chunk(self.store, self.vault, self.rng, target, index, &mut piece)
+    }
 }

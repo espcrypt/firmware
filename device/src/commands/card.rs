@@ -9,7 +9,7 @@ use espcrypt_touch::board::{Kind, Problem, Reply, Secret};
 use espcrypt_vault_core::{HEADER_BYTES, NONCE_BYTES, SALT_BYTES, Splitter, Stream, TAG_BYTES, same};
 
 use super::{
-    screen::{done, problem},
+    screen::{STATIC, done, problem},
     *,
 };
 use crate::{
@@ -249,8 +249,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !self.vault.is_unlocked() {
             return Err(Problem::Other);
         }
-        // Passkeys only go all together, sealed as one.
-        if items.iter().any(|(_, kind)| *kind == Kind::Passkey) {
+        // Passkeys only go all together, sealed as one, and so do the logins.
+        if items.iter().any(|(_, kind)| matches!(kind, Kind::Passkey | Kind::Login)) {
             return Err(Problem::NotUsable);
         }
         let all = items.is_empty();
@@ -383,7 +383,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 Ok(bytes) => {
                     let name = path.rsplit('/').next().unwrap_or_default();
                     // Text shows as text, also in the app; the rest is a file.
-                    let app = if matches!(plain(&bytes), Reply::Text(_)) { "APIKEY" } else { "" };
+                    let app = if matches!(plain(&bytes), Reply::Text(_)) { STATIC } else { "" };
                     let data = Zeroizing::new(STANDARD.encode(&*bytes));
                     done(self.create_keyfile(Some(name), Some(app), Some(&data)).await)
                 }

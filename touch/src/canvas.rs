@@ -42,27 +42,55 @@ pub const fn rgb(c: u32) -> Color {
     Color((c >> 8 & 0xf800 | c >> 5 & 0x07e0 | c >> 3 & 0x001f) as u16)
 }
 
-// The colours of the app. The grey of a card is a little lighter: this kind of
-// screen shows dark colours poorly.
-pub const BG: Color = rgb(0x131318);
-pub const CARD: Color = rgb(0x26262f);
-pub const PRESSED: Color = rgb(0x454552);
-pub const FIELD: Color = rgb(0x0a0a0d);
-pub const LINE: Color = rgb(0x34343e);
-pub const INK: Color = rgb(0xf4f4f7);
-pub const TEXT: Color = rgb(0xd0d0d8);
-pub const MUTE: Color = rgb(0x9696a3);
-pub const ACCENT: Color = rgb(0xb4a0ff);
-pub const ACCENT_HI: Color = rgb(0xd6cbff);
-pub const ON_ACCENT: Color = rgb(0x1c1336);
-pub const WARN: Color = rgb(0xecaf45);
-pub const BAD: Color = rgb(0xee6262);
-pub const BAD_HI: Color = rgb(0xff9a9a);
-pub const GOOD: Color = rgb(0x4fd694);
-/// More colours of the app, to tell groups of things apart.
-pub const BLUE: Color = rgb(0x5cb8ff);
-pub const AMBER: Color = rgb(0xf0a94a);
-pub const PINK: Color = rgb(0xff8fb0);
+/// A colour by what it is for. What it looks like depends on whether the
+/// screen is dark or light.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Known(u8),
+    Own(Color),
+}
+
+impl Tone {
+    pub fn color(self, light: bool) -> Color {
+        match self {
+            Tone::Known(i) => TONES[usize::from(i)][usize::from(light)],
+            Tone::Own(color) => color,
+        }
+    }
+}
+
+macro_rules! tones {
+    ($($name:ident $dark:literal $light:literal)*) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        enum Which { $($name),* }
+        $(pub const $name: Tone = Tone::Known(Which::$name as u8);)*
+        const TONES: &[[Color; 2]] = &[$([rgb($dark), rgb($light)]),*];
+    };
+}
+
+// Dark is the app, light is the website: the same colours by day.
+tones! {
+    BG 0x131318 0xf7f7fa
+    SURFACE 0x1b1b22 0xffffff
+    RAISED 0x26262f 0xececf2
+    PRESSED 0x3a3a46 0xd6d6e0
+    KEY 0x26262f 0xffffff
+    FIELD 0x0f0f13 0xffffff
+    LINE 0x2c2c34 0xe3e3ea
+    RIM 0x3c3c45 0xc9c9d3
+    INK 0xf4f4f7 0x18181d
+    TEXT 0xd0d0d8 0x44444f
+    MUTE 0x9696a3 0x666672
+    FAINT 0x6b6b78 0x9696a3
+    ACCENT 0xb4a0ff 0x6446d6
+    ACCENT_HI 0xc6b7ff 0x5437c4
+    SOFT 0x2d2a3e 0xe6e0fb
+    ON_ACCENT 0x1c1336 0xffffff
+    BAD 0xee6262 0xc43434
+    BAD_SOFT 0x341f25 0xfbe4e4
+    BAD_INK 0xff8a8a 0xc43434
+    ON_BAD 0xffffff 0xffffff
+}
 
 impl Color {
     /// `part` of 15 of this colour over another one.
@@ -156,8 +184,8 @@ impl Canvas for Strip<'_> {
         for letter in text.chars() {
             if let Some(glyph) = font.glyph(letter) {
                 self.glyph(left + glyph.x, y + glyph.y, &glyph, color);
+                left += glyph.step;
             }
-            left += font.step();
         }
     }
 }

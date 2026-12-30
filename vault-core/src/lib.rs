@@ -4,6 +4,7 @@ extern crate alloc;
 
 mod container;
 mod items;
+pub mod logins;
 mod pbkdf2;
 mod rows;
 mod vault;

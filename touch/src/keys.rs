@@ -43,7 +43,7 @@ pub enum Shift {
 
 const PEEK: u8 = 10;
 /// What stays free around the keyboard.
-const RIM: i32 = 4;
+const FREE: i32 = 4;
 
 impl<G> Typing<G> {
     pub fn new(goal: G, title: Text, least: usize, most: usize) -> Self {
@@ -133,85 +133,93 @@ impl<G> Typing<G> {
     }
 
     pub fn view(&self, v: &mut View) {
-        let mut x = v.w;
+        let mut end = v.w - EDGE;
         if self.turns && !self.digits {
-            x -= 40;
-            v.icon_button(rect(x, 2, 36, 36), Act::Turn, Icon::Again, TEXT);
+            end = v.action(Act::Turn, if v.wide() { Text::Upright } else { Text::Sideways });
         }
-        v.title(v.say(self.title), v.w - x);
-        self.field(v, HEAD + if v.wide() { 3 } else { 6 });
+        v.title(v.say(self.title), end);
+        let mut y = HEAD;
+        self.field(v, y);
+        y += 42;
         if let Some(hint) = self.hint {
             let hint = v.say(hint);
-            let color = if self.wrong { BAD_HI } else { MUTE };
+            let color = if self.wrong { BAD_INK } else { MUTE };
             let wide = v.w - 2 * EDGE;
-            if !v.wide() {
-                v.block(EDGE, HEAD + 51, wide, &SMALL, color, hint);
-            } else if self.digits {
-                v.block(EDGE, HEAD + 54, 92, &SMALL, color, hint);
-            } else if SMALL.width(hint) <= wide {
-                v.text(EDGE, HEAD + 47, &SMALL, color, hint);
+            // Letters on their side leave room for one line of it.
+            if self.digits || !v.wide() || SMALL.width(hint) <= wide {
+                y = v.block(EDGE + 2, y + 3, wide, &SMALL, color, hint);
             }
         }
-        if self.digits { self.pad(v) } else { self.keyboard(v) }
+        if self.digits { self.pad(v, y + 6) } else { self.keyboard(v) }
     }
 
     fn field(&self, v: &mut View, y: i32) {
         let at = rect(EDGE, y, v.w - 2 * EDGE, 42);
-        v.round(at, 8, if self.wrong { BAD } else { LINE });
-        v.round(at.smaller(1), 7, FIELD);
-        let eye = if self.secret { 40 } else { 0 };
-        let most = ((at.w - 20 - eye) / LARGE.step()) as usize - 1;
+        v.edged(at, 8, FIELD, if self.wrong { BAD } else { ACCENT });
+        let eye = if self.secret { 34 } else { 0 };
+        // In a secret every sign has to be clear.
+        let font = if self.secret { &LARGE } else { &BODY };
         let count = self.text.chars().count();
+        let seen = |i: usize| !self.secret || self.show || (self.peek > 0 && i + 1 == count);
+        let sign = |i: usize, letter: char| if seen(i) { letter } else { '•' };
         // The end is what somebody is typing.
-        let skip = count.saturating_sub(most);
+        let mut room = at.w - 24 - eye;
+        let shown = self.text.chars().rev().enumerate().take_while(|(back, letter)| {
+            room -= font.step(sign(count - 1 - back, *letter));
+            room >= 0
+        });
+        let skip = count - shown.count();
         let mut x = at.x + 10;
         for (i, letter) in self.text.chars().enumerate().skip(skip) {
-            let seen = !self.secret || self.show || (self.peek > 0 && i + 1 == count);
             let mut one = [0; 4];
-            v.text(x, y + 9, &LARGE, INK, if seen { letter.encode_utf8(&mut one) } else { "•" });
+            let letter = sign(i, letter);
+            v.text(x, y + (at.h - font.line()) / 2, font, INK, letter.encode_utf8(&mut one));
             one.zeroize();
-            x += LARGE.step();
+            x += font.step(letter);
         }
-        v.fill(rect(x + 1, y + 10, 2, 22), ACCENT);
+        v.fill(rect(x + 1, y + 11, 2, 20), ACCENT);
         if self.secret {
-            let icon = if self.show { Icon::Hidden } else { Icon::Eye };
-            v.touch(rect(at.right() - 46, y, 46, 42), Act::Show);
-            v.icon(at.right() - 34, y + 9, icon, MUTE);
+            let down = v.touch(rect(at.right() - 44, y, 44, 42), Act::Show);
+            let icon = if self.show { Icon::EyeOff } else { Icon::Eye };
+            v.icon(rect(at.right() - 34, y, 26, 42), icon, if down { ACCENT } else { MUTE });
         }
     }
 
-    fn pad(&self, v: &mut View) {
-        // Next to the digits when there is no room under them.
-        let on_side = v.wide();
-        let (left, wide, high, top) = if on_side { (108, 48, 45, v.h - 3 * 50) } else { (EDGE, 70, 44, v.h - 4 * 49) };
-        let at = |column: i32, row: i32| rect(left + column * (wide + 5), top + row * (high + 5), wide, high);
+    /// Large digits over all that is left of the screen: three across under
+    /// each other, or four across on its side.
+    fn pad(&self, v: &mut View, top: i32) {
+        const SPACE: i32 = 5;
+        let (across, down) = if v.wide() { (4, 3) } else { (3, 4) };
+        let wide = (v.w - 2 * EDGE - (across - 1) * SPACE) / across;
+        let high = (v.h - FREE - top - (down - 1) * SPACE) / down;
+        let at = |column: i32, row: i32| rect(EDGE + column * (wide + SPACE), top + row * (high + SPACE), wide, high);
         for (i, sign) in ('1'..='9').enumerate() {
             let i = i as i32;
-            key(v, at(i % 3, i / 3), Act::Key(sign), sign.encode_utf8(&mut [0; 4]), CARD);
+            key(v, at(i % 3, i / 3), Act::Key(sign), sign.encode_utf8(&mut [0; 4]));
         }
-        let [erase, zero, enter] = if on_side { [(3, 0), (3, 1), (3, 2)] } else { [(0, 3), (1, 3), (2, 3)] };
-        v.icon_button(at(erase.0, erase.1), Act::Erase, Icon::Erase, INK);
-        key(v, at(zero.0, zero.1), Act::Key('0'), "0", CARD);
+        let [erase, zero, enter] = if v.wide() { [(3, 0), (3, 1), (3, 2)] } else { [(0, 3), (1, 3), (2, 3)] };
+        other(v, at(erase.0, erase.1), Act::Erase, Icon::Erase, TEXT);
+        key(v, at(zero.0, zero.1), Act::Key('0'), "0");
         self.enter(v, at(enter.0, enter.1));
     }
 
     fn enter(&self, v: &mut View, at: Rect) {
         let down = v.touch(at, Act::Enter);
         let (under, ink) = match (self.enough(), down) {
-            (false, _) => (CARD, MUTE),
+            (false, _) => (SURFACE, FAINT),
             (true, false) => (ACCENT, ON_ACCENT),
             (true, true) => (ACCENT_HI, ON_ACCENT),
         };
-        v.round(at, 6, under);
-        v.icon(at.x + (at.w - 24) / 2, at.y + (at.h - 24) / 2, Icon::Check, ink);
+        v.edged(at, 7, under, if self.enough() { under } else { LINE });
+        if at.w > 50 { v.large_icon(at, Icon::Check, ink) } else { v.icon(at, Icon::Check, ink) }
     }
 
     fn keyboard(&self, v: &mut View) {
         // A finger cannot reach the very edge: the case is higher there.
         let high = if v.wide() { 33 } else { 43 };
-        let top = v.h - RIM - 4 * high;
+        let top = v.h - FREE - 4 * high;
         let rows = rows(self.layer, v.language);
-        let wide = (v.w - 2 * RIM) / 10;
+        let wide = (v.w - 2 * FREE) / 10;
         for (row, signs) in rows.into_iter().enumerate() {
             let count = signs.chars().count() as i32;
             let left = (v.w - count * wide) / 2;
@@ -219,7 +227,7 @@ impl<G> Typing<G> {
             for (i, sign) in signs.chars().enumerate() {
                 let at = rect(left + i as i32 * wide, y, wide, high);
                 let shown = if self.shift != Shift::Off { upper(sign) } else { sign };
-                key(v, at.smaller(1), Act::Key(sign), shown.encode_utf8(&mut [0; 4]), CARD);
+                key(v, at.smaller(1), Act::Key(sign), shown.encode_utf8(&mut [0; 4]));
             }
             // The last row has a larger key on both sides.
             if row == 2 {
@@ -229,14 +237,14 @@ impl<G> Typing<G> {
                         let color = match self.shift {
                             Shift::Off => TEXT,
                             Shift::Once => ACCENT,
-                            Shift::Stay => WARN,
+                            Shift::Stay => ACCENT_HI,
                         };
-                        v.icon_button(rect(RIM, y, side - RIM, high).smaller(1), Act::Shift, Icon::Shift, color);
+                        other(v, rect(FREE, y, side - FREE, high).smaller(1), Act::Shift, Icon::Shift, color);
                     }
-                    Layer::Signs => word(v, rect(RIM, y, side - RIM, high), Act::Layer(Layer::MoreSigns), "{&}"),
-                    Layer::MoreSigns => word(v, rect(RIM, y, side - RIM, high), Act::Layer(Layer::Signs), "123"),
+                    Layer::Signs => word(v, rect(FREE, y, side - FREE, high), Act::Layer(Layer::MoreSigns), "{&}"),
+                    Layer::MoreSigns => word(v, rect(FREE, y, side - FREE, high), Act::Layer(Layer::Signs), "123"),
                 }
-                v.icon_button(rect(end, y, v.w - RIM - end, high).smaller(1), Act::Erase, Icon::Erase, TEXT);
+                other(v, rect(end, y, v.w - FREE - end, high).smaller(1), Act::Erase, Icon::Erase, TEXT);
             }
         }
         let y = top + 3 * high;
@@ -255,10 +263,10 @@ impl<G> Typing<G> {
         } else {
             word(v, letters, Act::Layer(Layer::Accents), "éüñ");
         }
-        key(v, comma.smaller(1), Act::Key(','), ",", CARD);
-        key(v, space.smaller(1), Act::Key(' '), "", CARD);
+        key(v, comma.smaller(1), Act::Key(','), ",");
+        key(v, space.smaller(1), Act::Key(' '), "");
         v.fill(rect(space.x + 14, y + high / 2 + 4, space.w - 28, 2), MUTE);
-        key(v, dot.smaller(1), Act::Key('.'), ".", CARD);
+        key(v, dot.smaller(1), Act::Key('.'), ".");
         self.enter(v, enter.smaller(1));
         // The key under a finger is not to be seen, so it is shown above it.
         if let Some(Act::Key(sign)) = v.pressed
@@ -269,27 +277,35 @@ impl<G> Typing<G> {
                 let x = (place.0 - 20).clamp(0, v.w - 40);
                 let at = rect(x, top + place.1 * high - 46, 40, 44);
                 v.round(at, 8, ACCENT);
-                v.middle(at, &LARGE, ON_ACCENT, shown.encode_utf8(&mut [0; 4]));
+                v.middle(at, &TITLE, ON_ACCENT, shown.encode_utf8(&mut [0; 4]));
             }
         }
     }
 }
 
-fn key(v: &mut View, at: Rect, act: Act, sign: &str, color: Color) {
+fn key(v: &mut View, at: Rect, act: Act, sign: &str) {
     let down = v.touch(at.smaller(-1), act);
-    v.round(at, 5, if down { ACCENT } else { color });
-    v.middle(at, &LARGE, if down { ON_ACCENT } else { INK }, sign);
+    v.edged(at, 7, if down { ACCENT } else { KEY }, if down { ACCENT } else { LINE });
+    let font = if at.w > 50 && sign.bytes().all(|sign| sign.is_ascii_digit()) { &NUMBERS } else { &TITLE };
+    v.middle(at, font, if down { ON_ACCENT } else { INK }, sign);
+}
+
+/// A key that does something else than typing a sign.
+fn other(v: &mut View, at: Rect, act: Act, icon: Icon, tone: Tone) {
+    let down = v.touch(at.smaller(-1), act);
+    v.edged(at, 7, if down { PRESSED } else { SURFACE }, LINE);
+    if at.w > 50 { v.large_icon(at, icon, tone) } else { v.icon(at, icon, tone) }
 }
 
 fn word(v: &mut View, at: Rect, act: Act, text: &str) {
     let down = v.touch(at, act);
-    v.round(at.smaller(1), 5, if down { PRESSED } else { LINE });
-    v.middle(at.smaller(1), &BODY, TEXT, text);
+    v.edged(at.smaller(1), 7, if down { PRESSED } else { SURFACE }, LINE);
+    v.middle(at.smaller(1), &SMALL, TEXT, text);
 }
 
 /// The middle of a key and its row.
 fn place(layer: Layer, language: Language, sign: char, w: i32) -> Option<(i32, i32)> {
-    let wide = (w - 2 * RIM) / 10;
+    let wide = (w - 2 * FREE) / 10;
     rows(layer, language).into_iter().zip(0..).find_map(|(signs, row)| {
         let count = signs.chars().count() as i32;
         let index = signs.chars().position(|s| s == sign)? as i32;
