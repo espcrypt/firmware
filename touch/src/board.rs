@@ -176,6 +176,8 @@ pub struct Doing {
     pub wish: Wish,
     /// How many seconds already.
     pub time: u16,
+    /// How far it is, of 100.
+    pub part: Option<u8>,
     /// It is done now, or why that did not work.
     pub end: Option<Result<(), String>>,
 }
@@ -717,6 +719,16 @@ pub struct Remote {
     pub why: String,
 }
 
+/// What a computer says about how far it is, such as "Copying 40%": the text,
+/// and the number of the 100.
+pub fn part(note: &str) -> (&str, Option<u8>) {
+    let split = note.strip_suffix('%').map(|note| note.split_at(note.trim_end_matches(|sign: char| sign.is_ascii_digit()).len()));
+    match split.and_then(|(text, part)| Some((text.trim_end(), part.parse().ok()?))) {
+        Some((text, part)) if part <= 100 => (text, Some(part)),
+        _ => (note, None),
+    }
+}
+
 impl Remote {
     /// Something on a server is one thing, also when more computers tell of it.
     /// The one where something happens with it, or that has it open, goes first.
@@ -745,7 +757,8 @@ impl Remote {
     /// The same thing, maybe through another computer.
     pub fn is(&self, other: &Remote) -> bool {
         let at = |computer: &str, id: &str| self.computer == computer && self.id == id || self.others.iter().any(|v| v.0 == computer && v.1 == id);
-        self.sort == other.sort && at(&other.computer, &other.id)
+        // One that is being made has no id yet.
+        self.sort == other.sort && at(&other.computer, &other.id) && (!self.id.is_empty() || self.name == other.name)
     }
 
     /// Goes on with it through this computer, or without a name through the
@@ -775,6 +788,8 @@ pub enum State {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Wish {
+    /// Something new, that is not there yet.
+    Make,
     /// Opens a vault or starts a machine.
     Open,
     Close,

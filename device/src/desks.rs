@@ -7,7 +7,7 @@ use core::cell::RefCell;
 
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_time::{Duration, Instant};
-use espcrypt_touch::board::{Computer, Doing, Remote, Reply, Sort, Spot, State, Wish};
+use espcrypt_touch::board::{Computer, Doing, Remote, Reply, Sort, Spot, State, Wish, part};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -85,7 +85,7 @@ struct Asked {
 impl Asked {
     fn end(&self, end: Result<(), String>) -> (Instant, Doing) {
         let doing =
-            Doing { id: self.id, sort: self.sort, name: self.name.clone(), wish: self.wish, time: seconds(self.since), end: Some(end) };
+            Doing { id: self.id, sort: self.sort, name: self.name.clone(), wish: self.wish, time: seconds(self.since), part: None, end: Some(end) };
         (Instant::now(), doing)
     }
 }
@@ -201,6 +201,7 @@ fn wish_of(name: &str) -> Option<Wish> {
         "close" => Wish::Close,
         "delete" => Wish::Delete,
         "check" => Wish::Check,
+        "create" => Wish::Make,
         _ => return None,
     })
 }
@@ -211,6 +212,7 @@ fn verb(wish: Wish) -> &'static str {
         Wish::Close => "close",
         Wish::Delete => "delete",
         Wish::Check => "check",
+        Wish::Make => "create",
     }
 }
 
@@ -326,7 +328,9 @@ pub fn report(who: [u8; 8], paired_as: Option<String>, mut told: Report) -> Valu
 /// What the computers are doing, for the pages: first what was asked here.
 pub fn doing() -> Option<Doing> {
     with(|all| {
-        let since = |id, sort, name: &str, wish, since| Doing { id, sort, name: name.into(), wish, time: seconds(since), end: None };
+        let since = |id, sort, name: &str, wish, since, note: &str| {
+            Doing { id, sort, name: name.into(), wish, time: seconds(since), part: part(note).1, end: None }
+        };
         if let Some((at, doing)) = &all.ended
             && at.elapsed() < ENDED
         {
@@ -334,10 +338,10 @@ pub fn doing() -> Option<Doing> {
         }
         all.ended = None;
         if let Some(asked) = all.asked.iter().rev().find(|asked| asked.failed.is_none()) {
-            return Some(since(asked.id, asked.sort, &asked.name, asked.wish, asked.since));
+            return Some(since(asked.id, asked.sort, &asked.name, asked.wish, asked.since, &asked.note));
         }
         let works = all.desks.iter().flat_map(|desk| &desk.works);
-        works.max_by_key(|work| work.id).map(|work| since(work.id, work.sort, &work.name, work.wish, work.since))
+        works.max_by_key(|work| work.id).map(|work| since(work.id, work.sort, &work.name, work.wish, work.since, &work.note))
     })
 }
 
@@ -396,7 +400,8 @@ pub fn look(sort: Sort) -> Reply {
             }
             // A vault that is being made.
             for asked in asked().filter(|asked| asked.thing.is_empty()) {
-                let mut row = new("", &asked.name);
+                let server = asked.what["server"].as_str().and_then(|id| desk.spots.iter().find(|spot| spot.0 == id));
+                let mut row = Remote { at: server.map(|spot| spot.1.clone()).unwrap_or_default(), ..new("", &asked.name) };
                 asked.tell(&mut row);
                 rows.push(row);
             }
@@ -487,7 +492,7 @@ impl Desks {
                     let state = if asked.wish == Wish::Open { State::On } else { State::Off };
                     desk.things.iter_mut().filter(|thing| is(thing)).for_each(|thing| thing.state = state);
                 }
-                Wish::Check => {}
+                Wish::Check | Wish::Make => {}
             }
         }
     }
@@ -501,7 +506,9 @@ impl Desks {
         let mut works = Vec::new();
         for busy in told.iter().take(MOST) {
             let Some((sort, _)) = SORTS.iter().find(|known| known.1 == busy.sort) else { continue };
-            let Some(wish) = wish_of(&busy.what) else { continue };
+            // The app calls it opening, also when it is not there yet.
+            let wish = if busy.id.is_empty() && busy.what == "open" { Some(Wish::Make) } else { wish_of(&busy.what) };
+            let Some(wish) = wish else { continue };
             let (name, note) = (short(&busy.name, 48), short(&busy.text, 80));
             let same = |thing: &str, called: &str| thing == busy.id && (!thing.is_empty() || called == name);
             let mine = |asked: &&mut Asked| {
@@ -584,7 +591,7 @@ pub fn make(spot: &Spot, name: &str, megabytes: u32) -> bool {
         if !spot.server.is_empty() {
             what["server"] = spot.server.as_str().into();
         }
-        all.ask(who, Sort::Vault, "", name, Wish::Open, what);
+        all.ask(who, Sort::Vault, "", name, Wish::Make, what);
         true
     })
 }

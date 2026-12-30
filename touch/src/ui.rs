@@ -145,6 +145,8 @@ enum After {
     Name(String),
     /// The same for a folder of the card.
     Folder(String),
+    /// The page of what is being made now comes in its place.
+    Making(Remote),
 }
 
 pub struct Ui {
@@ -1165,7 +1167,20 @@ impl Ui {
                 Act::Yes => {
                     let (spot, name) = (new.spots[new.spot].clone(), new.name.clone());
                     let megabytes = SIZES[new.size];
-                    self.wait(Job::MakeVault { spot, name, megabytes }, Text::Searching, After::Close(1), board);
+                    let made = Remote {
+                        sort: Sort::Vault,
+                        computer: spot.computer.clone(),
+                        id: String::new(),
+                        others: Vec::new(),
+                        name: name.clone(),
+                        at: spot.name.clone(),
+                        state: State::Off,
+                        busy: Some(Wish::Make),
+                        time: 0,
+                        note: String::new(),
+                        why: String::new(),
+                    };
+                    self.wait(Job::MakeVault { spot, name, megabytes }, Text::Searching, After::Making(made), board);
                 }
                 _ => {}
             },
@@ -2096,6 +2111,7 @@ impl Ui {
             (After::Name(name), Some(Page::Item(page))) if page.item.kind == Kind::Passkey => page.item.detail = name,
             (After::Name(name), Some(Page::Item(page))) => page.item.label = name,
             (After::Folder(folder), Some(Page::Card(card))) => card.open(folder),
+            (After::Making(made), Some(page)) => *page = Page::Remote(made, Vec::new()),
             _ => {}
         }
         self.stop_choosing();

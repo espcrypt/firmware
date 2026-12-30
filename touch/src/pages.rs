@@ -779,6 +779,7 @@ impl Actions {
 /// What a computer is doing with it.
 fn work(sort: Sort, wish: Wish) -> Text {
     match (wish, sort) {
+        (Wish::Make, _) => Text::Making,
         (Wish::Open, Sort::Machine) => Text::Starting,
         (Wish::Open, _) => Text::Opening,
         (Wish::Close, Sort::Machine) => Text::Stopping,
@@ -791,6 +792,7 @@ fn work(sort: Sort, wish: Wish) -> Text {
 /// What it is once that is done.
 pub fn worked(doing: &Doing) -> Option<Text> {
     Some(match (doing.wish, doing.sort) {
+        (Wish::Make, _) => Text::MadeIt,
         (Wish::Open, Sort::Machine) => Text::On,
         (Wish::Open, _) => Text::VaultOpen,
         (Wish::Close, Sort::Machine) => Text::Stopped,
@@ -810,6 +812,7 @@ fn passed(time: u16) -> String {
 fn state(remote: &Remote) -> (Text, bool) {
     let text = match (remote.busy, remote.sort, remote.state) {
         (Some(wish), sort, _) => work(sort, wish),
+        _ if remote.id.is_empty() && !remote.computer.is_empty() => Text::NotMade,
         (None, _, State::Unknown) => Text::Unknown,
         (None, Sort::Vault, State::On) => Text::VaultOpen,
         (None, Sort::Vault, State::Off) => Text::VaultClosed,
@@ -870,7 +873,10 @@ impl Remotes {
         for (i, remote) in self.place.shown(all, fit) {
             let (text, lit) = state(remote);
             let value = match remote.busy {
-                Some(_) => format!("{} {}", v.say(text), passed(remote.time)),
+                Some(_) => match part(&remote.note).1 {
+                    Some(part) => format!("{} {part}%", v.say(text)),
+                    None => format!("{} {}", v.say(text), passed(remote.time)),
+                },
                 None if remote.computer.is_empty() => String::new(),
                 None => v.say(text).into(),
             };
@@ -1168,8 +1174,17 @@ fn remote_page(v: &mut View, remote: &Remote, able: &[Spot]) {
     let y = stand(v, remote_icon(remote), lit, if known { Text::Offline } else { text }, &whereabouts(remote));
     if remote.busy.is_some() {
         // It can take a while, and the computer knows best with what.
-        let y = v.center(y + 4, &LARGE, INK, &passed(remote.time));
-        v.center(y + 4, &SMALL, MUTE, if remote.note.is_empty() { v.say(Text::ComputerBusy) } else { &remote.note });
+        let time = passed(remote.time);
+        let (note, part) = part(&remote.note);
+        let mut y = v.center(y + 4, &LARGE, INK, &part.map_or_else(|| time.clone(), |part| format!("{part}%")));
+        if let Some(part) = part {
+            v.bar(rect(30, y + 4, v.w - 60, 10), part, ACCENT);
+            y += 16;
+        }
+        y = v.center(y + 4, &SMALL, MUTE, if note.is_empty() { v.say(Text::ComputerBusy) } else { note });
+        if part.is_some() {
+            v.center(y + 2, &SMALL, MUTE, &time);
+        }
         return;
     }
     let mut low = low(v);
@@ -1440,7 +1455,7 @@ fn home(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
     let status = &ui.status;
     if status.lock == Lock::Open {
         if let Some(doing) = status.doing.as_ref().filter(|doing| doing.end.is_none()) {
-            let time = passed(doing.time);
+            let time = doing.part.map_or_else(|| passed(doing.time), |part| format!("{part}%"));
             let room = v.w - 2 * EDGE - 96;
             let wide = SMALL.width(&time);
             let what = format!("{}: {}", doing.name, v.say(work(doing.sort, doing.wish)));
