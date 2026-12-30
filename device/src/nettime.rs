@@ -1,7 +1,7 @@
-//! Asks the internet what time it is, for the codes, when no computer told it.
-//! Nobody signs the answer. So it never takes the place of what a computer or
-//! somebody at the screen said, and a clock that ran on while the board slept
-//! only moves a little.
+//! Asks the internet what time it is, for the codes: after a start, after a
+//! sleep, in which the clock of the board can go minutes wrong, and then every
+//! hour. Nobody signs the answer. So what a computer or somebody at the screen
+//! just said goes first, and a time that the board has only moves a little.
 
 use embassy_net::{
     IpEndpoint,
@@ -19,7 +19,10 @@ const TO_1970: u32 = 2_208_988_800;
 /// It cannot be earlier than when this was written.
 const EARLIEST: u32 = 1_798_000_000;
 /// A clock that ran on during a sleep is not further off than this.
-const OFF: u64 = 10 * 60;
+const OFF: u64 = 15 * 60;
+const HOUR: u64 = 60 * 60;
+/// After one that did not work.
+const FIRST: u64 = 15;
 
 /// The time in an answer to the question with this mark.
 fn told(mark: [u8; 8], packet: &[u8]) -> Option<u32> {
@@ -71,21 +74,20 @@ async fn ask(net: Net) -> Option<u32> {
 pub struct Clock {
     next: Instant,
     pause: u64,
-    done: bool,
 }
 
 impl Clock {
     pub const fn new() -> Self {
-        Self { next: Instant::from_ticks(0), pause: 15, done: false }
+        Self { next: Instant::from_ticks(0), pause: FIRST }
     }
 
     pub fn wants(&self) -> bool {
-        !self.done && !crate::usage::is_sure()
+        !crate::usage::is_sure() && Instant::now() >= self.next
     }
 
     /// Asks when it is time for that.
     pub async fn set(&mut self, net: Net) {
-        if !self.wants() || Instant::now() < self.next || !is_up(net) {
+        if !self.wants() || !is_up(net) {
             return;
         }
         let unix = ask(net).await.map(u64::from);
@@ -95,10 +97,10 @@ impl Clock {
             && crate::usage::now().is_none_or(|now| now.abs_diff(unix) <= OFF)
         {
             crate::usage::guess_time(unix);
-            self.done = true;
+            (self.next, self.pause) = (Instant::now() + Duration::from_secs(HOUR), FIRST);
             return;
         }
         self.next = Instant::now() + Duration::from_secs(self.pause);
-        self.pause = (self.pause * 2).min(60 * 60);
+        self.pause = (self.pause * 2).min(HOUR);
     }
 }

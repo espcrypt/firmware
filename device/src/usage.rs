@@ -34,13 +34,16 @@ const CACHE_MAX: usize = 96;
 
 static CLOCK_BASE: AtomicU32 = AtomicU32::new(0);
 static CLOCK_SET: AtomicBool = AtomicBool::new(false);
-/// A computer or somebody at the screen said what time it is.
-static SURE: AtomicBool = AtomicBool::new(false);
+/// When a computer or somebody at the screen last said what time it is, in
+/// seconds since the start; 0 for never.
+static TOLD: AtomicU32 = AtomicU32::new(0);
+/// After this long it is good to hear it again.
+const SURE: u32 = 60 * 60;
 
 /// The computer tells the board the time; kept as an offset from uptime.
 pub fn set_time(unix: u64) {
     guess_time(unix);
-    SURE.store(true, Ordering::Relaxed);
+    TOLD.store((Instant::now().as_secs() as u32).max(1), Ordering::Relaxed);
 }
 
 /// The time as far as the board can tell itself: good to use until a computer
@@ -51,7 +54,8 @@ pub fn guess_time(unix: u64) {
 }
 
 pub fn is_sure() -> bool {
-    SURE.load(Ordering::Relaxed)
+    let told = TOLD.load(Ordering::Relaxed);
+    told != 0 && (Instant::now().as_secs() as u32).wrapping_sub(told) < SURE
 }
 
 pub fn now() -> Option<u64> {
