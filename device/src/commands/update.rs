@@ -29,6 +29,7 @@ pub(super) struct Coming {
 }
 
 const NOT_RUNNING: &str = "no firmware update is running";
+const NO_MEMORY: &str = "not enough free memory; try again";
 const NO_ROOM: &str = "not enough free storage for an update without a cable: connect the board with a cable";
 
 /// Whether it is signed firmware for this board, and with `newer` also newer
@@ -84,8 +85,12 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     pub(super) fn update_write(&mut self, encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
-        let mut part = Vec::new();
-        let good = STANDARD.decode_vec(encoded.unwrap_or(""), &mut part).is_ok();
+        let (encoded, mut part) = (encoded.unwrap_or(""), Vec::new());
+        if part.try_reserve_exact(encoded.len() / 4 * 3 + 3).is_err() {
+            self.update_stop();
+            return (false, Some(NO_MEMORY), Value::Null);
+        }
+        let good = STANDARD.decode_vec(encoded, &mut part).is_ok();
         self.update_add(if good && part.len() <= SECTOR { &part } else { &[] })
     }
 
@@ -104,7 +109,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let mut rest = part;
         while !rest.is_empty() {
             if coming.page.is_empty() {
-                coming.page.reserve_exact(SECTOR);
+                if coming.page.try_reserve_exact(SECTOR).is_err() {
+                    self.update_stop();
+                    return (false, Some(NO_MEMORY), Value::Null);
+                }
                 coming.page.resize(SECTOR - staged::ROOM, 0);
             }
             let (now, later) = rest.split_at(rest.len().min(SECTOR - coming.page.len()));

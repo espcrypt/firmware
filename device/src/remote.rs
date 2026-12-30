@@ -60,16 +60,99 @@ fn error_vec(reason: &'static str) -> Result<Vec<u8>, ()> {
 /// are there together. Tells whether there is memory for it.
 fn room_for_one(request: &mut Vec<u8>) -> bool {
     let length = request.len();
-    length < request.capacity() || {
-        let next = [HELLO_CAP, 4096, 12_288, REQUEST_CAP].into_iter().find(|step| *step > length).unwrap_or(length + 1);
-        request.try_reserve_exact(next - length).is_ok()
+    if length < request.capacity() {
+        return true;
     }
+    let next = [HELLO_CAP, 4096, 8192, 12_288, REQUEST_CAP].into_iter().find(|step| *step > length).unwrap_or(length + 1);
+    let mut larger = Vec::new();
+    if larger.try_reserve_exact(next).is_err() {
+        return false;
+    }
+    larger.extend_from_slice(request);
+    // Over the cable it is not encrypted, so nothing of it stays behind.
+    request.zeroize();
+    *request = larger;
+    true
 }
 
 /// Instead of an answer that there is no memory for, to the same question.
 fn no_room(answer: &[u8]) -> Vec<u8> {
     let id = answer.iter().position(|byte| *byte == b',').unwrap_or(0);
     [&answer[..id], br#","ok":false,"error":"not enough free memory; try again","result":null}"#].concat()
+}
+
+/// The longest request over the cable.
+#[cfg(feature = "chip-esp32")]
+const CABLE_CAP: usize = 12_288;
+
+/// One request over the cable, with the answer on the heap.
+#[cfg(feature = "chip-esp32")]
+async fn over_cable(handler: &mut SharedDeviceHandler<'static, crate::layout::Board>, request: &[u8]) -> Vec<u8> {
+    let Ok(mut answer) = handler.handle(request).await;
+    let mut out = Vec::new();
+    if out.try_reserve_exact(answer.len() + 1).is_ok() {
+        out.extend_from_slice(&answer);
+    } else {
+        out = no_room(&answer);
+    }
+    answer.as_mut_slice().fill(0);
+    out
+}
+
+/// The cable of a board with little memory. What a request and its answer take
+/// is only gone from it for as long as there is one: most of the time nothing
+/// comes over the cable, and Wi-Fi and the memory card need it more.
+#[cfg(feature = "chip-esp32")]
+pub async fn serve_cable<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    handler: &mut SharedDeviceHandler<'static, crate::layout::Board>,
+) {
+    let mut request: Vec<u8> = Vec::new();
+    let mut input = [0u8; 128];
+    // The rest of a line that was too long goes by.
+    let mut skips = false;
+    loop {
+        let count = match reader.read(&mut input).await {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for &byte in &input[..count] {
+            let mut reply = match byte {
+                b'\r' => continue,
+                b'\n' if core::mem::take(&mut skips) || request.is_empty() => continue,
+                b'\n' => {
+                    let reply = Box::pin(over_cable(handler, &request)).await;
+                    request.zeroize();
+                    request = Vec::new();
+                    reply
+                }
+                _ if skips => continue,
+                _ if request.len() < CABLE_CAP && room_for_one(&mut request) => {
+                    request.push(byte);
+                    continue;
+                }
+                _ => {
+                    let long = request.len() >= CABLE_CAP;
+                    request.zeroize();
+                    request = Vec::new();
+                    skips = true;
+                    match handler.too_large() {
+                        Ok(answer) if long => Vec::from(answer.as_slice()),
+                        _ => no_room(br#"{"id":0,"#),
+                    }
+                }
+            };
+            reply.push(b'\n');
+            let sent = writer.write_all(&reply).await;
+            reply.zeroize();
+            if sent.is_err() || writer.flush().await.is_err() {
+                return;
+            }
+            handler.after_response().await;
+        }
+        input.fill(0);
+    }
 }
 
 impl SessionHandler {

@@ -18,14 +18,16 @@ pub struct Room {
     to: Vec<u8>,
 }
 
+/// Without the memory for it the board says so, and goes on.
+fn buffer(count: usize) -> Result<Vec<u8>, Problem> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(count).map_err(|_| Problem::Memory)?;
+    bytes.resize(count, 0);
+    Ok(bytes)
+}
+
 impl Room {
     pub fn new() -> Result<Room, Problem> {
-        let buffer = |count| {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(count).map_err(|_| Problem::Memory)?;
-            bytes.resize(count, 0);
-            Ok(bytes)
-        };
         Ok(Room { from: buffer(4096)?, to: buffer(1024)? })
     }
 }
@@ -75,13 +77,13 @@ fn answer(asked: &[u8], packet: &[u8]) -> Option<[u8; 4]> {
 pub async fn find(net: Net, host: &str) -> Result<IpAddress, Problem> {
     let servers = net.config_v4().ok_or(Problem::NoWifi)?.dns_servers;
     let (mut from_about, mut to_about) = ([PacketMetadata::EMPTY; 2], [PacketMetadata::EMPTY; 1]);
-    let (mut from, mut to) = (alloc::vec![0; 512], [0; 96]);
+    let (mut from, mut to) = (buffer(512)?, [0; 96]);
     let mut socket = UdpSocket::new(net, &mut from_about, &mut from, &mut to_about, &mut to);
     socket.bind(0).map_err(|_| Problem::Other)?;
     let mut id = [0; 2];
     crate::entropy::random(&mut id);
     let asked = question(id, host);
-    let mut packet = alloc::vec![0; 512];
+    let mut packet = buffer(512)?;
     for _ in 0..2 {
         for server in &servers {
             let server = IpEndpoint::new((*server).into(), 53);

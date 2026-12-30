@@ -194,7 +194,7 @@ impl Disk {
     /// Whole sectors go past the ones that are kept. Gives how many.
     fn whole(&mut self, bytes: usize) -> Option<(u32, usize)> {
         let at = (self.place / SECTOR as u64) as u32;
-        let count = (bytes / SECTOR).min(RUN).min(self.sectors.saturating_sub(at) as usize);
+        let count = (bytes / SECTOR).min(self.run.len()).min(self.sectors.saturating_sub(at) as usize);
         (self.place % SECTOR as u64 == 0 && count > 1).then_some((at, count))
     }
 
@@ -443,8 +443,9 @@ pub async fn open() -> Result<Files> {
 
 fn open_with(card: Held, first: u32, sectors: u32) -> Result<Files> {
     static CLOCK: Clock = Clock;
-    let run = alloc::vec![Block::new(); RUN];
-    let disk = Disk { card, first, sectors, place: 0, kept: Vec::with_capacity(KEPT), turn: 0, run };
+    let mut kept = Vec::new();
+    kept.try_reserve_exact(KEPT).map_err(|_| Problem::Memory)?;
+    let disk = Disk { card, first, sectors, place: 0, kept, turn: 0, run: some()? };
     FileSystem::new(disk, FsOptions::new().time_provider(&CLOCK)).map_err(|error| match wrong(error) {
         Problem::NoCard => Problem::NoCard,
         _ => Problem::OtherCard,
@@ -1096,7 +1097,7 @@ pub fn read(files: &Files, path: &str, most: u64) -> Result<Vec<u8>> {
         return Err(Problem::TooLarge);
     }
     file.seek(SeekFrom::Start(0)).map_err(wrong)?;
-    let mut bytes = alloc::vec![0u8; size as usize];
+    let mut bytes = buffer(size as usize)?;
     file.read_exact(&mut bytes).map_err(wrong)?;
     Ok(bytes)
 }
@@ -1216,12 +1217,12 @@ async fn space() -> Result<Reply> {
             return Ok(Reply::Space { free: megabytes(free), total });
         }
     }
-    let mut run = alloc::vec![Block::new(); RUN];
+    let mut run = some()?;
     let size = wide;
     let (mut at, mut left, mut free) = (reserved, clusters + 2, 0);
     while left > 0 {
         read(at, &mut run)?;
-        at += RUN as u32;
+        at += run.len() as u32;
         for block in &run {
             let count = left.min((SECTOR / size) as u32);
             let entries = block.contents.chunks_exact(size).take(count as usize);
@@ -1390,6 +1391,23 @@ impl Blocks {
     }
 }
 
+/// Sectors for in between. With little memory left it are fewer, which is only
+/// slower, and there has to be some for everything else: without that the
+/// board starts again.
+fn some() -> Result<Vec<Block>> {
+    const SPARE: usize = 8 * 1024;
+    let mut count = RUN;
+    while count > 1 {
+        if esp_alloc::HEAP.free() >= count * SECTOR + SPARE
+            && let Ok(run) = room_for(count * SECTOR)
+        {
+            return Ok(run);
+        }
+        count /= 2;
+    }
+    Err(Problem::Memory)
+}
+
 fn room_for(bytes: usize) -> Result<Vec<Block>> {
     let count = (bytes / SECTOR).min(RUN);
     let mut run = Vec::new();
@@ -1523,7 +1541,7 @@ async fn format_card() -> Result<()> {
     }
     let fat = (sectors - RESERVED).div_ceil((256 * cluster + FATS) / 2);
     let clusters = (sectors - RESERVED - FATS * fat) / cluster;
-    let zeros = alloc::vec![Block::new(); 32];
+    let zeros = room_for(RUN * SECTOR)?;
     let write = |at: u32, blocks: &[Block]| card.write(blocks, at).map_err(wrong);
     // First what says where everything is: a card that is taken out halfway
     // is no card with old names and new contents.

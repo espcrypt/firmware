@@ -404,7 +404,10 @@ pub fn start(
         #[cfg(not(feature = "chip-esp32"))]
         RESOURCES.init(StackResources::new()),
         #[cfg(feature = "chip-esp32")]
-        alloc::boxed::Box::leak(alloc::boxed::Box::new(StackResources::<{ SESSIONS + 4 }>::new())),
+        // One too few and the board starts again: next to the computers there
+        // are the address, the two that tell where the board is, the tunnel to
+        // a server, what that asks, what a page asks, and the firmware.
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(StackResources::<{ SESSIONS + 7 }>::new())),
         seed,
     );
     let Settings { network, spare, name, device_id } = settings;

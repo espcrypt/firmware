@@ -575,6 +575,13 @@ impl Work {
         Ok(id)
     }
 
+    /// Not with so little memory that something else of the board could not go
+    /// on: that would start it again.
+    async fn begins(&mut self, update: Update) -> Result<()> {
+        roomy(LEAST).await?;
+        self.work(update).await
+    }
+
     async fn work(&mut self, update: Update) -> Result<()> {
         match update {
             Update::Look => self.look().await,
@@ -626,7 +633,7 @@ pub async fn task(net: Option<Net>, shared: &'static Shared) {
                 (Update::Look, false)
             }
             Either::Second(()) => {
-                if let Some(net) = net {
+                if let Some(net) = net.filter(|_| clock.wants() && esp_alloc::HEAP.free() >= LEAST) {
                     alloc::boxed::Box::pin(clock.set(net)).await;
                 }
                 continue;
@@ -637,7 +644,7 @@ pub async fn task(net: Option<Net>, shared: &'static Shared) {
         }
         let (mut done, whole) = match buffer(WORK).map(drop) {
             Err(problem) => (Err(problem), false),
-            Ok(()) => match select(alloc::boxed::Box::pin(work.work(update)), STOP.wait()).await {
+            Ok(()) => match select(alloc::boxed::Box::pin(work.begins(update)), STOP.wait()).await {
                 Either::First(done) => (done, done.is_ok()),
                 Either::Second(()) => (Ok(()), false),
             },

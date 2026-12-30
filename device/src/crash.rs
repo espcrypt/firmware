@@ -194,6 +194,13 @@ pub fn why_locked() -> espcrypt_touch::board::Why {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     record(format_args!("{info}"));
+    // How much memory there was tells whether that was the reason. Asking can
+    // go wrong as well, and then what is written already stays.
+    static ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !ASKED.load(core::sync::atomic::Ordering::Relaxed) {
+        ASKED.store(true, core::sync::atomic::Ordering::Relaxed);
+        record(format_args!("{info} ({} bytes free)", esp_alloc::HEAP.free()));
+    }
     esp_println::println!("ESPCRYPT_PANIC:{info}");
     restart()
 }

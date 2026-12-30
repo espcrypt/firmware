@@ -40,6 +40,30 @@ fn about(row: &Row) -> Value {
     serde_json::json!([row.name, if row.folder { -1 } else { i64::from(row.bytes) }, card::when(row)])
 }
 
+/// What a computer sent. Without the memory for it the computer hears that and
+/// sends it again.
+fn sent(text: &str) -> card::Result<Vec<u8>> {
+    let mut bytes = buffer(base64::decoded_len_estimate(text.len()))?;
+    let count = STANDARD.decode_slice(text, &mut bytes).map_err(|_| Problem::NotUsable)?;
+    bytes.truncate(count);
+    Ok(bytes)
+}
+
+fn told(bytes: &[u8]) -> card::Result<Value> {
+    let mut text = String::new();
+    let long = base64::encoded_len(bytes.len(), true).ok_or(Problem::Memory)?;
+    text.try_reserve_exact(long).map_err(|_| Problem::Memory)?;
+    STANDARD.encode_string(bytes, &mut text);
+    Ok(Value::String(text))
+}
+
+fn buffer(count: usize) -> card::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(count).map_err(|_| Problem::Memory)?;
+    bytes.resize(count, 0);
+    Ok(bytes)
+}
+
 fn most(wanted: Option<f64>) -> usize {
     wanted.map_or(PIECE, |wanted| (wanted.max(0.0) as usize).min(PIECE))
 }
@@ -56,7 +80,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let path = request.app.as_deref().unwrap_or("");
         let at = u32::try_from(request.offset.unwrap_or(0)).map_err(|_| Problem::TooLarge)?;
         let size = request.size;
-        let bytes = || STANDARD.decode(request.data.as_deref().unwrap_or("")).map_err(|_| Problem::NotUsable);
+        let bytes = || sent(request.data.as_deref().unwrap_or(""));
         let job = |job| Box::pin(card::job(job, Default::default()));
         let reply = match request.label.as_deref().unwrap_or("") {
             "space" => {
@@ -84,7 +108,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "read" => {
                 let (part, size) = Box::pin(card::read_part(path, at, most(size))).await?;
                 let part = Zeroizing::new(part);
-                return Ok(serde_json::json!({ "data": STANDARD.encode(&*part), "size": size }));
+                return Ok(serde_json::json!({ "data": told(&part)?, "size": size }));
             }
             "write" => {
                 Box::pin(card::add_part(path, at, &bytes()?)).await?;
@@ -120,10 +144,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     self.kept.blocks = None;
                 }
                 let blocks = self.blocks(path).await?;
-                let mut part = Zeroizing::new(alloc::vec![0; most(size)]);
+                let mut part = Zeroizing::new(buffer(most(size))?);
                 let read = blocks.read(at, &mut part).await;
                 self.known(path, read)?;
-                return Ok(Value::String(STANDARD.encode(&*part)));
+                return told(&part);
             }
             "put" => {
                 let bytes = bytes()?;
