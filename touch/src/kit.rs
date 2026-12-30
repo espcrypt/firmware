@@ -143,10 +143,16 @@ pub struct Row<'t> {
     pub danger: bool,
 }
 
+/// So far beside a button is still on it.
+const REACH: i32 = 16;
+
 pub struct View<'a> {
     canvas: Option<&'a mut dyn Canvas>,
     finger: (i32, i32),
     found: Option<Act>,
+    /// How far the finger is from that, and whether it is a row of a list.
+    away: i32,
+    on_row: bool,
     pub pressed: Option<Act>,
     pub language: Language,
     light: bool,
@@ -172,11 +178,15 @@ impl<'a> View<'a> {
 
     /// To find what is under a finger.
     pub fn search(finger: (i32, i32), (w, h): (i32, i32), language: Language) -> Self {
-        Self { canvas: None, finger, found: None, pressed: None, language, light: false, w, h, first: HEAD, high: if w > h { 38 } else { 46 }, soon: false }
+        Self { canvas: None, finger, found: None, away: REACH, on_row: false, pressed: None, language, light: false, w, h, first: HEAD, high: if w > h { 38 } else { 46 }, soon: false }
     }
 
     pub fn found(&self) -> Option<Act> {
         self.found
+    }
+
+    pub fn on_row(&self) -> bool {
+        self.on_row
     }
 
     /// The picture is on its side.
@@ -296,8 +306,13 @@ impl<'a> View<'a> {
 
     /// Makes a place react to a finger, and says if it is held down there.
     pub fn touch(&mut self, at: Rect, act: Act) -> bool {
-        if self.canvas.is_none() && at.has(self.finger.0, self.finger.1) {
-            self.found = Some(act);
+        if self.canvas.is_none() {
+            // A finger is wide: beside a button counts too, for the nearest.
+            // What lies on top of something else comes later.
+            let away = at.away(self.finger.0, self.finger.1);
+            if away == 0 || away < self.away {
+                (self.found, self.away, self.on_row) = (Some(act), away, false);
+            }
         }
         self.pressed == Some(act)
     }
@@ -514,9 +529,11 @@ impl<'a> View<'a> {
     pub fn row(&mut self, i: usize, act: Act, row: Row) {
         let high = self.row_high();
         let at = rect(0, self.first + i as i32 * high, self.w, high);
+        let before = self.found;
         if self.touch(at, act) {
             self.fill(rect(0, at.y + 1, at.w, high - 1), RAISED);
         }
+        self.on_row |= self.found != before;
         let mut left = at.x + PAD;
         let mut end = at.right() - PAD;
         if let Some(on) = row.mark {

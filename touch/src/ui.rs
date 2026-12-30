@@ -25,8 +25,17 @@ const QUESTION_WAIT: u32 = 6;
 pub const SHOWN: u32 = 20 * TICKS;
 /// Minutes. A locked board has nothing to stay on for.
 const LOCKED_OFF: u16 = 2;
-/// How far a finger moves before it scrolls.
-const DRAG: i32 = 14;
+/// How far a finger moves before it scrolls: on a row, and on a button, where
+/// it more often only rolls.
+const DRAG: i32 = 8;
+const DRAG_BUTTON: i32 = 24;
+/// The list goes on a row for so much.
+const ROW: i32 = 22;
+/// So far a button stays pressed whatever is under the finger.
+const SLIP: i32 = 26;
+/// Measurements before a row shows that it is touched: until then it can still
+/// be the start of scrolling.
+const SETTLED: u32 = 6;
 /// A finger that stays this long on a minus, a plus or the erase key repeats it.
 const REPEAT: u32 = 6;
 /// More things at once than this take too much memory.
@@ -151,8 +160,16 @@ pub struct Ui {
     held: u32,
     /// The rest of this touch does nothing.
     ignore: bool,
-    /// The first row of the list when the finger came down.
-    drag: Option<usize>,
+    /// On a list: how far the finger has to go to scroll it.
+    drag: Option<i32>,
+    /// While it scrolls: where the finger was when the list went on a row.
+    scrolls: Option<i32>,
+    /// The row under the finger, before it shows that.
+    waits: Option<Act>,
+    /// How many measurements there were of this finger, and how many in a row
+    /// were far enough to scroll.
+    seen: u32,
+    far: u32,
     idle: u32,
     /// How long there is no power on the cable.
     loose: u32,
@@ -199,6 +216,10 @@ impl Ui {
             held: 0,
             ignore: held,
             drag: None,
+            scrolls: None,
+            waits: None,
+            seen: 0,
+            far: 0,
             idle: 0,
             loose: 0,
             dark: false,
@@ -340,6 +361,8 @@ impl Ui {
         self.ignore &= there;
         self.start = None;
         self.drag = None;
+        self.scrolls = None;
+        self.waits = None;
         self.first = None;
         self.held = 0;
         if self.pressed.take().is_some() {
@@ -356,29 +379,59 @@ impl Ui {
             return;
         }
         let at = self.place(raw);
-        let under = self.under(at);
-        let Some(start) = self.start else {
+        let (under, row) = self.under(at);
+        // The first measurement of a finger is often beside it.
+        self.seen = if self.start.is_none() { 1 } else { self.seen + 1 };
+        let Some(start) = self.start.filter(|_| self.seen > 2) else {
             self.start = Some(at);
             self.first = under;
-            self.pressed = under;
-            self.drag = self.list().map(|place| place.top);
-            self.changed = true;
-            return;
-        };
-        if let Some(top) = self.drag
-            && (self.first.is_none() || (at.1 - start.1).abs() > DRAG)
-        {
-            // The list goes along with the finger.
-            self.first = None;
-            if self.pressed.take().is_some() {
+            self.far = 0;
+            self.drag = self.list().map(|_| if under.is_none() || row { DRAG } else { DRAG_BUTTON });
+            if row && self.drag.is_some() {
+                self.waits = under;
+                self.changed |= self.pressed.take().is_some();
+            } else {
+                self.waits = None;
+                self.pressed = under;
                 self.changed = true;
             }
-            self.scroll_to(top as i32 + (start.1 - at.1) / 20);
+            return;
+        };
+        if let Some(from) = self.scrolls {
+            let rows = (from - at.1) / ROW;
+            if rows != 0 {
+                self.scrolls = Some(from - rows * ROW);
+                self.scroll(rows);
+            }
             return;
         }
+        let moved = (at.0 - start.0).abs().max((at.1 - start.1).abs());
+        if let Some(drag) = self.drag {
+            // One measurement can be wrong, two in a row are a finger.
+            self.far = if (at.1 - start.1).abs() > drag { self.far + 1 } else { 0 };
+            if self.far >= 2 {
+                // From here on nothing under the finger counts any more.
+                // The first row goes sooner, so that a short stroke does it.
+                self.scrolls = Some(start.1 + (start.1 - at.1).signum() * DRAG);
+                (self.first, self.waits) = (None, None);
+                self.changed |= self.pressed.take().is_some();
+                return;
+            }
+            if self.waits.is_some() {
+                if self.seen >= SETTLED && self.far == 0 {
+                    self.pressed = self.waits.take();
+                    self.changed = true;
+                }
+                return;
+            }
+        }
         // On the keyboard a finger can move to the right key; another button
-        // only counts when the finger stays on it.
-        let now = under.filter(|_| self.typing() || under == self.first);
+        // only counts when the finger stays about there.
+        let now = match () {
+            () if self.typing() => under,
+            () if moved <= SLIP => self.first,
+            () => under.filter(|_| under == self.first),
+        };
         if now != self.pressed {
             self.pressed = now;
             self.held = 0;
@@ -410,8 +463,10 @@ impl Ui {
                 _ => {}
             }
         }
-        if let Some(act) = self.pressed.take() {
-            self.changed = true;
+        let act = self.pressed.take().or(self.waits.take());
+        self.changed |= act.is_some();
+        // A quick stroke can end right after it began to scroll.
+        if let Some(act) = act.filter(|_| self.far == 0) {
             if act != Act::Hold && !self.repeats(act) {
                 self.act(act, board);
             }
@@ -436,10 +491,11 @@ impl Ui {
         if self.on_side() { (y, 239 - x) } else { (x, y) }
     }
 
-    fn under(&self, at: (i32, i32)) -> Option<Act> {
+    /// What is there, and whether that is a row of a list.
+    fn under(&self, at: (i32, i32)) -> (Option<Act>, bool) {
         let mut view = View::search(at, self.size(), self.settings.language);
         self.view(&mut view);
-        view.found()
+        (view.found(), view.on_row())
     }
 
     /// Another cross was touched; after the last one the panel is known.
@@ -766,11 +822,11 @@ impl Ui {
         self.pages.last_mut()?.place()
     }
 
-    fn scroll_to(&mut self, top: i32) {
+    fn scroll(&mut self, rows: i32) {
         let fit = self.fit();
         if let Some(place) = self.list() {
             let before = place.top;
-            place.go(top.max(0) as usize, fit);
+            place.go((before as i32 + rows).max(0) as usize, fit);
             self.changed |= place.top != before;
         }
     }
@@ -809,11 +865,9 @@ impl Ui {
             }
             return;
         }
-        if matches!(act, Act::Up | Act::Down)
-            && let Some(top) = self.list().map(|place| place.top as i32)
-        {
+        if matches!(act, Act::Up | Act::Down) && self.list().is_some() {
             let by = self.fit() as i32 - 1;
-            return self.scroll_to(if act == Act::Up { top - by } else { top + by });
+            return self.scroll(if act == Act::Up { -by } else { by });
         }
         let Some(page) = self.pages.last_mut() else {
             return;

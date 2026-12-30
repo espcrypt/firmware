@@ -25,8 +25,11 @@ impl Rect {
         self.y + self.h
     }
 
-    pub fn has(&self, x: i32, y: i32) -> bool {
-        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    /// How far a point is outside, 0 when it is inside.
+    pub fn away(&self, x: i32, y: i32) -> i32 {
+        let across = (self.x - x).max(x - self.right() + 1).max(0);
+        let down = (self.y - y).max(y - self.bottom() + 1).max(0);
+        across.max(down)
     }
 
     pub fn smaller(&self, by: i32) -> Rect {
