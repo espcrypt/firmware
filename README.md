@@ -38,7 +38,7 @@ which makes the room, and then the newest.
 
 `espcrypt CYD` needs no computer: everything in the vault can be made, seen and
 removed on its screen, and it needs no button. The passphrase is a PIN of 4 to 64
-digits there, because it is typed on the screen. A computer that wants to
+digits, letters and signs there, because it is typed on the screen. A computer that wants to
 sign in, sign, fill in a password or open a vault gets its answer on the screen:
 yes or no. It can also ask the app on a paired computer to open, close or make a
 vault, over the cable, Wi-Fi or Bluetooth.
@@ -70,6 +70,19 @@ passphrase itself. It goes over USB, and asks to press BOOT and then hold it for
 five seconds. The firmware stays, so it also works with secure boot on. Secure
 boot and the chip key are burned into the chip and cannot be turned off again,
 by anybody; a board with both is as good as new for its next owner.
+
+### Wipe code
+
+A second passphrase, if you want one, that has the board erase itself. Who
+types it to unlock the board is told that the passphrase is wrong; the board
+restarts, writes over everything it kept and erases that. Nothing brings it
+back but a backup. Set it on the screen (Settings, Wipe code), in the app
+(Passphrase & safety) or with `espcrypt wipe-code on`.
+
+Your own passphrase is always tried first, and any other one only asks again.
+A code that is nearly your passphrase, one typing mistake away, is refused.
+Only what somebody types for this board erases it: a passphrase that an app
+kept never does. The memory card is not erased.
 
 ## LED
 

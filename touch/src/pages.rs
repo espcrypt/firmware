@@ -47,6 +47,8 @@ pub enum Page {
     Tailnet(Option<Tailnet>, Place),
     PairCode(Secret),
     Time,
+    /// The code that has the board erase itself.
+    WipeCode,
     About(Option<About>),
     Firmware(FirmwarePage),
     /// The firmware on the memory card.
@@ -477,7 +479,7 @@ pub struct Actions {
 }
 
 /// The settings, and whether they are only there while the vault is open.
-const MENU: [(Text, bool); 13] = [
+const MENU: [(Text, bool); 14] = [
     (Text::Screen, false),
     (Text::LockAndPower, false),
     (Text::Wireless, true),
@@ -487,6 +489,7 @@ const MENU: [(Text, bool); 13] = [
     (Text::Tools, false),
     (Text::Time, true),
     (Text::ChangePassphrase, true),
+    (Text::WipeCode, true),
     (Text::Language, false),
     (Text::Firmware, true),
     (Text::About, false),
@@ -660,6 +663,7 @@ impl Page {
             Page::Tailnet(tailnet, place) => tailnet_page(v, tailnet.as_ref(), place, fit),
             Page::PairCode(code) => pair_code(v, code),
             Page::Time => clock(v, ui),
+            Page::WipeCode => wipe_code(v, ui.status.wipes),
             Page::About(about) => about_page(v, about.as_ref()),
             Page::Firmware(page) => page.view(v, &ui.status, ui.settings.daily),
             Page::FirmwareFiles(files, place) => firmware::files_page(v, files, ui.status.firmware.own, place, fit),
@@ -1811,6 +1815,19 @@ fn power(v: &mut View, settings: &Settings, battery: Option<Battery>) {
     v.button(low(v), Act::Yes, Look::Plain, Text::TurnOff);
 }
 
+fn wipe_code(v: &mut View, on: bool) {
+    v.head(v.say(Text::WipeCode), None);
+    let y = about(v, Icon::Trash, v.say(if on { Text::Enabled } else { Text::Off }), false);
+    v.block(EDGE + 2, y, v.w - 2 * EDGE - 4, &BODY, TEXT, v.say(Text::WipeCodeRule));
+    if on {
+        let (left, right) = halves(v);
+        v.button(left, Act::No, Look::Plain, Text::SwitchOff);
+        v.button(right, Act::Yes, Look::Plain, Text::Change);
+    } else {
+        v.button(low(v), Act::Yes, Look::Main, Text::SetCode);
+    }
+}
+
 fn wireless(v: &mut View, status: &Status, known: Option<&(String, String)>, place: &Place, fit: usize) {
     v.head(v.say(Text::Wireless), None);
     let radios = [(Radio::Off, v.say(Text::Off)), (Radio::Wifi, "Wi-Fi"), (Radio::Bluetooth, "Bluetooth")];
@@ -2047,6 +2064,7 @@ pub fn question(v: &mut View, question: &Question, held: u8) {
         Ask::Update => (Text::AskUpdate, Text::AskUpdateMore),
         Ask::Action => (Text::AskAction, Text::AskActionMore),
         Ask::PasskeysErase => (Text::AskPasskeysErase, Text::AskPasskeysEraseMore),
+        Ask::WipeCode => (Text::AskWipeCode, Text::WipeCodeRule),
         Ask::EraseAll => (Text::AskEraseAll, Text::AskEraseAllMore),
     };
     let wide = v.w - 2 * EDGE;
@@ -2057,6 +2075,7 @@ pub fn question(v: &mut View, question: &Question, held: u8) {
         Ask::Sign => Icon::Edit,
         Ask::Pair => Icon::Machine,
         Ask::Tailnet => Icon::Server,
+        Ask::WipeCode => Icon::Trash,
         Ask::Extension | Ask::Fill => Icon::Password,
         Ask::VaultOpen => Icon::Unlock,
         Ask::VaultMake => Icon::Disk,

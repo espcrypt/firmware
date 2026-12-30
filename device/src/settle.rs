@@ -62,13 +62,25 @@ fn usual_table(flash: &mut esp_storage::FlashStorage) -> bool {
         && at(PartitionType::Data(DataPartitionSubType::Nvs), crate::storage::NVS_PARTITION_OFFSET, crate::layout::SMALL)
 }
 
+/// Whether this board can erase itself.
+pub fn can_wipe() -> Result<(), &'static str> {
+    let known = usual_table(&mut esp_storage::FlashStorage::new());
+    known.then_some(()).ok_or("this board has an older layout: erase it with a new install over USB")
+}
+
 /// Has the next start erase everything kept on this board.
 pub fn request_wipe() -> Result<(), &'static str> {
+    can_wipe()?;
     let mut flash = Chip(esp_storage::FlashStorage::new());
-    if !usual_table(&mut flash.0) {
-        return Err("this board has an older layout: erase it with a new install over USB");
-    }
     espcrypt_slots::request_wipe(&mut flash).map_err(|()| "could not start the reset; nothing was erased")
+}
+
+/// The same for the wipe code, which nothing may stop: when the request does
+/// not stay, everything goes right now.
+pub fn must_wipe() {
+    if (0..3).all(|_| request_wipe().is_err()) {
+        espcrypt_slots::wipe(&mut Chip(esp_storage::FlashStorage::new()));
+    }
 }
 
 /// Whether the recovery on the board is that of this firmware. An older one
@@ -90,18 +102,9 @@ pub fn run(flash: &mut Chip) -> Option<usize> {
     if !usual_table(&mut flash.0) {
         return None;
     }
-    if espcrypt_slots::wipe_requested(flash) {
-        espcrypt_slots::wipe(flash);
-        if espcrypt_slots::wipe_requested(flash) {
-            esp_hal::system::software_reset();
-        }
-    }
-    // The firmware runs, so nothing waits to be put in place any more.
-    if espcrypt_slots::staged::requested(flash).is_some() {
-        let _ = espcrypt_slots::clear_request(flash);
-    }
-    // Going over to another layout takes up to half a minute. The screen still
-    // has the picture that says an update is on its way: this gives it light.
+    // Erasing everything and going over to another layout take up to half a
+    // minute. The screen still has the picture of before the restart, that says
+    // what goes on: this gives it light.
     #[cfg(feature = "chip-esp32")]
     let mut light = None;
     let mut busy = || {
@@ -112,6 +115,17 @@ pub fn run(flash: &mut Chip) -> Option<usize> {
             esp_hal::gpio::Output::new(pin, esp_hal::gpio::Level::High, Default::default())
         });
     };
+    if espcrypt_slots::wipe_requested(flash) {
+        busy();
+        espcrypt_slots::wipe(flash);
+        if espcrypt_slots::wipe_requested(flash) {
+            esp_hal::system::software_reset();
+        }
+    }
+    // The firmware runs, so nothing waits to be put in place any more.
+    if espcrypt_slots::staged::requested(flash).is_some() {
+        let _ = espcrypt_slots::clear_request(flash);
+    }
     if espcrypt_slots::settle(flash, &RECOVERY_IMAGE, &RELEASE_KEY, &mut busy) == Next::Restart {
         esp_hal::system::software_reset();
     }

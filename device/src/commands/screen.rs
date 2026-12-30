@@ -21,7 +21,7 @@ type Shared = SharedDeviceCommands<crate::layout::Board>;
 const PATIENCE: u64 = 30;
 /// After "longer" the same computer can use the same key again without one.
 const LONGER: Duration = Duration::from_secs(15 * 60);
-const ONLY_DIGITS: &str = "the passphrase of this espvault is 4 to 64 digits: its screen has no letters for it";
+const NO_KEYS: &str = "the passphrase of this espvault is 4 to 64 digits, letters without accents and signs: its screen has no more";
 /// A secret text without anything around it, such as an API key.
 pub(super) const STATIC: &str = "APIKEY";
 /// What the app keeps for itself: its servers, the key of its sealed files,
@@ -67,8 +67,9 @@ fn key(name: &str) -> esp_nvs::Key {
     esp_nvs::Key::from_str(name)
 }
 
-fn digits(pin: &str) -> bool {
-    (4..=64).contains(&pin.len()) && pin.bytes().all(|sign| sign.is_ascii_digit())
+/// The screen has keys for all of it.
+fn has_keys(pin: Option<&str>) -> bool {
+    pin.is_some_and(|pin| (4..=64).contains(&pin.len()) && pin.bytes().all(|sign| (b' '..=b'~').contains(&sign)))
 }
 
 /// The website a passkey request is for.
@@ -107,6 +108,8 @@ pub(super) fn problem(error: Option<&'static str>) -> Problem {
     let has = |part: &str| error.contains(part);
     if has("incorrect passphrase") {
         Problem::WrongPassphrase
+    } else if has("too much alike") {
+        Problem::TooAlike
     } else if has("memory") {
         Problem::Memory
     } else if has("full") || has("in use") || has("free storage") {
@@ -233,11 +236,16 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 };
                 (ask, request.data.as_deref().map(String::from))
             }
-            // The screen has a keyboard with only digits for it.
-            Command::SetupPin if !digits(request.pin.as_deref().unwrap_or("")) => return refused(ONLY_DIGITS),
-            Command::ChangePin if !digits(request.new_pin.as_deref().unwrap_or("")) => return refused(ONLY_DIGITS),
+            Command::SetupPin if !has_keys(request.pin.as_deref()) => return refused(NO_KEYS),
+            Command::ChangePin if !has_keys(request.new_pin.as_deref()) => return refused(NO_KEYS),
+            Command::WipeCode if label == Some("on") => {
+                if !has_keys(request.new_pin.as_deref()) {
+                    return refused(NO_KEYS);
+                }
+                (Ask::WipeCode, None)
+            }
             Command::PassphraseMode if label != Some("on") => return refused(ALWAYS_ASKS),
-            Command::PassphraseMode if !digits(request.new_pin.as_deref().unwrap_or("")) => return refused(ONLY_DIGITS),
+            Command::PassphraseMode if !has_keys(request.new_pin.as_deref()) => return refused(NO_KEYS),
             Command::ConfirmMode if label != Some("on") => return refused(ALWAYS_ASKS),
             Command::PasskeySetTouch if label == Some("auto") => return refused(ALWAYS_ASKS),
             // Nothing types codes here, so they are kept in the vault, where
@@ -460,15 +468,24 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 self.auto_unlock().await;
                 if self.vault.is_unlocked() { Reply::Done } else { Reply::Failed(Problem::Damaged) }
             }
-            Job::Unlock(pin) => done(self.ask_self("unlock", |r| r.pin = Some(Cow::Owned(pin.to_string()))).await),
+            Job::Unlock(pin) => {
+                let pin = Cow::Owned(pin.to_string());
+                done(self.ask_self("unlock", |r| (r.label, r.pin) = (Some(super::TYPED.into()), Some(pin))).await)
+            }
             Job::Change { new, .. } if self.no_passphrase() => {
                 let new = Cow::Owned(new.to_string());
                 done(self.ask_self("passphrase_mode", |r| (r.label, r.new_pin) = (Some("on".into()), Some(new))).await)
             }
             Job::Change { old, new } => {
-                screen::counts(3);
+                screen::counts(self.keys_to_change());
                 let (old, new) = (Cow::Owned(old.to_string()), Cow::Owned(new.to_string()));
                 done(self.ask_self("change_pin", |r| (r.pin, r.new_pin) = (Some(old), Some(new))).await)
+            }
+            Job::WipeCode { pin, code } => {
+                screen::counts(if code.is_some() { 3 } else { 1 });
+                let mode = if code.is_some() { "on" } else { "off" };
+                let (pin, code) = (Cow::Owned(pin.to_string()), code.map(|code| Cow::Owned(code.to_string())));
+                done(self.ask_self("wipe_code", |r| (r.label, r.pin, r.new_pin) = (Some(mode.into()), Some(pin), code)).await)
             }
             // Somebody used it while this waited for that.
             Job::Lock(Why::Quiet(_)) if screen::in_use() => Reply::Done,

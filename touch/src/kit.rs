@@ -725,6 +725,7 @@ pub fn icon(text: Text) -> Icon {
         Text::Logins | Text::Passwords | Text::ToLogins | Text::Password | Text::TypeText => Icon::Password,
         Text::Codes | Text::Time | Text::SetTime | Text::ByDate => Icon::Clock,
         Text::Passkeys => Icon::Key,
+        Text::WipeCode => Icon::Trash,
         Text::Keys | Text::ChangePassphrase | Text::MakePassword | Text::LockAfter => Icon::Shield,
         Text::SshKeys => Icon::Terminal,
         Text::Static => Icon::Code,

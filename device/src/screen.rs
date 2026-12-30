@@ -96,6 +96,7 @@ pub fn times() -> [[u32; 2]; 2] {
 const SENDS: u32 = 20;
 /// How many passphrases the work makes a key of, for the progress of it.
 static KEYS: AtomicU32 = AtomicU32::new(1);
+static WIPES: AtomicBool = AtomicBool::new(false);
 
 fn seconds() -> u32 {
     Instant::now().as_secs() as u32
@@ -104,6 +105,11 @@ fn seconds() -> u32 {
 fn lately(moment: &AtomicU32, span: u32) -> bool {
     let moment = moment.load(Ordering::Relaxed);
     moment > 0 && seconds().saturating_sub(moment) < span
+}
+
+/// Whether there is a wipe code.
+pub fn set_wipes(on: bool) {
+    WIPES.store(on, Ordering::Relaxed);
 }
 
 pub fn set_lock(lock: Lock) {
@@ -220,6 +226,7 @@ impl Board for Device {
         Status {
             lock,
             why: if lock == Lock::Closed { why() } else { Why::On },
+            wipes: WIPES.load(Ordering::Relaxed),
             progress: progress(),
             wait: WAIT_UNTIL.load(Ordering::Relaxed).saturating_sub(seconds()) as u8,
             battery: self.battery,

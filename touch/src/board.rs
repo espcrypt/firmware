@@ -65,6 +65,9 @@ pub enum Radio {
 pub struct Status {
     pub lock: Lock,
     pub why: Why,
+    /// There is a code that has the board erase itself. Only known while the
+    /// vault is open.
+    pub wipes: bool,
     /// How far the work on the passphrase is, of 100.
     pub progress: Option<u8>,
     /// Seconds to wait after a wrong passphrase, before the next is tried.
@@ -249,6 +252,8 @@ pub enum Ask {
     /// Something else that a computer wants to do.
     Action,
     PasskeysErase,
+    /// A code to unlock with that erases everything.
+    WipeCode,
     EraseAll,
 }
 
@@ -379,6 +384,9 @@ pub enum Job {
     Setup(Secret),
     Unlock(Secret),
     Change { old: Secret, new: Secret },
+    /// The code to have everything erased with, or none any more. `pin` is the
+    /// one of the vault.
+    WipeCode { pin: Secret, code: Option<Secret> },
     Lock(Why),
     /// The items of a group with this in their name, `count` from `first` on.
     List { group: Group, only: Only, find: String, first: usize, count: usize },
@@ -508,6 +516,8 @@ pub enum Reply {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Problem {
     WrongPassphrase,
+    /// The passphrase and the wipe code.
+    TooAlike,
     /// The file needs the passphrase of another board.
     OtherPassphrase,
     /// No place for more items, or no storage left.

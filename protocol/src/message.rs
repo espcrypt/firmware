@@ -73,6 +73,8 @@ pub enum Command {
     /// Nobody is at this computer anymore: locks when no other one uses it.
     Leave,
     ChangePin,
+    /// Sets or removes the second passphrase, that has the board erase itself.
+    WipeCode,
     List,
     Random,
     ChipKeyTest,
@@ -169,6 +171,7 @@ impl Command {
             "lock" => Self::Lock,
             "leave" => Self::Leave,
             "change_pin" => Self::ChangePin,
+            "wipe_code" => Self::WipeCode,
             "list" => Self::List,
             "random" => Self::Random,
             "chipkey_test" => Self::ChipKeyTest,

@@ -5,7 +5,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
 };
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     container::{ContainerError, HEADER_BYTES, NONCE_BYTES, SALT_BYTES, Stream, TAG_BYTES, header, same},
@@ -13,6 +13,7 @@ use crate::{
     items::{Edit, Entry, List, PART_BYTES, Sealed, describe, hash_start, open_item, parts_note, seal_item},
     pbkdf2::YieldOnce,
     rows::{Splitter, classify},
+    wipe,
 };
 
 const PIN_MIN: usize = 4;
@@ -44,6 +45,9 @@ pub trait VaultStorage {
     fn part(&mut self, side: u8, index: usize) -> Result<Option<Vec<u8>>, StoreError>;
     fn write_part(&mut self, side: u8, index: usize, blob: &[u8]) -> Result<(), StoreError>;
     fn delete_parts(&mut self, side: u8);
+    /// What is kept of the wipe code, when there is one.
+    fn wipe_code(&mut self) -> Option<Vec<u8>>;
+    fn keep_wipe_code(&mut self, kept: Option<&[u8]>) -> Result<(), StoreError>;
     fn accelerated_key(
         &mut self,
         _pin: &[u8],
@@ -68,6 +72,10 @@ pub enum StoreError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultError {
     InvalidPin,
+    /// This is not the passphrase but the wipe code.
+    WipeCode,
+    /// The passphrase and the wipe code are too much alike.
+    TooAlike,
     AlreadyInitialized,
     NotInitialized,
     NotUnlocked,
@@ -320,6 +328,8 @@ pub struct Vault {
     export: Option<Stream>,
     revision: u32,
     unlocked: bool,
+    /// There is a wipe code, and it goes with the passphrase of now.
+    wipes: bool,
 }
 
 impl Vault {
@@ -331,11 +341,17 @@ impl Vault {
             export: None,
             revision: 0,
             unlocked: false,
+            wipes: false,
         }
     }
 
     pub const fn is_unlocked(&self) -> bool {
         self.unlocked
+    }
+
+    /// Whether there is a wipe code; false while locked.
+    pub const fn wipes(&self) -> bool {
+        self.wipes
     }
 
     pub const fn revision(&self) -> u32 {
@@ -425,6 +441,7 @@ impl Vault {
         key.zeroize();
         saved?;
         store.sweep_items(&|_| false);
+        let _ = store.keep_wipe_code(None);
         Ok(())
     }
 
@@ -440,20 +457,70 @@ impl Vault {
         salt.copy_from_slice(&kept.blob[..SALT_BYTES]);
         let mut key = unlock_key(store, &mut kept, pin, &salt).await?;
         let result = self.unlock_with(store, rng, kept, &key, &salt).await;
+        let mark = Zeroizing::new(wipe::mark(&key));
         key.zeroize();
         match result {
             Ok(()) => {
                 let _ = store.set_pin_failures(0);
                 Ok(())
             }
-            Err(error) => {
-                if error == WRONG_KEY {
-                    let failures = store.pin_failures()?.saturating_add(1);
-                    store.set_pin_failures(failures)?;
-                }
-                Err(error)
+            // Only what does not open the vault can be the wipe code.
+            Err(WRONG_KEY) => {
+                let failures = store.pin_failures()?.saturating_add(1);
+                store.set_pin_failures(failures)?;
+                let wipes = store.wipe_code().is_some_and(|kept| same(kept.get(..wipe::MARK).unwrap_or_default(), &*mark));
+                Err(if wipes { VaultError::WipeCode } else { WRONG_KEY })
             }
+            Err(error) => Err(error),
         }
+    }
+
+    /// The wipe code, to compare with. None when there is none, or when it was
+    /// made for another passphrase, as with a backup of another board.
+    fn wipe_text<S: VaultStorage>(&self, store: &mut S) -> Option<Zeroizing<Vec<u8>>> {
+        let kept = store.wipe_code()?;
+        self.open_session_payload(wipe::AAD, kept.get(wipe::MARK..)?).ok().map(Zeroizing::new)
+    }
+
+    /// Sets the wipe code of a vault that is open. `pin` is its passphrase,
+    /// that was just tried.
+    pub async fn set_wipe_code<S: VaultStorage, R: RandomSource>(
+        &mut self,
+        store: &mut S,
+        rng: &mut R,
+        pin: &[u8],
+        code: &[u8],
+    ) -> Result<(), VaultError> {
+        validate_pin(code)?;
+        if !self.unlocked {
+            return Err(VaultError::NotUnlocked);
+        }
+        if wipe::too_alike(pin, code) {
+            return Err(VaultError::TooAlike);
+        }
+        self.keep_code(store, rng, code).await
+    }
+
+    async fn keep_code<S: VaultStorage, R: RandomSource>(&mut self, store: &mut S, rng: &mut R, code: &[u8]) -> Result<(), VaultError> {
+        let key = Zeroizing::new(passphrase_key(store, code, &self.salt).await);
+        if same(&*key, &self.key) {
+            return Err(VaultError::TooAlike);
+        }
+        let mut kept = Vec::from(wipe::mark(&key));
+        kept.extend_from_slice(&self.seal_session_payload(rng, wipe::AAD, code)?);
+        store.keep_wipe_code(Some(&kept))?;
+        if store.wipe_code().is_none_or(|now| now != kept) {
+            let _ = self.drop_wipe_code(store);
+            return Err(VaultError::Storage(StoreError::Flash));
+        }
+        self.wipes = true;
+        Ok(())
+    }
+
+    pub fn drop_wipe_code<S: VaultStorage>(&mut self, store: &mut S) -> Result<(), VaultError> {
+        store.keep_wipe_code(None)?;
+        self.wipes = false;
+        Ok(())
     }
 
     async fn unlock_with<S: VaultStorage, R: RandomSource>(
@@ -483,6 +550,7 @@ impl Vault {
         self.list = list;
         self.revision = revision;
         self.unlocked = true;
+        self.wipes = self.wipe_text(store).is_some();
         // What a cut in the power left behind.
         let entries = &self.list.entries;
         store.sweep_items(&|slot| entries.iter().any(|entry| entry.slot == slot));
@@ -657,6 +725,10 @@ impl Vault {
             return Err(VaultError::NotUnlocked);
         }
         validate_pin(new_pin)?;
+        let code = self.wipe_text(store);
+        if code.as_ref().is_some_and(|code| wipe::too_alike(new_pin, code)) {
+            return Err(VaultError::TooAlike);
+        }
         // Not two changes at once: a list knows one old key.
         self.reseal_old(store, rng).await?;
         let (mut key, salt) = fresh_key(store, rng, new_pin).await;
@@ -687,6 +759,15 @@ impl Vault {
         }
         key.zeroize();
         saved?;
+        // The code goes with the salt and the key of the passphrase. One that
+        // cannot come along is gone, and the settings say so.
+        let kept = match &code {
+            Some(code) => self.keep_code(store, rng, code).await.is_ok(),
+            None => false,
+        };
+        if !kept {
+            let _ = self.drop_wipe_code(store);
+        }
         // What does not get done now is done at the next unlock.
         let _ = self.reseal_old(store, rng).await;
         Ok(())
@@ -824,6 +905,10 @@ impl Vault {
             opened = self.unlock_with(store, rng, kept, &key, &salt).await.is_ok();
         }
         key.zeroize();
+        // With another passphrase the code can be that one, or look like it.
+        if !opened || !self.wipes {
+            let _ = store.keep_wipe_code(None);
+        }
         Ok(opened)
     }
 
@@ -833,6 +918,7 @@ impl Vault {
         self.list = List::empty();
         self.export = None;
         self.unlocked = false;
+        self.wipes = false;
     }
 
     /// The list that was just saved with this key is the open one.

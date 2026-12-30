@@ -59,6 +59,10 @@ pub enum Goal {
     Old,
     New(Secret),
     NewAgain(Secret, Secret),
+    /// The passphrase, before the wipe code changes, or goes when true.
+    WipePin(bool),
+    Wipe(Secret),
+    WipeAgain(Secret, Secret),
     Find,
     /// Something new in this group gets this name.
     Name(Group),
@@ -1000,6 +1004,12 @@ impl Ui {
                     board.save(&self.settings);
                 }
             }
+            Page::WipeCode => {
+                let off = act == Act::No;
+                if off || act == Act::Yes {
+                    self.type_page(Typing::secret(Goal::WipePin(off), Text::PinNow));
+                }
+            }
             Page::Power => {
                 match act {
                     Act::Less(0) => self.settings.lock_after = step(&LOCK, self.settings.lock_after, false),
@@ -1456,6 +1466,13 @@ impl Ui {
         self.type_page(typing);
     }
 
+    fn type_wipe_code(&mut self, pin: Secret, wrong: bool) {
+        let mut typing = Typing::secret(Goal::Wipe(pin), Text::WipeCode);
+        typing.hint = Some(if wrong { Text::NotSame } else { Text::WipeHint });
+        typing.wrong = wrong;
+        self.type_page(typing);
+    }
+
     fn passphrase_again(&mut self, goal: Goal) {
         let mut typing = Typing::secret(goal, Text::Again);
         typing.hint = Some(Text::AgainRule);
@@ -1532,6 +1549,17 @@ impl Ui {
                 self.wait(Job::Change { old, new }, Text::Changing, After::Stay, board);
             }
             Goal::NewAgain(old, _) => self.new_passphrase(Goal::New(old), true),
+            Goal::WipePin(true) => self.wait(Job::WipeCode { pin: text, code: None }, Text::Saving, After::Stay, board),
+            Goal::WipePin(false) => self.type_wipe_code(text, false),
+            Goal::Wipe(pin) => {
+                let mut typing = Typing::secret(Goal::WipeAgain(pin, text), Text::Again);
+                typing.hint = Some(Text::AgainCodeRule);
+                self.type_page(typing);
+            }
+            Goal::WipeAgain(pin, code) if code == text => {
+                self.wait(Job::WipeCode { pin, code: Some(code) }, Text::Saving, After::Stay, board);
+            }
+            Goal::WipeAgain(pin, _) => self.type_wipe_code(pin, true),
             Goal::Find => {
                 match self.pages.last_mut() {
                     Some(Page::List(list)) => {
@@ -1823,6 +1851,7 @@ impl Ui {
             Text::ChangePassphrase => {
                 self.type_page(Typing::secret(Goal::Old, Text::OldPassphrase));
             }
+            Text::WipeCode => self.open_page(Page::WipeCode),
             Text::Firmware => {
                 let was = Some(self.status.firmware.step);
                 self.open_page(Page::Firmware(FirmwarePage { was, ..FirmwarePage::default() }));
@@ -2265,6 +2294,7 @@ impl Ui {
 pub fn problem_text(problem: Problem) -> Text {
     match problem {
         Problem::WrongPassphrase | Problem::OtherPassphrase => Text::Wrong,
+        Problem::TooAlike => Text::TooAlike,
         Problem::Full => Text::Full,
         Problem::Memory => Text::NoMemory,
         Problem::NotUsable => Text::NotUsable,

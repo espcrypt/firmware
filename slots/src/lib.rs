@@ -327,7 +327,18 @@ pub fn wipe_requested(flash: &mut impl Flash) -> bool {
     marked(flash, REQUEST, &WIPE_MAGIC)
 }
 
-/// Erases everything the owner kept on the board, for the next one. What
+/// Nothing but zeros over a sector, as far as that goes without erasing it.
+fn zero(flash: &mut impl Flash, sector: usize) {
+    #[repr(align(4))]
+    struct Zeros([u8; 256]);
+    let zeros = Zeros([0; 256]);
+    for at in (sector..sector + SECTOR).step_by(zeros.0.len()) {
+        let _ = flash.program(at, &zeros.0);
+    }
+}
+
+/// Erases everything the owner kept on the board, for the next one. All of it
+/// is written over first, so that the erased flash has no trace of it. What
 /// starts the board stays: with secure boot on nothing else can be put there.
 /// The request goes last, so after a power cut the next start goes on with it.
 /// Do not go on starting while `wipe_requested` still holds after this: what
@@ -342,6 +353,7 @@ pub fn wipe(flash: &mut impl Flash) {
             if blank(flash, sector) {
                 break;
             }
+            zero(flash, sector);
             let _ = flash.erase_sector(sector);
         }
     }

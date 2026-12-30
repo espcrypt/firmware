@@ -69,6 +69,7 @@ const PART_NAMESPACE: Key = Key::from_str("parts");
 const MAX_PARTS: usize = espcrypt_vault_core::MAX_CONTAINER_BYTES.div_ceil(espcrypt_vault_core::PART_BYTES);
 const REVISION_KEY: Key = Key::from_str("rev");
 const PIN_FAILURES_KEY: Key = Key::from_str("pin_fail");
+const WIPE_CODE_KEY: Key = Key::from_str("wipe");
 /// Where the check value of the chip key is kept.
 const CHIP_KEY_NAMESPACE: Key = Key::from_str("chipkey");
 const CHIP_KEY_CHECK: Key = Key::from_str("check");
@@ -84,6 +85,7 @@ enum Kind {
 fn secret_entries() -> Vec<(Key, Key, Kind)> {
     let mut entries = alloc::vec![
         (VAULT_NAMESPACE, SEALED_KEY, Kind::Blob),
+        (VAULT_NAMESPACE, WIPE_CODE_KEY, Kind::Blob),
         (PASSKEY_NAMESPACE, Key::from_str("master"), Kind::Blob),
         (PASSKEY_NAMESPACE, Key::from_str("pin"), Kind::Blob),
         (SLOT_NAMESPACE, SLOT_KEY, Kind::Blob),
@@ -149,7 +151,7 @@ fn key_len(key: &Key) -> usize {
 fn is_secret(namespace: &Key, key: &Key) -> bool {
     let name = &key.as_bytes()[..key_len(key)];
     if *namespace == VAULT_NAMESPACE {
-        name == b"sealed"
+        name == b"sealed" || name == b"wipe"
     } else if *namespace == PASSKEY_NAMESPACE {
         name == b"master"
             || name == b"pin"
@@ -282,6 +284,18 @@ impl<T: Platform> VaultStorage for PersistentStore<T> {
     fn set_pin_failures(&mut self, failures: u8) -> Result<(), StoreError> {
         self.write_u8(&VAULT_NAMESPACE, &PIN_FAILURES_KEY, failures)
             .map_err(|_| StoreError::Flash)
+    }
+
+    fn wipe_code(&mut self) -> Option<Vec<u8>> {
+        self.read_blob(&VAULT_NAMESPACE, &WIPE_CODE_KEY).ok().flatten()
+    }
+
+    fn keep_wipe_code(&mut self, kept: Option<&[u8]>) -> Result<(), StoreError> {
+        match kept {
+            Some(kept) => self.write_blob(&VAULT_NAMESPACE, &WIPE_CODE_KEY, kept).map_err(store_error),
+            None if self.wipe_code().is_none() => Ok(()),
+            None => self.delete(&VAULT_NAMESPACE, &WIPE_CODE_KEY).map_err(store_error),
+        }
     }
 
     fn container_limit(&self) -> usize {

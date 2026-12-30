@@ -162,6 +162,10 @@ const LOCK_RETRY_MILLIS: u64 = 5;
 /// chip key (where it is on) and by having the board, not by a secret.
 const NO_PASSPHRASE: &[u8] = b"espvault:no-passphrase:v1";
 const NO_PASSPHRASE_FLAG: &str = "nopass";
+/// The label of an unlock with what somebody typed for this board just now.
+const TYPED: &str = "typed";
+const NOT_OPEN: &str = "incorrect passphrase or damaged encrypted storage";
+const TOO_ALIKE: &str = "the passphrase and the wipe code are too much alike";
 const SKIP_CONFIRM_FLAG: &str = "noconfirm";
 /// Memory that has to stay free next to the list of items.
 const FREE_MEMORY: usize = 16 * 1024;
@@ -363,6 +367,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
                 self.forget_open();
             }
+            crate::screen::set_wipes(self.vault.wipes());
             crate::screen::set_lock(match state {
                 crate::led::UNLOCKED => Lock::Open,
                 crate::led::LOCKED => Lock::Closed,
@@ -741,8 +746,67 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         match (changed, rewrapped) {
             (Ok(()), Ok(())) => Ok(()),
+            (Err(VaultError::TooAlike), _) => Err(TOO_ALIKE),
             _ => Err("could not save encrypted storage"),
         }
+    }
+
+    /// How many keys it takes to change the passphrase: the old one, the new
+    /// one twice, to compare, and then the same for the wipe code.
+    #[cfg(feature = "chip-esp32")]
+    fn keys_to_change(&self) -> u32 {
+        if self.vault.wipes() { 5 } else { 3 }
+    }
+
+    /// Every wrong passphrase makes the next try wait longer.
+    async fn after_tries(&mut self, pin: &[u8]) {
+        let failures = self.store.as_mut().and_then(|store| store.pin_failures().ok()).unwrap_or(0);
+        if failures == 0 || !(4..=64).contains(&pin.len()) {
+            return;
+        }
+        let seconds = if failures >= 7 { 60 } else { 1u64 << (failures - 1) };
+        #[cfg(feature = "chip-esp32")]
+        crate::screen::waits(seconds);
+        Timer::after_secs(seconds).await;
+    }
+
+    /// label "on": who types `code` to unlock has the board erase itself from
+    /// now on. label "off": there is no such code any more. Both need the
+    /// passphrase `pin`, that is always tried first when somebody unlocks.
+    async fn wipe_code(&mut self, mode: Option<&str>, pin: &[u8], code: &[u8]) -> Result<(), &'static str> {
+        let on = match mode {
+            Some("on") => true,
+            Some("off") => false,
+            _ => return Err("expected on or off"),
+        };
+        if self.no_passphrase() {
+            return Err("the board has no passphrase");
+        }
+        if on {
+            if !(4..=64).contains(&code.len()) || code == NO_PASSPHRASE {
+                return Err("the wipe code must be 4 to 64 bytes");
+            }
+            crate::settle::can_wipe()?;
+        }
+        self.after_tries(pin).await;
+        let store = self.store.as_mut().ok_or("Vault storage is not initialized")?;
+        if self.vault.unlock(store, &mut self.rng, pin).await.is_err() {
+            return Err("incorrect passphrase");
+        }
+        if !on {
+            return self.vault.drop_wipe_code(store).map_err(|_| "could not save the setting");
+        }
+        if espcrypt_vault_core::too_alike(pin, code) {
+            return Err(TOO_ALIKE);
+        }
+        if !self.confirm_danger(30).await {
+            return Err(NOT_CONFIRMED);
+        }
+        let store = self.store.as_mut().ok_or("Vault storage is not initialized")?;
+        self.vault.set_wipe_code(store, &mut self.rng, pin, code).await.map_err(|error| match error {
+            VaultError::TooAlike => TOO_ALIKE,
+            _ => "could not save the setting",
+        })
     }
 
     /// label "off": use the board without a passphrase (pin: the current
@@ -776,6 +840,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 };
                 if let Err(error) = done {
                     return (false, Some(error), Value::Null);
+                }
+                // Nobody types anything to open it, so there is no code either.
+                if let Some(store) = self.store.as_mut() {
+                    let _ = self.vault.drop_wipe_code(store);
                 }
                 if self.set_board_flag(NO_PASSPHRASE_FLAG, true).is_err() {
                     return (false, Some("could not save the setting"), Value::Null);
@@ -1079,25 +1147,22 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 }
             }
             Command::Unlock => {
+                let pin = request.pin.as_deref().unwrap_or("").as_bytes();
+                self.after_tries(pin).await;
                 let Some(store) = self.store.as_mut() else {
                     return (false, Some("Vault storage is not initialized"), Value::Null);
                 };
-                let pin = request.pin.as_deref().unwrap_or("").as_bytes();
-                if (4..=64).contains(&pin.len()) {
-                    let failures = store.pin_failures().unwrap_or(0);
-                    if failures > 0 {
-                        let seconds = if failures >= 7 {
-                            60
-                        } else {
-                            1u64 << (failures - 1)
-                        };
-                        #[cfg(feature = "chip-esp32")]
-                        crate::screen::waits(seconds);
-                        Timer::after_secs(seconds).await;
-                    }
-                }
                 match self.vault.unlock(store, &mut self.rng, pin).await {
                     Ok(()) => (true, None, Value::Null),
+                    // An app also tries passphrases by itself, of another board
+                    // or of before a change. Those never erase anything.
+                    Err(VaultError::WipeCode) if request.label.as_deref() == Some(TYPED) => {
+                        self.pw_clear();
+                        self.vault.lock();
+                        crate::settle::must_wipe();
+                        self.restart_after_response = true;
+                        (false, Some(NOT_OPEN), Value::Null)
+                    }
                     Err(VaultError::InvalidPin) => (
                         false,
                         Some("Vault PIN or passphrase must be 4 to 64 bytes"),
@@ -1112,11 +1177,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     ),
                     Err(VaultError::Memory) => (false, Some("not enough free memory; restart the espvault and try again"), Value::Null),
                     Err(VaultError::DamagedItem) => (false, Some("the encrypted storage is damaged"), Value::Null),
-                    Err(_) => (
-                        false,
-                        Some("incorrect passphrase or damaged encrypted storage"),
-                        Value::Null,
-                    ),
+                    Err(_) => (false, Some(NOT_OPEN), Value::Null),
                 }
             }
             Command::Lock => {
@@ -1140,38 +1201,19 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                         Value::Null,
                     );
                 }
-                let Some(store) = self.store.as_mut() else {
-                    return (false, Some("Vault storage is not initialized"), Value::Null);
-                };
                 let pin = request.pin.as_deref().unwrap_or("").as_bytes();
-                if (4..=64).contains(&pin.len()) {
-                    let failures = store.pin_failures().unwrap_or(0);
-                    if failures > 0 {
-                        let seconds = if failures >= 7 {
-                            60
-                        } else {
-                            1u64 << (failures - 1)
-                        };
-                        #[cfg(feature = "chip-esp32")]
-                        crate::screen::waits(seconds);
-                        Timer::after_secs(seconds).await;
-                    }
+                self.after_tries(pin).await;
+                match self.rekey(pin, new_pin).await {
+                    Ok(()) => (true, None, Value::Null),
+                    Err(why) => (false, Some(why), Value::Null),
                 }
-                if self.vault.unlock(store, &mut self.rng, pin).await.is_err() {
-                    return (false, Some("incorrect passphrase"), Value::Null);
-                }
-                let mut password_key = crate::pwstore::unwrap_key(store, &self.vault);
-                let changed = self.vault.change_pin(store, &mut self.rng, new_pin).await;
-                let mut rewrapped = Ok(());
-                if let (Ok(()), Some(key)) = (&changed, password_key.as_ref()) {
-                    rewrapped = crate::pwstore::wrap_key(store, &self.vault, &mut self.rng, key);
-                }
-                if let Some(key) = password_key.as_mut() {
-                    key.zeroize();
-                }
-                match (changed, rewrapped) {
-                    (Ok(()), Ok(())) => (true, None, Value::Null),
-                    _ => (false, Some("could not save encrypted storage"), Value::Null),
+            }
+            Command::WipeCode => {
+                let pin = request.pin.as_deref().unwrap_or("").as_bytes();
+                let code = request.new_pin.as_deref().unwrap_or("").as_bytes();
+                match self.wipe_code(request.label.as_deref(), pin, code).await {
+                    Ok(()) => (true, None, Value::Null),
+                    Err(why) => (false, Some(why), Value::Null),
                 }
             }
             Command::List => self.list_keyfiles(request.offset),
@@ -2942,6 +2984,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "dangerConfirm": true,
             "boardOptions": true,
             "noPassphrase": no_passphrase,
+            // Whether there is one; nothing about it while locked.
+            "wipeCode": self.vault.is_unlocked().then(|| self.vault.wipes()),
             "skipConfirm": skip_confirm,
             "usage": true,
             "passkeyRename": true,
@@ -2953,8 +2997,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "send2": true,
             "pss": true,
             "firmware": env!("ESPCRYPT_FIRMWARE_NAME"),
-            // Asks on its screen, and takes a passphrase of digits only.
+            // Asks on its screen, and has keys for a passphrase with letters.
             "screen": cfg!(feature = "chip-esp32"),
+            "letters": cfg!(feature = "chip-esp32"),
             // Its cable takes long questions in pieces.
             "pieces": cfg!(feature = "chip-esp32"),
             // Updates can come in over Wi-Fi and Bluetooth as well.
@@ -4521,7 +4566,7 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         let id = request.id.unwrap_or(0);
         match request.command() {
             Some(Command::Unlock) => crate::led::set_state(crate::led::UNLOCKING),
-            Some(Command::SetupPin | Command::ChangePin | Command::RsaGenerate) => {
+            Some(Command::SetupPin | Command::ChangePin | Command::WipeCode | Command::RsaGenerate) => {
                 crate::led::set_state(crate::led::BUSY)
             }
             Some(Command::BackupExport | Command::BackupImportBegin | Command::BackupImportWrite) => {
@@ -4551,7 +4596,8 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             }
             crate::screen::counts(match request.command() {
                 // A new key is made twice, to compare.
-                Some(Command::ChangePin) => 3,
+                Some(Command::ChangePin) => self.keys_to_change(),
+                Some(Command::WipeCode) => 3,
                 Some(Command::SetupPin) => 2,
                 _ => 1,
             });
