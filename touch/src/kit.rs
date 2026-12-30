@@ -718,6 +718,7 @@ pub fn icon(text: Text) -> Icon {
         Text::Language | Text::Sort | Text::ByName | Text::Everything => Icon::List,
         Text::Delete | Text::EraseAll | Text::Format | Text::Remove => Icon::Trash,
         Text::ToCard => Icon::Download,
+        Text::Firmware => Icon::Chip,
         Text::Backup => Icon::Sync,
         Text::Copy => Icon::Copy,
         Text::Look | Text::Colour => Icon::Eye,

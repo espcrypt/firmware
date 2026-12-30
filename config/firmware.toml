@@ -98,6 +98,7 @@ chip = "esp32"
 target = "xtensa-esp32-none-elf"
 features = "chip-esp32,passkey-store"
 firmware = "espcrypt cyd"
-asset = "espcrypt-cyd"
-# `long-main` in slots/src/lib.rs.
-app_size = 1835008
+# Without "-wide" is the last version for boards that do not have the layout of
+# slots/src/wide.rs yet; the workflow adds it to every release.
+asset = "espcrypt-cyd-wide"
+app_size = 2883584

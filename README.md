@@ -16,11 +16,14 @@ installs and updates it for you.
 
 The app updates a board over USB, only with firmware signed by espcrypt, and
 everything on the board stays. `espcrypt CYD` also takes an update over Wi-Fi or
-Bluetooth, after a yes on its screen: it first keeps and checks all of it. While an update runs, a small recovery takes
-over; when the update breaks off, the board waits there until the app puts the
-firmware back. From version 0.1.70 this recovery replaces the second copy of the
+Bluetooth, after a yes on its screen: it first keeps and checks all of it. It can
+also look for the newest version itself, under Settings, and install that without
+a computer. While an update runs, a small recovery takes over; when the update
+breaks off, the board waits there until the app puts the firmware back. From version 0.1.70 this recovery replaces the second copy of the
 firmware, which leaves 2.4 MB for your data instead of 0.4. Older boards change
-over by themselves at that update.
+over by themselves at that update. `espcrypt CYD` leaves 1 MB for your data and the
+rest for its firmware. A board with a version before 0.1.93 first gets that one,
+which makes the room, and then the newest.
 
 | Folder | What it is |
 | --- | --- |

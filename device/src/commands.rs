@@ -97,6 +97,8 @@ mod card;
 #[cfg(feature = "chip-esp32")]
 mod files;
 #[cfg(feature = "chip-esp32")]
+mod firmware;
+#[cfg(feature = "chip-esp32")]
 mod screen;
 #[cfg(feature = "chip-esp32")]
 mod update;
@@ -1301,7 +1303,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             #[cfg(feature = "chip-esp32")]
             Command::OtaWrite => self.update_write(request.data.as_deref()),
             #[cfg(feature = "chip-esp32")]
-            Command::OtaEnd => alloc::boxed::Box::pin(self.update_end()).await,
+            Command::OtaEnd => alloc::boxed::Box::pin(self.update_end(false)).await,
             #[cfg(feature = "chip-esp32")]
             Command::OtaAbort => {
                 self.update_stop();

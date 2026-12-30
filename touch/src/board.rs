@@ -2,6 +2,7 @@
 //! a trial on a computer with a made-up one.
 
 use alloc::{string::String, vec::Vec};
+use core::fmt;
 use zeroize::Zeroizing;
 
 use crate::{pen::Calibration, text::Text};
@@ -87,6 +88,81 @@ pub struct Status {
     pub update: Option<u8>,
     /// The last that a computer began with.
     pub doing: Option<Doing>,
+    pub firmware: Firmware,
+}
+
+/// A version of the firmware, such as 0.1.90.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Version(pub [u16; 3]);
+
+impl Version {
+    /// With or without a v in front, and whatever comes after it.
+    pub fn read(text: &str) -> Option<Version> {
+        let mut parts = text.trim_start_matches('v').splitn(3, '.').map(|part| {
+            let end = part.find(|sign: char| !sign.is_ascii_digit()).unwrap_or(part.len());
+            part[..end].parse().ok()
+        });
+        Some(Version([parts.next()??, parts.next()??, parts.next()??]))
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [first, second, third] = self.0;
+        write!(out, "{first}.{second}.{third}")
+    }
+}
+
+/// How it goes with new firmware that the board gets for itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Firmware {
+    /// What runs now.
+    pub own: Version,
+    /// The newest there is, as it was when the board last looked, and how
+    /// many bytes that is.
+    pub newest: Option<(Version, u32)>,
+    pub step: Step,
+    /// Why the last thing that somebody asked did not work.
+    pub wrong: Option<Problem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Step {
+    #[default]
+    Rest,
+    /// For a newer version.
+    Looks,
+    /// It comes in, so much of 100.
+    Fetches(u8),
+    /// The signature, and whether it is for this board.
+    Checks(u8),
+    /// It goes into the storage of the board.
+    Installs(u8),
+}
+
+/// What somebody wants with new firmware. That goes on beside other work, and
+/// `Status` says how it goes.
+pub enum Update {
+    Look,
+    /// To the memory card, on from where it was.
+    Fetch,
+    /// Onto the board without a card.
+    Direct,
+    /// Is this file good?
+    Check(String),
+    Install(String),
+    Stop,
+}
+
+/// Firmware on the memory card.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FirmwareFile {
+    pub name: String,
+    /// None: it is not for this board.
+    pub version: Option<Version>,
+    pub bytes: u32,
+    /// Not all of it is here yet.
+    pub part: bool,
 }
 
 /// What a computer is doing with something it has. That can take minutes, so
@@ -368,6 +444,9 @@ pub enum Job {
     Listen(Band, [u8; 6]),
     /// Stop listening.
     Hush,
+    Update(Update),
+    /// The firmware on the memory card.
+    FirmwareFiles,
 }
 
 pub enum Reply {
@@ -403,6 +482,7 @@ pub enum Reply {
     /// how busy every channel of Wi-Fi is; and whether the board listens at
     /// all, which it only can with wireless off.
     Heard { band: Band, devices: Vec<Device>, attacks: u32, busy: [u16; 13], listening: bool },
+    FirmwareFiles(Vec<FirmwareFile>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -432,6 +512,18 @@ pub enum Problem {
     OtherKey,
     /// A photo of a sort that the board cannot read.
     NotPhoto,
+    /// The rest is about new firmware. The board is not on a Wi-Fi network.
+    NoWifi,
+    /// The network has no way to the internet.
+    NoInternet,
+    /// The website with the firmware does not answer as it should.
+    NoSite,
+    NotSigned,
+    /// It is for another board, or for another layout of the storage.
+    OtherBoard,
+    Older,
+    /// Not enough free storage on the board to put it in.
+    NoStorage,
     Other,
 }
 
@@ -683,6 +775,8 @@ pub struct Settings {
     pub day: bool,
     /// Also ask before a key signs in to a server in the network at home.
     pub ask_inside: bool,
+    /// Look for newer firmware once a day.
+    pub daily: bool,
     /// Quarters of an hour from UTC.
     pub zone: i8,
     pub calibration: Calibration,
@@ -714,6 +808,7 @@ impl Default for Settings {
             wide: false,
             day: false,
             ask_inside: false,
+            daily: false,
             zone: 4,
             calibration: Calibration::default(),
         }
@@ -741,7 +836,7 @@ impl Settings {
     /// For the storage of the board.
     pub fn to_bytes(&self) -> Vec<u8> {
         let [dark, lock, off] = [self.dark_after, self.lock_after, self.off_after].map(u16::to_le_bytes);
-        let switches = u8::from(self.wide) << 1 | u8::from(self.day) << 2 | u8::from(self.ask_inside) << 3;
+        let switches = u8::from(self.wide) << 1 | u8::from(self.day) << 2 | u8::from(self.ask_inside) << 3 | u8::from(self.daily) << 6;
         let mut out = Vec::from([self.language as u8, self.light, dark[0], dark[1], lock[0], lock[1], off[0], off[1]]);
         out.extend([self.panel, switches, self.zone as u8]);
         out.extend(self.calibration.to_bytes());
@@ -765,6 +860,7 @@ impl Settings {
             wide: s[9] & 2 != 0,
             day: s[9] & 4 != 0,
             ask_inside: s[9] & 8 != 0,
+            daily: s[9] & 64 != 0,
             zone: (s[10] as i8).clamp(-48, 56),
             calibration: Calibration::from_bytes(rest).unwrap_or_default(),
         }

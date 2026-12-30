@@ -10,6 +10,7 @@ pub mod board;
 pub mod canvas;
 pub mod font;
 pub mod gauge;
+mod firmware;
 mod keys;
 mod kit;
 mod pages;

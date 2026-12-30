@@ -21,6 +21,7 @@ RECOVERY_SIZE = CONFIG["layout"]["recovery_size"]
 FLASH_SIZE_MB = CONFIG["layout"]["flash_size_mb"]
 OTA_SUFFIX = CONFIG["manager"]["ota_asset_suffix"]
 FACTORY_SUFFIX = CONFIG["manager"]["factory_asset_suffix"]
+PARTITION_OFFSET = 0x8000
 MIN_STACK = 48 * 1024
 
 
@@ -49,11 +50,35 @@ def sign(chip: str, elf: Path, signed: Path, limit: int) -> None:
     print(f"{signed.name}: {size // 1024} of {limit // 1024} KiB")
 
 
+def packed(image: bytes, window: int) -> bytes:
+    """What slots/src/unpack.rs can unpack."""
+    how = {"id": lzma.FILTER_LZMA1, "dict_size": window, "lc": 0, "lp": 0, "pb": 0, "nice_len": 273, "depth": 1000}
+    return lzma.compress(image, format=lzma.FORMAT_RAW, filters=[how])
+
+
 def pack(image: bytes) -> bytes:
     """Its length, its hash and the image itself; `Packed` in slots/src/lib.rs reads it."""
-    how = {"id": lzma.FILTER_LZMA1, "dict_size": 4096, "lc": 0, "lp": 0, "pb": 0, "nice_len": 273, "depth": 1000}
-    packed = lzma.compress(image, format=lzma.FORMAT_RAW, filters=[how])
-    return struct.pack("<I", len(image)) + hashlib.sha256(image).digest() + packed
+    return struct.pack("<I", len(image)) + hashlib.sha256(image).digest() + packed(image, 4096)
+
+
+def pack_update(image: bytes) -> bytes:
+    """For a board that gets its updates itself; `PACKED` in device/src/firmware.rs tells what the head is."""
+    body = packed(image, 8192)
+    body += bytes(-(256 + len(body)) % 4096)
+    head = b"espcrypt:packed!" + struct.pack("<I12x", len(image)) + hashlib.sha256(body).digest() + image[:112]
+    return head.ljust(256, b"\0") + body
+
+
+def widen(prefix: bytes, size: int) -> bytes:
+    """Puts the entries in the table that `widen` in slots/src/wide.rs writes on a board."""
+    def entry(kind: int, at: int, length: int, name: bytes) -> bytes:
+        return struct.pack("<4sII16sI", bytes([0xaa, 0x50, 0, kind]), at, length, name, 0)
+    at = PARTITION_OFFSET + 6 * 32
+    if prefix[at - 32:at - 30] != b"\xeb\xeb" or prefix[at:at + 128] != b"\xff" * 128:
+        raise SystemExit("the partition table is not the one that the layout goes on from")
+    recovery = entry(0x11, APP_OFFSET + size, RECOVERY_SIZE, b"ota_1")
+    new = entry(0x10, APP_OFFSET, size, b"ota_0") + 2 * recovery
+    return prefix[:at] + new + prefix[at + len(new):]
 
 
 def main() -> None:
@@ -89,7 +114,11 @@ def main() -> None:
         print(f"{chip} {entry['asset']}: {stack // 1024} KiB stack")
         asset = entry["asset"]
         signed = OUT / f"{chip}-{asset}-{OTA_SUFFIX}.bin"
-        sign(chip, elf, signed, entry.get("app_size", APP_SIZE))
+        size = entry.get("app_size", APP_SIZE)
+        sign(chip, elf, signed, size)
+
+        if chip == "esp32":
+            signed.with_suffix(".pak").write_bytes(pack_update(signed.read_bytes()))
 
         prefix_path = OUT / f"{chip}-prefix.bin"
         if not prefix_path.is_file():
@@ -97,6 +126,8 @@ def main() -> None:
         prefix = prefix_path.read_bytes()
         if len(prefix) != APP_OFFSET:
             raise SystemExit(f"custom bootloader image {prefix_path.name} has an invalid size")
+        if size != APP_SIZE:
+            prefix = widen(prefix, size)
         factory = prefix + signed.read_bytes()
         if len(factory) > FLASH_SIZE_MB * 1024 * 1024:
             raise SystemExit(f"{chip}-{asset} factory image exceeds {FLASH_SIZE_MB} MiB flash")

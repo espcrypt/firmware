@@ -279,7 +279,7 @@ fn serve(mut usb: Port, mut flash: Chip) -> ! {
         let mut result = alloc::string::String::from("null");
         let outcome = match field(&line, "command") {
             Some(b"status") => {
-                result = status();
+                result = status(places(&mut flash).main_size);
                 Ok(())
             }
             Some(b"ota_begin") => begin(&line, &mut update, places(&mut flash).main_size),
@@ -313,7 +313,7 @@ fn serve(mut usb: Port, mut flash: Chip) -> ! {
     }
 }
 
-fn status() -> alloc::string::String {
+fn status(slot: usize) -> alloc::string::String {
     let chip = if cfg!(feature = "chip-s3") {
         "ESP32-S3"
     } else if cfg!(feature = "chip-c6") {
@@ -328,7 +328,7 @@ fn status() -> alloc::string::String {
         option_env!("FIRMWARE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     );
     hex(&esp_hal::efuse::Efuse::mac_address(), &mut out);
-    out.push_str("\"}");
+    out.push_str(&alloc::format!("\",\"slotBytes\":{slot}}}"));
     out
 }
 

@@ -412,6 +412,8 @@ pub fn start(
             .is_ok()
         && spawner.spawn(discovery_task(stack, name, device_id)).is_ok()
         && (0..SESSIONS).all(|_| spawner.spawn(server_task(stack, shared)).is_ok());
+    #[cfg(feature = "chip-esp32")]
+    let _ = spawner.spawn(crate::firmware::task(Some(stack), shared));
     ACTIVE.store(spawned, Ordering::Relaxed);
     spawned
 }

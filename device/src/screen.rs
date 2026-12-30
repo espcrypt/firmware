@@ -25,7 +25,7 @@ use esp_hal::{
 };
 use espcrypt_touch::{
     Ui,
-    board::{Answer, Battery, Board, Going, Job, Lock, Radio, Reply, Settings, Status, Why, panel},
+    board::{Answer, Battery, Board, Going, Job, Lock, Radio, Reply, Settings, Status, Step, Why, panel},
     gauge::Gauge,
 };
 
@@ -216,6 +216,7 @@ impl Board for Device {
         } else {
             Radio::Off
         };
+        let firmware = crate::firmware::state();
         Status {
             lock,
             why: if lock == Lock::Closed { why() } else { Why::On },
@@ -234,8 +235,13 @@ impl Board for Device {
                 going if going == Going::Update as u8 => Going::Update,
                 _ => Going::No,
             },
-            update: update(),
+            // One that the board gets itself can wait for the network.
+            update: update().or(match firmware.step {
+                Step::Installs(part) => Some(part),
+                _ => None,
+            }),
             doing: if lock == Lock::Open { crate::desks::doing() } else { None },
+            firmware,
         }
     }
 

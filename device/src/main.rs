@@ -60,6 +60,14 @@ mod card;
 #[cfg(feature = "chip-esp32")]
 mod files;
 #[cfg(feature = "chip-esp32")]
+mod firmware;
+#[cfg(feature = "chip-esp32")]
+mod dial;
+#[cfg(feature = "chip-esp32")]
+mod tls;
+#[cfg(feature = "chip-esp32")]
+mod web;
+#[cfg(feature = "chip-esp32")]
 mod desks;
 #[cfg(feature = "chip-esp32")]
 mod screen;
@@ -297,6 +305,8 @@ async fn radio_task(
         led::set_radio(led::RADIO_OFF);
         #[cfg(feature = "chip-s3")]
         clock::keep_fast(false);
+        #[cfg(feature = "chip-esp32")]
+        let _ = spawner.spawn(firmware::task(None, shared_commands));
         return;
     };
     match mode {
@@ -308,6 +318,9 @@ async fn radio_task(
             let _ = spawner.spawn(ble::ble_task(radio, bt, name, device_id, shared_commands));
         }
     }
+    // It is there already when the board has Wi-Fi.
+    #[cfg(feature = "chip-esp32")]
+    let _ = spawner.spawn(firmware::task(None, shared_commands));
     embassy_time::Timer::after_secs(60).await;
     commands::lock_shared(shared_commands).await.reset_wifi_boots();
     crash::stop_radio_log();
@@ -531,6 +544,8 @@ async fn run(spawner: Spawner) {
         wifi::keep_off(rng, peripherals.ADC1);
         #[cfg(feature = "chip-s3")]
         clock::keep_fast(false);
+        #[cfg(feature = "chip-esp32")]
+        let _ = spawner.spawn(firmware::task(None, shared_commands));
     }
     #[cfg(feature = "chip-esp32")]
     let command_handler = commands::SharedDeviceHandler::new(shared_commands, passkey_ready);

@@ -109,6 +109,19 @@ jobs:
         run: |
           . $IDF_PATH/export.sh >/dev/null
           python package.py
+      - name: Add the last version for boards with the usual layout
+        shell: bash
+        run: |
+          # A board with a screen goes over to the layout of slots/src/wide.rs by
+          # itself, in this version. What comes after it only fits in that one.
+          cd out
+          for kind in ota factory; do
+            curl -fsSL --retry 5 -O "https://github.com/espcrypt/firmware/releases/download/v0.1.93/esp32-espcrypt-cyd-$kind.bin"
+          done
+          sha256sum -c <<'SUMS'
+          9b2c31902a588be780cf4090fd2b021c9b32d5ad9967b529eb58fb638b6b1475  esp32-espcrypt-cyd-factory.bin
+          d843fb945999960a9fdd39ff8155a5740687a01075a1cb17385cd249f727e5ca  esp32-espcrypt-cyd-ota.bin
+          SUMS
       - name: Check signatures
         shell: bash
         run: |
@@ -117,7 +130,7 @@ jobs:
             espsecure.py verify_signature --version 2 --keyfile keys/firmware-signing-key.pem "$f"
           done
           rm -f keys/firmware-signing-key.pem
-          cd out && sha256sum *.bin > SHA256SUMS && cat SHA256SUMS
+          cd out && sha256sum *.bin *.pak > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ steps.v.outputs.version }}

@@ -5,13 +5,14 @@ use alloc::{format, string::String, vec::Vec};
 use crate::{
     board::*,
     canvas::*,
+    firmware::{self, FirmwarePage, newer},
     font::*,
     keys::Typing,
     kit::*,
     pen::{CROSSES, Raw},
     text::{Text, say},
     time,
-    ui::{Goal, SHOWN, Ui},
+    ui::{Goal, SHOWN, Ui, problem_text},
 };
 
 pub enum Page {
@@ -43,6 +44,9 @@ pub enum Page {
     PairCode(Secret),
     Time,
     About(Option<About>),
+    Firmware(FirmwarePage),
+    /// The firmware on the memory card.
+    FirmwareFiles(Vec<FirmwareFile>, Place),
     Sure(Sure),
     Remotes(Remotes),
     /// With where a vault can be made.
@@ -119,16 +123,16 @@ impl Place {
         rows.get((self.top + i).checked_sub(self.from)?)
     }
 
-    fn shown<'t, T>(&self, rows: &'t [T], fit: usize) -> impl Iterator<Item = (usize, &'t T)> {
+    pub fn shown<'t, T>(&self, rows: &'t [T], fit: usize) -> impl Iterator<Item = (usize, &'t T)> {
         (0..fit).filter_map(move |i| Some((i, self.at(rows, i)?)))
     }
 
     /// How many rows are on the screen.
-    fn fits(&self, fit: usize) -> usize {
+    pub fn fits(&self, fit: usize) -> usize {
         self.total.saturating_sub(self.top).min(fit)
     }
 
-    fn scroll(&self, fit: usize) -> (bool, bool) {
+    pub fn scroll(&self, fit: usize) -> (bool, bool) {
         (self.top > 0, self.top + fit < self.total)
     }
 }
@@ -448,6 +452,8 @@ pub enum Then {
     Seal(Vec<String>, usize),
     Backup,
     Format,
+    /// Firmware from the card, or without a name straight from the internet.
+    Install(Option<String>),
     Erase,
 }
 
@@ -468,7 +474,7 @@ pub struct Actions {
 }
 
 /// The settings, and whether they are only there while the vault is open.
-const MENU: [(Text, bool); 11] = [
+const MENU: [(Text, bool); 12] = [
     (Text::Screen, false),
     (Text::LockAndPower, false),
     (Text::Wireless, true),
@@ -478,6 +484,7 @@ const MENU: [(Text, bool); 11] = [
     (Text::Time, true),
     (Text::ChangePassphrase, true),
     (Text::Language, false),
+    (Text::Firmware, true),
     (Text::About, false),
     (Text::EraseAll, false),
 ];
@@ -519,6 +526,7 @@ impl Page {
         let all = match self {
             Page::Menu(place)
             | Page::Computers(_, place)
+            | Page::FirmwareFiles(_, place)
             | Page::Wireless(_, place)
             | Page::Filter(_, place, _)
             | Page::Actions(Actions { place, .. })
@@ -541,6 +549,7 @@ impl Page {
             | Page::Wireless(_, place)
             | Page::Networks(_, place, _)
             | Page::Computers(_, place)
+            | Page::FirmwareFiles(_, place)
             | Page::Filter(_, place, _)
             | Page::Actions(Actions { place, .. })
             | Page::Remotes(Remotes { place, .. }) => Some(place),
@@ -643,6 +652,8 @@ impl Page {
             Page::PairCode(code) => pair_code(v, code),
             Page::Time => clock(v, ui),
             Page::About(about) => about_page(v, about.as_ref()),
+            Page::Firmware(page) => page.view(v, &ui.status, ui.settings.daily),
+            Page::FirmwareFiles(files, place) => firmware::files_page(v, files, ui.status.firmware.own, place, fit),
             Page::Sure(sure) => sure.view(v, ui),
             Page::Remotes(page) => page.view(v),
             Page::Tools(page) => page.view(v, ui),
@@ -709,7 +720,7 @@ fn under_head(v: &View) -> Rect {
 }
 
 /// "3 B", "12 KB", "4 GB"; `unit` 0 is bytes, 1 kilobytes and 2 megabytes.
-fn size(mut count: u64, mut unit: usize) -> String {
+pub fn size(mut count: u64, mut unit: usize) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut tenth = 0;
     while count >= 1000 && unit + 1 < units.len() {
@@ -1314,7 +1325,7 @@ fn file_page(v: &mut View, file: &File) {
 }
 
 /// The place of the one button at the bottom of a page.
-fn low(v: &View) -> Rect {
+pub fn low(v: &View) -> Rect {
     rect(EDGE, v.h - EDGE - BUTTON, v.w - 2 * EDGE, BUTTON)
 }
 
@@ -1328,7 +1339,7 @@ fn hold_places(v: &View) -> (Rect, Rect) {
 }
 
 /// The two halves of that place.
-fn halves(v: &View) -> (Rect, Rect) {
+pub fn halves(v: &View) -> (Rect, Rect) {
     let wide = (v.w - 2 * EDGE - GAP) / 2;
     let y = v.h - EDGE - BUTTON;
     (rect(EDGE, y, wide, BUTTON), rect(EDGE + wide + GAP, y, wide, BUTTON))
@@ -1347,7 +1358,7 @@ fn two(v: &View, y: i32) -> [(i32, i32, i32); 2] {
 }
 
 /// A page with nothing on it, or nothing yet.
-fn nothing(v: &mut View, icon: Option<Icon>, text: Text) {
+pub fn nothing(v: &mut View, icon: Option<Icon>, text: Text) {
     if text == Text::Searching && v.soon {
         return;
     }
@@ -1713,9 +1724,15 @@ fn menu_page(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
             Text::LockAfter => span(v, u32::from(ui.settings.lock_after) * 60),
             Text::Language => LANGUAGES[ui.settings.language as usize].1.into(),
             Text::Time => ui.status.time.map(|unix| time::show(unix, ui.settings.zone).1).unwrap_or_default(),
+            Text::Firmware => match (ui.status.firmware.step, newer(&ui.status.firmware)) {
+                (Step::Fetches(part), _) => format!("{part}%"),
+                (_, Some((version, _))) => format!("→ {version}"),
+                _ => String::new(),
+            },
             _ => String::new(),
         };
-        v.row(i, Act::Say(text), Row { value: &value, next: text != Text::Inside && entry(v, text).next, ..entry(v, text) });
+        let lit = text == Text::Firmware;
+        v.row(i, Act::Say(text), Row { value: &value, lit, next: text != Text::Inside && entry(v, text).next, ..entry(v, text) });
     }
     v.tools(&[], place.scroll(fit));
 }
@@ -1881,22 +1898,25 @@ impl Sure {
             Then::Seal(..) => (Text::Seal, Text::SealRule, Text::Seal),
             Then::Backup => (Text::Backup, Text::BackupRule, Text::Make),
             Then::Format => (Text::Format, Text::FormatRule, Text::HoldToErase),
+            Then::Install(_) => (Text::Firmware, Text::InstallRule, Text::Install),
             Then::Erase => (Text::EraseAll, Text::EraseRule, Text::HoldToErase),
         };
         v.head(v.say(title), None);
-        let good = matches!(self.then, Then::Radio(..) | Then::Spare(Some(_)) | Then::Backup | Then::Seal(..));
+        let good = matches!(self.then, Then::Radio(..) | Then::Spare(Some(_)) | Then::Backup | Then::Seal(..) | Then::Install(_));
         let sign = match &self.then {
             Then::Radio(Radio::Bluetooth, _) => Icon::Bluetooth,
             Then::Radio(..) | Then::Spare(_) => Icon::Wifi,
             Then::Backup => Icon::Sync,
             Then::Seal(..) => Icon::Lock,
             Then::Unpair(_) => Icon::Machine,
+            Then::Install(_) => Icon::Chip,
             Then::DeleteRemote(_) => Icon::Disk,
             _ => Icon::Trash,
         };
         let name = if self.about.is_empty() { v.say(title) } else { &self.about };
         let y = about(v, sign, name, !good);
-        v.block(EDGE + 2, y, v.w - 2 * EDGE - 4, &BODY, TEXT, v.say(text));
+        let text = v.say(text).replace('#', &format!("{}", ui.status.firmware.own));
+        v.block(EDGE + 2, y, v.w - 2 * EDGE - 4, &BODY, TEXT, &text);
         if self.then.hold() {
             let (no, hold) = hold_places(v);
             v.hold_button(hold, ui.hold_part(), yes);
@@ -1996,7 +2016,12 @@ pub fn question(v: &mut View, question: &Question, held: u8) {
 
 /// `stop` when somebody can end it here.
 pub fn busy(v: &mut View, text: Text, status: &Status, stop: bool) {
-    let top = if v.wide() { 30 } else { 80 };
+    let top = match (v.wide(), status.update.is_some() && stop) {
+        (false, _) => 80,
+        (true, false) => 30,
+        // The button needs its place too.
+        (true, true) => 8,
+    };
     v.logo(top);
     // This one is too long for one line.
     if text == Text::Updating {
@@ -2004,10 +2029,19 @@ pub fn busy(v: &mut View, text: Text, status: &Status, stop: bool) {
         return;
     }
     v.center(top + 70, &TITLE, INK, v.say(text));
-    if let (Text::Receiving, Some(part)) = (text, status.update) {
+    if let Some(part) = status.update {
         v.bar(rect(30, top + 104, v.w - 60, 10), part, ACCENT);
         let y = v.center(top + 124, &BODY, INK, &format!("{part}%"));
-        v.center(y + 4, &SMALL, MUTE, v.say(Text::ReceivingMore));
+        let more = match (text, status.firmware.wrong) {
+            (Text::Receiving, _) => Text::ReceivingMore,
+            // It waits for the network, and tries again.
+            (_, Some(problem)) => problem_text(problem),
+            _ => Text::InstallingMore,
+        };
+        v.center(y + 4, &SMALL, MUTE, v.say(more));
+        if stop {
+            v.button(low(v), Act::No, Look::Plain, Text::Halt);
+        }
         return;
     }
     if status.wait > 0 {

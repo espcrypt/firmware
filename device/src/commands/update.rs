@@ -31,12 +31,17 @@ pub(super) struct Coming {
 const NOT_RUNNING: &str = "no firmware update is running";
 const NO_ROOM: &str = "not enough free storage for an update without a cable: connect the board with a cable";
 
-/// Whether it is signed firmware for this board. This goes over all of it,
-/// which takes seconds when it is packed, so others get their turn.
-async fn signed(mut update: staged::Staged<'_, Chip>) -> bool {
+/// Whether it is signed firmware for this board, and with `newer` also newer
+/// than what runs. This goes over all of it, which takes seconds when it is
+/// packed, so others get their turn.
+async fn signed(mut update: staged::Staged<'_, Chip>, newer: bool) -> bool {
     let mut check = staged::Check::new(update.update().whole, CHIP_ID);
     let mut sector = alloc::boxed::Box::new([0; SECTOR]);
     while let Some(at) = update.next(&mut sector) {
+        // What the file said about itself was not signed.
+        if newer && at == 0 && crate::firmware::described(&sector[..]).is_none_or(|version| version <= crate::firmware::state().own) {
+            return false;
+        }
         if let Some(image) = check.at(at, &sector) {
             return image.is_some_and(|image| image.fits(crate::layout::places()));
         }
@@ -79,19 +84,24 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     pub(super) fn update_write(&mut self, encoded: Option<&str>) -> (bool, Option<&'static str>, Value) {
+        let mut part = Vec::new();
+        let good = STANDARD.decode_vec(encoded.unwrap_or(""), &mut part).is_ok();
+        self.update_add(if good && part.len() <= SECTOR { &part } else { &[] })
+    }
+
+    /// The next part of the firmware, also when the board gets it itself.
+    pub(super) fn update_add(&mut self, part: &[u8]) -> (bool, Option<&'static str>, Value) {
         let Some(coming) = self.coming.as_mut() else {
             return (false, Some(NOT_RUNNING), Value::Null);
         };
-        let mut part = Vec::new();
-        let good = STANDARD.decode_vec(encoded.unwrap_or(""), &mut part).is_ok();
-        if !good || part.is_empty() || part.len() > SECTOR || coming.received + part.len() > coming.size {
+        if part.is_empty() || coming.received + part.len() > coming.size {
             self.update_stop();
             return (false, Some("invalid firmware chunk"), Value::Null);
         }
         coming.received += part.len();
         let last = coming.received == coming.size;
         crate::screen::receives(Some((coming.received * 100 / coming.size) as u8));
-        let mut rest = part.as_slice();
+        let mut rest = part;
         while !rest.is_empty() {
             if coming.page.is_empty() {
                 coming.page.reserve_exact(SECTOR);
@@ -124,7 +134,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         (true, None, Value::Null)
     }
 
-    pub(super) async fn update_end(&mut self) -> (bool, Option<&'static str>, Value) {
+    pub(super) async fn update_end(&mut self, newer: bool) -> (bool, Option<&'static str>, Value) {
         let Some(coming) = self.coming.as_ref() else {
             return (false, Some(NOT_RUNNING), Value::Null);
         };
@@ -136,7 +146,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         } else {
             match staged::Staged::find(&mut chip, update) {
                 None => Some("writing firmware chunk failed"),
-                Some(staged) => (!signed(staged).await).then_some("this firmware is not signed by espcrypt"),
+                Some(staged) => (!signed(staged, newer).await).then_some("this firmware is not signed by espcrypt"),
             }
         };
         if let Some(error) = error {
@@ -154,6 +164,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         crate::screen::leaves(espcrypt_touch::board::Going::Update);
         crate::screen::receives(None);
         (true, None, Value::Null)
+    }
+
+    /// Which update is running: a computer can begin another one.
+    pub(super) fn update_id(&self) -> Option<u32> {
+        self.coming.as_ref().map(|coming| coming.id)
     }
 
     pub(super) fn update_stop(&mut self) {

@@ -351,12 +351,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let saved = self.store.as_mut()?.read_blob(&crate::storage::LED_NAMESPACE, &key("screen")).ok()??;
         let settings = Settings::from_bytes(&saved);
         crate::card::set_zone(settings.zone);
+        crate::firmware::set_daily(settings.daily);
         Some(settings)
     }
 
     pub fn save_screen(&mut self, settings: &[u8]) {
         self.kept.permits.clear();
-        crate::card::set_zone(Settings::from_bytes(settings).zone);
+        let now = Settings::from_bytes(settings);
+        crate::card::set_zone(now.zone);
+        crate::firmware::set_daily(now.daily);
         if let Some(store) = self.store.as_mut() {
             let _ = store.write_blob(&crate::storage::LED_NAMESPACE, &key("screen"), settings);
         }
@@ -1037,6 +1040,14 @@ pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
             reply
         }
         Job::Wish { sort, computer, id, wish } => asked(desks::wish(sort, &computer, &id, wish)),
+        Job::Update(update) => {
+            crate::firmware::want(update);
+            Reply::Done
+        }
+        Job::FirmwareFiles => match Box::pin(crate::firmware::files()).await {
+            Ok(files) => Reply::FirmwareFiles(files),
+            Err(problem) => Reply::Failed(problem),
+        },
         Job::CloseVaults => {
             desks::close_all();
             Reply::Done
@@ -1081,7 +1092,7 @@ pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
 impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     /// After every job: what was used is saved, the pages know how the vault
     /// is, and the board restarts when that was asked.
-    async fn settle(&mut self) {
+    pub(super) async fn settle(&mut self) {
         if let Some(store) = self.store.as_mut() {
             self.usage.flush(store, false);
         }

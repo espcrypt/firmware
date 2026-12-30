@@ -5,6 +5,7 @@ use alloc::{format, string::String, vec::Vec};
 use crate::{
     board::*,
     canvas::*,
+    firmware::{FirmwarePage, Offer},
     keys::{Shift, Typing},
     kit::*,
     pages::{self, *},
@@ -301,15 +302,21 @@ impl Ui {
             Going::Update => return Some(Text::Updating),
         }
         if self.status.update.is_some() {
-            return Some(Text::Receiving);
+            return Some(if self.installs() { Text::Installing } else { Text::Receiving });
         }
         let waits = self.next.as_ref().and_then(|(_, work)| work.text);
         self.work.as_ref().and_then(|work| work.text).or(waits)
     }
 
+    /// New firmware that somebody chose here goes into the storage.
+    fn installs(&self) -> bool {
+        self.status.going == Going::No && matches!(self.status.firmware.step, Step::Installs(_))
+    }
+
     /// Work with files can take minutes, and can stop halfway.
     fn can_stop(&self) -> bool {
-        self.status.going == Going::No
+        self.installs() && !self.halted
+            || self.status.going == Going::No
             && !self.halted
             && matches!(self.work, Some(Work { text: Some(Text::Copying | Text::Moving | Text::Deleting | Text::Sealing | Text::Unsealing), .. }))
             && self.status.progress.is_some()
@@ -533,12 +540,14 @@ impl Ui {
         if status != self.status {
             let relocked = status.lock != self.status.lock;
             let stopped = self.status.update.is_some() && status.update.is_none() && status.going == Going::No;
+            // The page with the firmware says itself how its own work ended.
+            let known = self.installs() && matches!(self.pages.last(), Some(Page::Firmware(_)));
             self.status = status;
             self.changed = true;
             if self.status.going != Going::No || self.status.update.is_some() || stopped {
                 self.dark = false;
             }
-            if stopped {
+            if stopped && !known {
                 self.tell(Text::UpdateStopped);
             }
             if relocked {
@@ -725,11 +734,26 @@ impl Ui {
                 }
             }
             Some(Page::Card(CardPage { place, .. })) if place.stale && self.next.is_none() => self.load_list(board),
+            Some(Page::Firmware(page)) if page.was != Some(self.status.firmware.step) && self.work.is_none() => {
+                let now = self.status.firmware;
+                page.was = Some(now.step);
+                if now.step == Step::Rest {
+                    page.fetches &= now.wrong.is_none();
+                    match page.asks.take().filter(|_| now.wrong.is_none()) {
+                        Some((name, version)) => self.sure_install(Some(name), version),
+                        None => self.load(Job::FirmwareFiles, board),
+                    }
+                }
+            }
             // A computer may have done by now what was asked.
             Some(Page::Remotes(_) | Page::Remote(..) | Page::Computers(..) | Page::Computer(_)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
                 self.look(board);
             }
             // One that goes in or out is on the screen soon.
+            Some(Page::Firmware(page)) if self.idle.is_multiple_of(2 * TICKS) && self.work.is_none() && self.status.firmware.step == Step::Rest => {
+                let job = if matches!(page.files, Some(Ok(_))) { Job::HasCard } else { Job::FirmwareFiles };
+                self.load(job, board);
+            }
             Some(Page::Card(card)) if self.idle.is_multiple_of(2 * TICKS) && self.work.is_none() => {
                 if card.wrong.is_some() { self.load_list(board) } else { self.load(Job::HasCard, board) }
             }
@@ -860,7 +884,7 @@ impl Ui {
         if self.covered() {
             if act == Act::No && self.can_stop() {
                 self.halted = true;
-                board.hurry();
+                if self.installs() { self.load(Job::Update(Update::Stop), board) } else { board.hurry() }
             }
             return;
         }
@@ -1054,6 +1078,23 @@ impl Ui {
                     self.refresh(board);
                 }
             },
+            Page::Firmware(_) => self.firmware_act(act, board),
+            Page::FirmwareFiles(files, place) => {
+                let Act::Pick(i) = act else { return };
+                let Some(file) = place.at(files, i.into()).cloned() else { return };
+                match file.version {
+                    None => self.tell(Text::OtherBoard),
+                    Some(version) if version <= self.status.firmware.own => self.tell(Text::Older),
+                    // The page before this one shows what it is busy with.
+                    _ if self.status.firmware.step != Step::Rest => {
+                        self.pages.pop();
+                    }
+                    Some(version) => {
+                        self.pages.pop();
+                        self.check_firmware(file.name, version, board);
+                    }
+                }
+            }
             Page::Remotes(page) => match act {
                 Act::Pick(i) => {
                     if let Some(remote) = page.rows.as_ref().and_then(|v| v.get(page.place.top + usize::from(i))).cloned() {
@@ -1553,6 +1594,7 @@ impl Ui {
             Some(Page::Item(page)) if tells(page.item.kind) => self.open_item(board),
             Some(Page::Remotes(_) | Page::Remote(..) | Page::Computers(..) | Page::Computer(_)) => self.look(board),
             Some(Page::Wireless(..)) => self.load(Job::Known, board),
+            Some(Page::Firmware(_)) => self.load(Job::FirmwareFiles, board),
             Some(Page::Tools(_)) => self.relisten(board),
             _ => {}
         }
@@ -1722,6 +1764,11 @@ impl Ui {
             Text::ChangePassphrase => {
                 self.type_page(Typing::secret(Goal::Old, Text::OldPassphrase));
             }
+            Text::Firmware => {
+                let was = Some(self.status.firmware.step);
+                self.open_page(Page::Firmware(FirmwarePage { was, ..FirmwarePage::default() }));
+                self.load(Job::FirmwareFiles, board);
+            }
             Text::About => {
                 self.open_page(Page::About(None));
                 self.load(Job::About, board);
@@ -1729,6 +1776,54 @@ impl Ui {
             Text::EraseAll => self.open_page(Page::Sure(Sure { about: String::new(), then: Then::Erase })),
             _ => {}
         }
+    }
+
+    fn firmware_act(&mut self, act: Act, board: &mut dyn Board) {
+        let Some(Page::Firmware(page)) = self.pages.last() else { return };
+        match act {
+            Act::Say(Text::Daily) => {
+                self.settings.daily = !self.settings.daily;
+                board.save(&self.settings);
+            }
+            Act::Say(Text::Card) => {
+                let files = page.files.as_ref().and_then(|files| files.as_ref().ok());
+                let files: Vec<_> = files.into_iter().flatten().filter(|file| !file.part).cloned().collect();
+                let place = Place::whole(files.len());
+                self.open_page(Page::FirmwareFiles(files, place));
+            }
+            Act::Say(_) => self.update(Update::Look, board),
+            Act::Yes | Act::No => match page.offer(&self.status) {
+                Offer::Wait => {}
+                Offer::Stop => self.update(Update::Stop, board),
+                Offer::Wireless => self.menu_act(Text::Wireless, board),
+                Offer::Look => self.update(Update::Look, board),
+                Offer::Fetch(_) => self.update(Update::Fetch, board),
+                Offer::Direct(version) => self.sure_install(None, version),
+                Offer::Install(name, version) => self.check_firmware(name, version, board),
+            },
+            _ => {}
+        }
+    }
+
+    /// The page finds out itself how that goes.
+    fn update(&mut self, update: Update, board: &mut dyn Board) {
+        if let Some(Page::Firmware(page)) = self.pages.last_mut() {
+            (page.was, page.asks, page.fetches) = (None, None, matches!(update, Update::Fetch));
+        }
+        self.load(Job::Update(update), board);
+    }
+
+    /// The board first reads all of it, and only asks when it is good.
+    fn check_firmware(&mut self, name: String, version: Version, board: &mut dyn Board) {
+        self.update(Update::Check(name.clone()), board);
+        if let Some(Page::Firmware(page)) = self.pages.last_mut() {
+            page.asks = Some((name, version));
+        }
+    }
+
+    fn sure_install(&mut self, name: Option<String>, version: Version) {
+        let about = format!("{} → {version}", self.status.firmware.own);
+        self.open_page(Page::Sure(Sure { about, then: Then::Install(name) }));
     }
 
     /// Asks again what is in the air, and keeps the radio listening.
@@ -1843,6 +1938,9 @@ impl Ui {
                 self.wait(job, Text::Copying, After::Say(0, Text::NowOnCard), board);
             }
             Then::Format => self.wait(Job::Format, Text::Formatting, After::Stay, board),
+            Then::Install(name) => {
+                self.load(Job::Update(name.map_or(Update::Direct, Update::Install)), board);
+            }
             Then::Unpair(id) => self.wait(Job::Unpair(id), Text::Restarting, After::Stay, board),
             Then::Radio(radio, network) => {
                 self.wait(Job::Radio { radio, network }, Text::Restarting, After::Stay, board);
@@ -1938,6 +2036,15 @@ impl Ui {
             }
             (Some(Page::Computers(..)), Reply::PairCode(code)) => self.open_page(Page::PairCode(code)),
             (Some(Page::About(about)), Reply::About(found)) => *about = Some(found),
+            (Some(Page::Firmware(page)), Reply::FirmwareFiles(files)) => {
+                page.files = Some(Ok(files));
+                if core::mem::take(&mut page.fetches)
+                    && let Offer::Install(name, version) = page.offer(&self.status)
+                {
+                    self.sure_install(Some(name), version);
+                }
+            }
+            (Some(Page::Firmware(page)), Reply::Failed(problem)) => page.files = Some(Err(problem)),
             // A page is not filled with that: the card is still in.
             (_, Reply::Done) if work.text.is_none() => {}
             (_, Reply::Done) => self.worked(work.after, board),
@@ -1996,25 +2103,7 @@ impl Ui {
             }
             return;
         }
-        let text = match problem {
-            Problem::WrongPassphrase | Problem::OtherPassphrase => Text::Wrong,
-            Problem::Full => Text::Full,
-            Problem::Memory => Text::NoMemory,
-            Problem::NotUsable => Text::NotUsable,
-            Problem::NoTime => Text::NoTime,
-            Problem::NotText => Text::NotText,
-            Problem::NoNetwork => Text::NoNetwork,
-            Problem::Damaged => Text::Damaged,
-            Problem::NoCard => Text::NoCard,
-            Problem::OtherCard => Text::OtherCard,
-            Problem::Exists => Text::Exists,
-            Problem::TooLarge => Text::TooLarge,
-            Problem::BadFile => Text::BadFile,
-            Problem::OtherKey => Text::OtherVault,
-            Problem::NotPhoto => Text::NotPhoto,
-            Problem::Other => Text::Failed,
-        };
-        self.tell(text);
+        self.tell(problem_text(problem));
         match self.pages.last_mut() {
             Some(Page::Reading(..) | Page::Secret(_) | Page::Photo(_)) => {
                 self.pages.pop();
@@ -2034,6 +2123,34 @@ impl Ui {
         if asked {
             self.refresh(board);
         }
+    }
+}
+
+pub fn problem_text(problem: Problem) -> Text {
+    match problem {
+        Problem::WrongPassphrase | Problem::OtherPassphrase => Text::Wrong,
+        Problem::Full => Text::Full,
+        Problem::Memory => Text::NoMemory,
+        Problem::NotUsable => Text::NotUsable,
+        Problem::NoTime => Text::NoTime,
+        Problem::NotText => Text::NotText,
+        Problem::NoNetwork => Text::NoNetwork,
+        Problem::Damaged => Text::Damaged,
+        Problem::NoCard => Text::NoCard,
+        Problem::OtherCard => Text::OtherCard,
+        Problem::Exists => Text::Exists,
+        Problem::TooLarge => Text::TooLarge,
+        Problem::BadFile => Text::BadFile,
+        Problem::OtherKey => Text::OtherVault,
+        Problem::NotPhoto => Text::NotPhoto,
+        Problem::NoWifi => Text::NoWifi,
+        Problem::NoInternet => Text::NoInternet,
+        Problem::NoSite => Text::NoSite,
+        Problem::NotSigned => Text::NotSigned,
+        Problem::OtherBoard => Text::OtherBoard,
+        Problem::Older => Text::Older,
+        Problem::NoStorage => Text::NoStorage,
+        Problem::Other => Text::Failed,
     }
 }
 
