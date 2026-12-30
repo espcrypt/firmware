@@ -1,6 +1,6 @@
 use alloc::string::String;
 use core::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
 };
 
@@ -63,9 +63,53 @@ static CONTROLLER: StaticCell<EspWifiController<'static>> = StaticCell::new();
 #[cfg(not(feature = "chip-esp32"))]
 static RESOURCES: StaticCell<StackResources<{ SESSIONS + 4 }>> = StaticCell::new();
 
-pub struct Settings {
+/// A Wi-Fi network and its password; an open one has none.
+pub struct Network {
     pub ssid: String,
     pub password: String,
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+/// For when the first network is not there, such as the hotspot of a phone.
+static SPARE: Mutex<CriticalSectionRawMutex, RefCell<Option<Network>>> = Mutex::new(RefCell::new(None));
+/// The board is on the spare one, or tries to be.
+static ON_SPARE: AtomicBool = AtomicBool::new(false);
+/// So often in a row the same network is tried when there is another.
+const TRIES: u32 = 3;
+
+pub fn set_spare(spare: Option<Network>) {
+    SPARE.lock(|place| *place.borrow_mut() = spare);
+}
+
+pub fn on_spare() -> bool {
+    connected() && ON_SPARE.load(Ordering::Relaxed)
+}
+
+/// Makes the radio use the first network, or the spare one when there is one.
+fn choose(wifi: &mut WifiController<'static>, first: &Network, spare: bool) -> bool {
+    let set = |wifi: &mut WifiController<'static>, network: &Network| {
+        let auth_method = if network.password.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal };
+        wifi.set_configuration(&Configuration::Client(ClientConfiguration {
+            ssid: network.ssid.clone(),
+            password: network.password.clone(),
+            auth_method,
+            ..Default::default()
+        }))
+        .is_ok()
+    };
+    let on = spare && SPARE.lock(|place| place.borrow().as_ref().is_some_and(|spare| set(wifi, spare)));
+    ON_SPARE.store(on, Ordering::Relaxed);
+    on || set(wifi, first)
+}
+
+pub struct Settings {
+    pub network: Network,
+    pub spare: Option<Network>,
     pub name: String,
     pub device_id: String,
 }
@@ -357,13 +401,9 @@ pub fn start(
         alloc::boxed::Box::leak(alloc::boxed::Box::new(StackResources::<{ SESSIONS + 4 }>::new())),
         seed,
     );
-    let Settings {
-        ssid,
-        password,
-        name,
-        device_id,
-    } = settings;
-    let spawned = spawner.spawn(link_task(wifi, ssid, password)).is_ok()
+    let Settings { network, spare, name, device_id } = settings;
+    set_spare(spare);
+    let spawned = spawner.spawn(link_task(wifi, network)).is_ok()
         && spawner.spawn(net_task(runner)).is_ok()
         && spawner.spawn(address_task(stack)).is_ok()
 
@@ -377,23 +417,10 @@ pub fn start(
 }
 
 #[embassy_executor::task]
-async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password: String) {
-    let auth_method = if password.is_empty() {
-        AuthMethod::None
-    } else {
-        AuthMethod::WPA2Personal
-    };
-    let configuration = Configuration::Client(ClientConfiguration {
-        ssid,
-        password: password.clone(),
-        auth_method,
-        ..Default::default()
-    });
-    password.zeroize();
-    if wifi.set_configuration(&configuration).is_err() {
+async fn link_task(mut wifi: WifiController<'static>, network: Network) {
+    if !choose(&mut wifi, &network, false) {
         return;
     }
-    drop(configuration);
     let mut failed = 0u32;
     let mut power = 0i8;
     let mut heat = Heat::default();
@@ -494,6 +521,10 @@ async fn link_task(mut wifi: WifiController<'static>, ssid: String, mut password
                 }
                 stop(&mut wifi).await;
                 keep_fast(false);
+                if failed % TRIES == 0 || failed > QUICK_ATTEMPTS {
+                    let other = !ON_SPARE.load(Ordering::Relaxed);
+                    choose(&mut wifi, &network, other);
+                }
                 rest(&mut wifi, retry_after(failed)).await;
             }
         }
@@ -564,6 +595,8 @@ mod around {
             TRAFFIC.signal(());
             return with_timeout(ENOUGH, FOUND.wait()).await.ok()?;
         }
+        crate::sniff::end();
+        let _radio = RADIO.lock().await;
         // Safe: with wireless off nothing uses these.
         let timer = unsafe { esp_hal::peripherals::TIMG1::steal() };
         let rng = Rng::new(unsafe { esp_hal::peripherals::RNG::steal() });
@@ -573,6 +606,10 @@ mod around {
 }
 #[cfg(feature = "chip-esp32")]
 pub use around::{LOOK, look_around, look_with};
+
+/// With wireless off: for one that looks for networks or listens at a time.
+#[cfg(feature = "chip-esp32")]
+static RADIO: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, ()> = embassy_sync::mutex::Mutex::new(());
 
 /// Wakes the listening task when a tool wants the radio. What to watch is set
 /// with crate::sniff::begin first.
@@ -588,35 +625,38 @@ pub static SNIFF: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub async fn sniff_task() {
     loop {
         SNIFF.wait().await;
-        if !crate::sniff::is_running() {
-            continue;
+        // Somebody can leave the page and come back while it stops.
+        while crate::sniff::wanted() {
+            if active() || crate::ble::active() {
+                crate::sniff::end();
+                break;
+            }
+            let _radio = RADIO.lock().await;
+            // Safe: with wireless off nothing else uses these.
+            let timer = unsafe { esp_hal::peripherals::TIMG1::steal() };
+            let rng = Rng::new(unsafe { esp_hal::peripherals::RNG::steal() });
+            match esp_wifi::init(esp_hal::timer::timg::TimerGroup::new(timer).timer0, rng) {
+                Ok(controller) if sniff_on(&controller).await => {}
+                _ => crate::sniff::end(),
+            }
         }
-        if active() || crate::ble::active() {
-            crate::sniff::end();
-            continue;
-        }
-        // Safe: with wireless off nothing else uses these.
-        let timer = unsafe { esp_hal::peripherals::TIMG1::steal() };
-        let rng = Rng::new(unsafe { esp_hal::peripherals::RNG::steal() });
-        if let Ok(controller) = esp_wifi::init(esp_hal::timer::timg::TimerGroup::new(timer).timer0, rng) {
-            sniff_on(&controller).await;
-        }
-        crate::sniff::end();
     }
 }
 
 #[cfg(feature = "chip-esp32")]
-async fn sniff_on(controller: &EspWifiController<'_>) {
+async fn sniff_on(controller: &EspWifiController<'_>) -> bool {
     // Safe: with wireless off nothing else uses the radio.
     let radio = unsafe { esp_hal::peripherals::WIFI::steal() };
     // Safe: it is gone before the controller is.
     let controller: &'static EspWifiController<'static> = unsafe { core::mem::transmute(controller) };
-    let Ok((mut wifi, mut interfaces)) = esp_wifi::wifi::new(controller, radio) else { return };
+    let Ok((mut wifi, mut interfaces)) = esp_wifi::wifi::new(controller, radio) else { return false };
     let _ = wifi.set_configuration(&Configuration::Client(ClientConfiguration::default()));
-    if with_timeout(CONNECT_TIMEOUT, wifi.start_async()).await.is_ok() {
+    let started = matches!(with_timeout(CONNECT_TIMEOUT, wifi.start_async()).await, Ok(Ok(())));
+    if started {
         crate::sniff::run(&mut interfaces.sniffer).await;
     }
     stop(&mut wifi).await;
+    started
 }
 #[cfg(feature = "chip-esp32")]
 use around::look;

@@ -1,4 +1,5 @@
-//! The letters and signs: pictures made by glyphs/make.py, 4 bits for a point.
+//! The letters and signs: pictures made by glyphs/make.py, that are packed
+//! because together they are large.
 //! Text is in Inter, which looks like the letters of the app. Secrets and codes
 //! are in IBM Plex Mono: there every sign can be told from the others.
 
@@ -18,8 +19,13 @@ pub static DIGITS: Font = Font(include_bytes!("../glyphs/digits.bin"));
 /// The icons and the mark of the app, and those that are used larger.
 pub static ICONS: Font = Font(include_bytes!("../glyphs/icons.bin"));
 pub static LARGE_ICONS: Font = Font(include_bytes!("../glyphs/large_icons.bin"));
-/// Of the first page.
-pub static HUGE_ICONS: Font = Font(include_bytes!("../glyphs/huge_icons.bin"));
+
+/// How likely the answer to a question about a point is no, of 256. There are
+/// `QUESTIONS` for each of what can be left of it and above it.
+static ODDS: &[u8; 64 * QUESTIONS] = include_bytes!("../glyphs/odds.bin");
+const QUESTIONS: usize = 17;
+/// No glyph is wider than this.
+const WIDEST: usize = 96;
 
 const HEAD: usize = 4;
 const ENTRY: usize = 10;
@@ -37,12 +43,76 @@ pub struct Glyph {
     points: &'static [u8],
 }
 
+/// Unpacks points: an arithmetic decoder.
+struct Unpacker {
+    bytes: core::slice::Iter<'static, u8>,
+    value: u32,
+    wide: u32,
+}
+
+impl Unpacker {
+    fn more(&mut self) {
+        self.value = self.value << 8 | u32::from(self.bytes.next().copied().unwrap_or(0));
+    }
+
+    fn answer(&mut self, odds: u8) -> bool {
+        let part = (self.wide >> 8) * u32::from(odds);
+        let yes = self.value >= part;
+        if yes {
+            self.value -= part;
+            self.wide -= part;
+        } else {
+            self.wide = part;
+        }
+        while self.wide < 1 << 24 {
+            self.more();
+            self.wide <<= 8;
+        }
+        yes
+    }
+
+    fn point(&mut self, odds: &[u8]) -> u8 {
+        if !self.answer(odds[0]) {
+            return 0;
+        }
+        if self.answer(odds[1]) {
+            return 15;
+        }
+        let mut node = 1;
+        while node < 16 {
+            node = node * 2 | usize::from(self.answer(odds[1 + node]));
+        }
+        node as u8 & 15
+    }
+}
+
 impl Glyph {
-    /// How much ink there is on a point, 0 to 15.
-    pub fn at(&self, x: i32, y: i32) -> u32 {
-        let index = (y * ((self.w + 1) / 2) + x / 2) as usize;
-        let two = self.points.get(index).copied().unwrap_or(0);
-        u32::from(if x % 2 == 0 { two >> 4 } else { two & 15 })
+    /// Gives how much ink there is on the points of these lines, 1 to 15; not
+    /// those without any.
+    pub fn points(&self, lines: core::ops::Range<i32>, mut put: impl FnMut(i32, i32, u32)) {
+        let mut from = Unpacker { bytes: self.points.iter(), value: 0, wide: u32::MAX };
+        (0..4).for_each(|_| from.more());
+        let level = |ink: u8| match ink {
+            0 => 0,
+            1..8 => 1,
+            8..15 => 2,
+            _ => 3,
+        };
+        // How full the line above is, and now this one. One more at the end.
+        let mut row = [0u8; WIDEST + 1];
+        let wide = (self.w as usize).min(WIDEST);
+        for y in 0..self.h.min(lines.end) {
+            let mut left = 0;
+            for x in 0..wide {
+                let place = usize::from(left * 16 + row[x] * 4 + row[x + 1]);
+                let ink = from.point(&ODDS[place * QUESTIONS..][..QUESTIONS]);
+                left = level(ink);
+                row[x] = left;
+                if ink > 0 && y >= lines.start {
+                    put(x as i32, y, ink.into());
+                }
+            }
+        }
     }
 }
 

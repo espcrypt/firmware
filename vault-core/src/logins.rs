@@ -2,10 +2,14 @@
 //! with a Huffman code, and then the logins as numbers of those texts. There
 //! is no room for all of it in memory, so it is read and written in pieces.
 
-use alloc::{collections::BinaryHeap, string::String, vec::Vec};
+use alloc::{
+    collections::BinaryHeap,
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::cmp::Reverse;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAGIC: &[u8] = b"EPW\x01";
 /// Times are counted from here.
@@ -33,7 +37,8 @@ pub trait Pieces {
     fn write(&mut self, index: usize, piece: Piece) -> Result<()>;
 }
 
-/// The texts of a login that it has at most one of.
+/// The texts of a login that can be changed. It has at most one of the first
+/// six.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     Title,
@@ -41,7 +46,21 @@ pub enum Part {
     Email,
     Password,
     Notes,
+    /// The app calls this a tag.
     Folder,
+    /// The first of its websites.
+    Site,
+    /// What its code is made of: one of six digits, that lasts 30 seconds.
+    Totp,
+}
+
+/// Which logins to find.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Only<'a> {
+    All,
+    /// Those with a code.
+    Codes,
+    Tag(&'a str),
 }
 
 /// A login, with numbers for its texts.
@@ -62,8 +81,11 @@ pub struct Row {
     pub title: String,
     /// Who signs in.
     pub name: String,
+    /// When that was asked for.
+    pub code: Option<Code>,
 }
 
+#[derive(Clone)]
 pub struct Code {
     pub secret: Zeroizing<String>,
     pub algorithm: &'static str,
@@ -72,16 +94,19 @@ pub struct Code {
 }
 
 pub struct Opened {
-    /// Who signs in.
     pub username: String,
+    pub email: String,
     pub password: Zeroizing<String>,
     pub notes: Zeroizing<String>,
-    pub site: String,
+    pub tag: String,
+    pub sites: Vec<String>,
     pub code: Option<Code>,
+    /// What somebody added, with its name.
+    pub fields: Vec<(String, Zeroizing<String>)>,
 }
 
 pub enum Change<'a> {
-    Add { title: &'a str, username: &'a str, password: &'a str },
+    Add { title: &'a str, username: &'a str, password: &'a str, totp: &'a str },
     Set { id: u32, part: Part, text: &'a str },
     Delete { ids: &'a [u32] },
 }
@@ -458,80 +483,143 @@ fn plain(text: &str) -> String {
     text.trim().to_lowercase()
 }
 
-/// The ids of the logins with this in their title or name, in the order of
-/// their titles.
-pub fn find(from: &mut dyn Pieces, part: &str) -> Result<Vec<u32>> {
+/// The ids of the logins with this in their title, name, website or tag, in
+/// the order of their titles.
+pub fn find(from: &mut dyn Pieces, part: &str, only: Only) -> Result<Vec<u32>> {
     let mut reader = Reader::new(from);
     let head = head(&mut reader)?;
-    // With hundreds of logins there is no room for lists that grow.
-    let count = many(&mut reader, &head)?;
-    let mut rows: Vec<[u32; 3]> = room(count)?;
-    each(&mut reader, &head, |login| {
-        rows.push([login.id as u32, login.texts[0].unwrap_or(NONE), login.name().unwrap_or(NONE)]);
-    })?;
-    let part = plain(part);
-    // Only the start of a title is kept for the order.
-    let mut order: Vec<([u8; 10], bool)> = room(count)?;
-    order.resize(rows.len(), ([0; 10], part.is_empty()));
-    let mut by_title: Vec<(u32, u16)> = room(if part.is_empty() { count } else { 2 * count })?;
-    for (place, [_, title, name]) in rows.iter().enumerate() {
-        for (text, place) in [(*title, place * 2), (*name, place * 2 + 1)] {
-            if text != NONE && (place % 2 == 0 || !part.is_empty()) {
-                by_title.push((text, place as u16));
-            }
+    let tagged = match only {
+        Only::Tag(tag) => {
+            let mut tags = folders(&mut reader, &head)?;
+            tags.retain(|(_, text)| text.trim() == tag);
+            tags.into_iter().map(|(index, _)| index).collect()
         }
-    }
-    by_title.sort_unstable();
+        _ => Vec::new(),
+    };
+    let belongs = |login: &Login| match only {
+        Only::All => true,
+        Only::Codes => login.totp.is_some(),
+        Only::Tag(_) => login.texts[Part::Folder as usize].is_some_and(|tag| tagged.contains(&tag)),
+    };
+    // With hundreds of logins there is no room for lists that grow. The title
+    // comes first, for its place in the order.
+    let count = many(&mut reader, &head)?;
+    let mut rows: Vec<(u32, u32)> = room(count)?;
+    each(&mut reader, &head, |login| {
+        if belongs(&login) {
+            rows.push((login.texts[0].unwrap_or(NONE), login.id as u32));
+        }
+    })?;
+    rows.sort_unstable();
+    let part = plain(part);
+    // Which texts have it, and the start of every title.
+    let mut has: Vec<u8> = room(head.texts as usize / 8 + 1)?;
+    has.resize(head.texts as usize / 8 + 1, 0);
+    let mut order: Vec<[u8; 10]> = room(rows.len())?;
+    order.resize(rows.len(), [0; 10]);
     let mut next = 0;
-    let mut text = Vec::with_capacity(128);
-    if !by_title.is_empty() {
+    let mut text = Vec::with_capacity(LOOKED_AT);
+    if !rows.is_empty() {
         bytes(&mut reader, &head, |index, byte| {
-            let wanted = by_title[next].0;
-            if index != wanted {
+            let wanted = rows.get(next).is_some_and(|row| row.0 == index);
+            if !wanted && part.is_empty() {
                 return Ok(true);
             }
             if byte != 0 {
-                if text.len() < 128 {
+                if text.len() < LOOKED_AT {
                     text.push(byte);
                 }
                 return Ok(true);
             }
-            let said = plain(&String::from_utf8_lossy(&text));
-            text.clear();
-            let has = !part.is_empty() && said.contains(&part);
-            while let Some((_, place)) = by_title.get(next).filter(|(text, _)| *text == wanted) {
-                let row = &mut order[usize::from(place / 2)];
-                row.1 |= has;
-                if place % 2 == 0 {
-                    let count = said.len().min(10);
-                    row.0[..count].copy_from_slice(&said.as_bytes()[..count]);
-                }
+            let said = Zeroizing::new(plain(&String::from_utf8_lossy(&text)));
+            text.zeroize();
+            if !part.is_empty() && said.contains(&part) {
+                has[index as usize / 8] |= 1 << (index % 8);
+            }
+            while rows.get(next).is_some_and(|row| row.0 == index) {
+                let count = said.len().min(10);
+                order[next][..count].copy_from_slice(&said.as_bytes()[..count]);
                 next += 1;
             }
-            Ok(next < by_title.len())
+            Ok(next < rows.len() || !part.is_empty())
         })?;
     }
-    let mut places: Vec<u16> = (0..rows.len() as u16).filter(|place| order[usize::from(*place)].1).collect();
-    places.sort_by_key(|place| order[usize::from(*place)].0);
-    Ok(places.into_iter().map(|place| rows[usize::from(place)][0]).collect())
+    if !part.is_empty() {
+        let has = |text: Option<u32>| {
+            text.is_some_and(|text| has.get(text as usize / 8).is_some_and(|bits| bits >> (text % 8) & 1 != 0))
+        };
+        let mut found: Vec<u32> = room(rows.len())?;
+        each(&mut reader, &head, |login| {
+            let texts = [Part::Title, Part::Username, Part::Email, Part::Folder].map(|part| login.texts[part as usize]);
+            if texts.into_iter().any(has) || login.urls.iter().any(|url| has(Some(*url))) {
+                found.push(login.id as u32);
+            }
+        })?;
+        found.sort_unstable();
+        rows.iter_mut().filter(|row| found.binary_search(&row.1).is_err()).for_each(|row| row.1 = NONE);
+    }
+    let mut places: Vec<u16> = room(rows.len())?;
+    places.extend((0..rows.len() as u16).filter(|place| rows[usize::from(*place)].1 != NONE));
+    places.sort_by_key(|place| order[usize::from(*place)]);
+    Ok(places.into_iter().map(|place| rows[usize::from(place)].1).collect())
+}
+
+/// So much of a text is searched in.
+const LOOKED_AT: usize = 128;
+
+/// The texts that are the tag of a login. A change can leave the same one
+/// twice.
+fn folders(reader: &mut Reader, head: &Head) -> Result<Vec<(u32, Zeroizing<String>)>> {
+    let mut found: Vec<u32> = Vec::new();
+    each(reader, head, |login| {
+        if let Some(tag) = login.texts[Part::Folder as usize]
+            && !found.contains(&tag)
+        {
+            found.push(tag);
+        }
+    })?;
+    texts(reader, head, &found)
+}
+
+/// The tags that there are, in the order of the alphabet.
+pub fn tags(from: &mut dyn Pieces) -> Result<Vec<String>> {
+    let mut reader = Reader::new(from);
+    let head = head(&mut reader)?;
+    let found = folders(&mut reader, &head)?;
+    let mut tags: Vec<String> = found.iter().map(|(_, text)| text.trim().into()).filter(|tag: &String| !tag.is_empty()).collect();
+    tags.sort_by_cached_key(|tag| (tag.to_lowercase(), tag.clone()));
+    tags.dedup();
+    Ok(tags)
+}
+
+fn code(texts: &[(u32, Zeroizing<String>)], (secret, how, period): (u32, u8, u64)) -> Code {
+    Code {
+        secret: Zeroizing::new(said(texts, Some(secret)).into()),
+        algorithm: ["SHA1", "SHA256", "SHA512"].get(usize::from(how & 3)).copied().unwrap_or("SHA1"),
+        digits: u32::from(how >> 2 & 3) + 6,
+        period: period.max(1),
+    }
 }
 
 /// What a list shows of these logins, in the same order.
-pub fn rows(from: &mut dyn Pieces, ids: &[u32]) -> Result<Vec<Row>> {
+pub fn rows(from: &mut dyn Pieces, ids: &[u32], codes: bool) -> Result<Vec<Row>> {
     let mut reader = Reader::new(from);
     let head = head(&mut reader)?;
-    let mut found: Vec<Option<(Option<u32>, Option<u32>)>> = alloc::vec![None; ids.len()];
+    let mut found: Vec<Option<Login>> = alloc::vec![None; ids.len()];
     each(&mut reader, &head, |login| {
         if let Some(place) = ids.iter().position(|id| u64::from(*id) == login.id) {
-            found[place] = Some((login.texts[0], login.name()));
+            found[place] = Some(login);
         }
     })?;
-    let wanted: Vec<u32> = found.iter().flatten().flat_map(|(title, name)| [*title, *name]).flatten().collect();
+    let secret = |login: &Login| login.totp.filter(|_| codes);
+    let wanted = found.iter().flatten().flat_map(|login| [login.texts[0], login.name(), secret(login).map(|totp| totp.0)]);
+    let wanted: Vec<u32> = wanted.flatten().collect();
     let texts = texts(&mut reader, &head, &wanted)?;
     let rows = ids.iter().zip(found).filter_map(|(id, found)| {
-        let (title, name) = found?;
-        let (title, name) = (said(&texts, title), said(&texts, name));
-        Some(Row { id: *id, title: if title.is_empty() { name.into() } else { title.into() }, name: name.into() })
+        let login = found?;
+        let (title, name) = (said(&texts, login.texts[0]), said(&texts, login.name()));
+        let title = if title.is_empty() { name } else { title };
+        Some(Row { id: *id, title: title.into(), name: name.into(), code: secret(&login).map(|totp| code(&texts, totp)) })
     });
     Ok(rows.collect())
 }
@@ -561,24 +649,19 @@ pub fn open(from: &mut dyn Pieces, id: u32) -> Result<Opened> {
         }
     })?;
     let login = found.ok_or(NOT_FOUND)?;
-    let (password, notes) = (login.texts[Part::Password as usize], login.texts[Part::Notes as usize]);
-    let (name, site) = (login.name(), login.urls.first().copied());
-    let secret = login.totp.map(|totp| totp.0);
-    let wanted: Vec<u32> = [name, password, notes, site, secret].into_iter().flatten().collect();
+    let wanted: Vec<u32> = login.all().collect();
     let texts = texts(&mut reader, &head, &wanted)?;
     let copy = |index| Zeroizing::new(String::from(said(&texts, index)));
-    let code = login.totp.map(|(_, how, period)| Code {
-        secret: copy(secret),
-        algorithm: ["SHA1", "SHA256", "SHA512"].get(usize::from(how & 3)).copied().unwrap_or("SHA1"),
-        digits: u32::from(how >> 2 & 3) + 6,
-        period: period.max(1),
-    });
+    let part = |part: Part| copy(login.texts[part as usize]);
     Ok(Opened {
-        username: said(&texts, name).into(),
-        password: copy(password),
-        notes: copy(notes),
-        site: said(&texts, site).into(),
-        code,
+        username: part(Part::Username).to_string(),
+        email: part(Part::Email).to_string(),
+        password: part(Part::Password),
+        notes: part(Part::Notes),
+        tag: part(Part::Folder).to_string(),
+        sites: login.urls.iter().map(|url| said(&texts, Some(*url)).into()).collect(),
+        code: login.totp.map(|totp| code(&texts, totp)),
+        fields: login.fields.iter().map(|(name, value)| (said(&texts, Some(*name)).into(), copy(Some(*value)))).collect(),
     })
 }
 
@@ -626,18 +709,27 @@ pub fn change(from: &mut dyn Pieces, change: Change, now: u64, most: usize) -> R
     let updated = now.saturating_sub(EPOCH);
     let mut next = head.next;
     let changed = match change {
-        Change::Add { title, username, password } => {
+        Change::Add { title, username, password, totp } => {
             next += 1;
             let mut login = Login { id: next, updated, ..Login::default() };
             login.texts[Part::Title as usize] = place(title)?;
             login.texts[Part::Username as usize] = place(username)?;
             login.texts[Part::Password as usize] = place(password)?;
+            login.totp = place(totp)?.map(|secret| (secret, 0, 30));
             logins += 1;
             Some(login)
         }
         Change::Set { part, text, .. } => {
             let mut login = targets.first().cloned().unwrap_or_default();
-            login.texts[part as usize] = place(text)?;
+            let new = place(text)?;
+            match part {
+                Part::Site => {
+                    let old = usize::from(!login.urls.is_empty());
+                    login.urls.splice(..old, new);
+                }
+                Part::Totp => login.totp = new.map(|secret| (secret, 0, 30)),
+                _ => login.texts[part as usize] = new,
+            }
             // A board that does not know the time keeps the last one.
             login.updated = login.updated.max(updated);
             Some(login)

@@ -26,8 +26,9 @@ use esp_hal::{
 use espcrypt_touch::{
     Ui,
     board::panel,
-    canvas::Strip,
+    canvas::{Rect, Strip, Sums},
     pen::Raw,
+    photo::Band,
 };
 use static_cell::StaticCell;
 
@@ -172,7 +173,13 @@ impl Screen {
         let (w, h) = ui.size();
         let last = (w as u16 - 1).to_be_bytes();
         self.order(COLUMNS, &[0, 0, last[0], last[1]]).await;
+        // Making a strip takes long, so only the ones that change are made.
+        let mut sums = [1; STRIPS];
+        ui.draw(&mut Sums { lines: LINES as i32, width: w, sums: &mut sums });
         for i in 0..h as usize / LINES {
+            if core::mem::replace(&mut self.seen[i], sums[i]) == sums[i] {
+                continue;
+            }
             let Some(strip) = &mut self.strip else {
                 return;
             };
@@ -183,10 +190,6 @@ impl Screen {
             ui.draw(&mut Strip { top: top as i32, width: w, points });
             // All else waits while it draws, also what comes in over the cable.
             yield_now().await;
-            let sum = points.iter().fold(1u32, |sum, p| (sum.rotate_left(5) ^ u32::from(*p)).wrapping_mul(0x9e37_79b1));
-            if core::mem::replace(&mut self.seen[i], sum) == sum {
-                continue;
-            }
             for point in points.iter_mut() {
                 *point = point.to_be();
             }
@@ -199,6 +202,35 @@ impl Screen {
         if first {
             // Not before there is a picture: its memory starts with noise.
             self.order(PICTURE_ON, &[]).await;
+        }
+    }
+
+    /// Puts a part of a photo on the screen, over the page.
+    pub async fn paint(&mut self, band: &Band) {
+        self.seen = [0; STRIPS];
+        let Rect { x, y, w, h } = band.at;
+        if x < 0 || y < 0 || w <= 0 || h <= 0 || w > 320 || h > 320 {
+            return;
+        }
+        let edges = |from: i32, count: i32| {
+            let (from, to) = ((from as u16).to_be_bytes(), ((from + count) as u16 - 1).to_be_bytes());
+            [from[0], from[1], to[0], to[1]]
+        };
+        let most = STRIP_BYTES / 2 / w as usize;
+        for top in (0..h as usize).step_by(most) {
+            let lines = most.min(h as usize - top);
+            let count = lines * w as usize;
+            let Some(strip) = &mut self.strip else {
+                return;
+            };
+            let from = band.points.get(top * w as usize..).unwrap_or_default();
+            for (at, bytes) in strip.as_mut_slice()[..count * 2].chunks_exact_mut(2).enumerate() {
+                bytes.copy_from_slice(&from.get(at).map_or([0; 2], |point| point.to_be_bytes()));
+            }
+            self.order(COLUMNS, &edges(x, w)).await;
+            self.order(ROWS, &edges(y + top as i32, lines as i32)).await;
+            self.order(POINTS, &[]).await;
+            self.send(true, count * 2).await;
         }
     }
 

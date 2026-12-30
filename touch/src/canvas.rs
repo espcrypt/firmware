@@ -131,12 +131,9 @@ impl Strip<'_> {
     }
 
     fn glyph(&mut self, left: i32, top: i32, glyph: &Glyph, color: Color) {
-        let first = (self.top - top).max(0);
-        let last = (self.top + self.rows() - top).min(glyph.h);
-        for y in first..last {
-            for x in 0..glyph.w {
-                self.blend(left + x, top + y, color, glyph.at(x, y));
-            }
+        let lines = self.top - top..self.top + self.rows() - top;
+        if lines.end > 0 && lines.start < glyph.h {
+            glyph.points(lines, |x, y, ink| self.blend(left + x, top + y, color, ink));
         }
     }
 }
@@ -187,5 +184,50 @@ impl Canvas for Strip<'_> {
                 left += glyph.step;
             }
         }
+    }
+}
+
+/// Draws nothing: it makes a sum of what would be on every strip, to know
+/// which of them have to be made again. That is a lot faster than making them.
+pub struct Sums<'a> {
+    pub lines: i32,
+    pub width: i32,
+    pub sums: &'a mut [u32],
+}
+
+impl Sums<'_> {
+    fn add(&mut self, y: i32, h: i32, parts: impl Iterator<Item = u32> + Clone) {
+        let (first, last) = (y.max(0) / self.lines, (y + h - 1) / self.lines);
+        if h <= 0 || y + h <= 0 {
+            return;
+        }
+        for sum in self.sums.iter_mut().take(last as usize + 1).skip(first as usize) {
+            *sum = parts.clone().fold(*sum, |sum, part| (sum.rotate_left(5) ^ part).wrapping_mul(0x9e37_79b1));
+        }
+    }
+
+    fn shape(&mut self, at: Rect, more: u32) {
+        if at.w > 0 && at.x < self.width && at.right() > 0 {
+            let parts = [at.x as u32, at.y as u32, at.w as u32, at.h as u32, more];
+            self.add(at.y, at.h, parts.into_iter());
+        }
+    }
+}
+
+impl Canvas for Sums<'_> {
+    fn fill(&mut self, at: Rect, color: Color) {
+        self.shape(at, color.0.into());
+    }
+
+    fn round(&mut self, at: Rect, radius: i32, color: Color) {
+        self.shape(at, u32::from(color.0) | (radius as u32 + 1) << 16);
+    }
+
+    fn text(&mut self, x: i32, y: i32, font: &Font, color: Color, text: &str) {
+        let start = [x as u32, y as u32, core::ptr::from_ref(font) as usize as u32, color.0.into()];
+        // An icon can be higher than a line of its font.
+        let icon = text.chars().next().filter(|_| text.len() <= 4).and_then(|letter| font.glyph(letter));
+        let high = icon.map_or(0, |icon| icon.y + icon.h).max(font.line());
+        self.add(y, high, start.into_iter().chain(text.bytes().map(u32::from)));
     }
 }

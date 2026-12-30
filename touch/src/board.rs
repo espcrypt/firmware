@@ -63,6 +63,23 @@ pub struct Status {
     pub working: bool,
     pub question: Option<Question>,
     pub going: Going,
+    /// The last that a computer began with.
+    pub doing: Option<Doing>,
+}
+
+/// What a computer is doing with something it has. That can take minutes, so
+/// the pages say how it goes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Doing {
+    /// Another one has another number.
+    pub id: u32,
+    pub sort: Sort,
+    pub name: String,
+    pub wish: Wish,
+    /// How many seconds already.
+    pub time: u16,
+    /// It is done now, or why that did not work.
+    pub end: Option<Result<(), String>>,
 }
 
 /// The board is about to restart.
@@ -155,15 +172,47 @@ pub enum Answer {
     Longer,
 }
 
-/// The items are shown in these groups.
+/// The items are shown in these groups, the ones of the app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
+    /// With the codes that stand on their own.
     Logins,
-    Codes,
     Passkeys,
-    Keys,
     Static,
+    Ssh,
+    /// For signing and for certificates.
+    Keys,
+    /// The keyfiles of vaults.
+    Files,
 }
+
+/// Which of the logins a list shows.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Only {
+    #[default]
+    All,
+    /// Those with a code.
+    Codes,
+    Tag(String),
+}
+
+/// The keys that the board makes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeySort {
+    Ed25519,
+    P256,
+    P384,
+    Rsa2048,
+    Rsa3072,
+}
+
+pub const KEY_SORTS: [(KeySort, &str); 5] = [
+    (KeySort::Ed25519, "Ed25519"),
+    (KeySort::P256, "P-256"),
+    (KeySort::P384, "P-384"),
+    (KeySort::Rsa2048, "RSA 2048"),
+    (KeySort::Rsa3072, "RSA 3072"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -187,17 +236,25 @@ pub struct Item {
     pub label: String,
     /// Who signs in, or the sort of key.
     pub detail: String,
+    /// The code of now and how many seconds are left, in a list of those.
+    pub code: Option<(Secret, u8)>,
 }
 
 /// What is in a login.
 #[derive(Default)]
 pub struct Login {
     pub username: String,
+    pub email: String,
     pub password: Secret,
-    pub site: String,
+    pub sites: Vec<String>,
+    pub tag: String,
     pub notes: Secret,
     /// The code of now, how many seconds are left and how many it lasts.
     pub code: Option<(Secret, u8, u8)>,
+    /// It has a code, that needs the time.
+    pub needs_time: bool,
+    /// What somebody added in the app: a name, and what stands there.
+    pub fields: Vec<(String, Secret)>,
 }
 
 /// The texts of a login that can be changed here.
@@ -205,8 +262,14 @@ pub struct Login {
 pub enum Part {
     Title,
     Username,
+    Email,
     Password,
     Notes,
+    Tag,
+    /// The first website.
+    Site,
+    /// What the code is made of.
+    Code,
 }
 
 pub enum Job {
@@ -215,20 +278,29 @@ pub enum Job {
     Change { old: Secret, new: Secret },
     Lock,
     /// The items of a group with this in their name, `count` from `first` on.
-    List { group: Group, find: String, first: usize, count: usize },
+    List { group: Group, only: Only, find: String, first: usize, count: usize },
+    /// The tags that logins have.
+    Tags,
     Open { id: i64, kind: Kind },
     AddLogin { title: String, username: String, password: Secret },
     SetLogin { id: i64, part: Part, text: Secret },
     AddStatic { label: String, text: Secret },
     /// A static key becomes the password of a login with the same name.
     ToLogins(i64),
+    /// A login with only a code.
     AddCode { label: String, secret: Secret },
-    AddSsh { label: String },
+    /// `ssh` when it is for signing in to servers.
+    AddKey { label: String, sort: KeySort, ssh: bool },
+    AddKeyfile { label: String },
     Rename { id: i64, kind: Kind, label: String },
     Delete(Vec<(i64, Kind)>),
     Networks,
     /// With a network and its password when that changes.
     Radio { radio: Radio, network: Option<(String, Secret)> },
+    /// The network for when the first is not there, or none any more.
+    Spare(Option<(String, Secret)>),
+    /// The names of those two networks.
+    Known,
     Computers,
     Pair { label: String },
     Unpair([u8; 8]),
@@ -240,22 +312,32 @@ pub enum Job {
     /// Asks the computer of it to do this.
     Wish { sort: Sort, computer: String, id: String, wish: Wish },
     CloseVaults,
-    MakeVault { computer: String, name: String, megabytes: u32 },
+    MakeVault { spot: Spot, name: String, megabytes: u32 },
     /// What is in a folder of the memory card, `count` from `first` on.
-    /// Places on the card start with a /.
-    Files { folder: String, first: usize, count: usize },
+    /// Places on the card start with a /. With something to `find` it also
+    /// looks in the folders of that folder.
+    Files { folder: String, find: String, order: Order, first: usize, count: usize },
     /// Copies, or moves when `keep` is false.
     Carry { files: Vec<String>, to: String, keep: bool },
     DeleteFiles(Vec<String>),
     MakeFolder(String),
     RenameFile { file: String, name: String },
     ReadFile(String),
+    /// Puts a photo on the screen, or the next one of its folder, or the one
+    /// before. `room` is the size of the screen.
+    Photo { file: String, step: i8, room: (i32, i32) },
+    /// Encrypts files as the app does; the readable ones go.
+    Seal(Vec<String>),
+    /// Makes a readable file next to one of those.
+    Unseal(String),
     /// Items go to the card in an encrypted file; without `keep` they leave
     /// the vault. No items means all there are.
     Export { items: Vec<(i64, Kind)>, keep: bool },
     /// Such a file, or another small one, goes into the vault. The passphrase
     /// is for a file of another board.
     Import { file: String, passphrase: Option<Secret> },
+    /// Is the card still in?
+    HasCard,
     /// How much there is on the card.
     Space,
     Format,
@@ -269,12 +351,17 @@ pub enum Job {
 
 pub enum Reply {
     Done,
+    /// A file is an item of this kind now.
+    Kept(Kind),
+    Tags(Vec<String>),
+    /// "" is none.
+    Known { first: String, spare: String },
     Failed(Problem),
     /// Because of `hurry`.
     Stopped,
     Login(Login),
-    /// `total` counts all of the group that match.
-    Items { rows: Vec<Item>, total: usize },
+    /// The rows from `first` on; `total` counts all of the group that match.
+    Items { rows: Vec<Item>, total: usize, first: usize },
     Text(Secret),
     /// What a key says about itself: no secrets.
     Public(String),
@@ -284,16 +371,18 @@ pub enum Reply {
     Computers(Vec<Computer>),
     PairCode(Secret),
     About(About),
-    /// What the computers have. `able` are those that can make a vault, and
+    /// What the computers have. `able` is where a vault can be made, and
     /// `heard` says whether there is any computer that tells about this.
-    Remotes { rows: Vec<Remote>, able: Vec<String>, heard: bool },
-    Files { rows: Vec<File>, total: usize },
+    Remotes { rows: Vec<Remote>, able: Vec<Spot>, heard: bool },
+    Files { rows: Vec<File>, total: usize, first: usize },
+    /// This one is on the screen now.
+    Photo(String),
     /// In megabytes.
     Space { free: u32, total: u32 },
-    /// What the listening tools heard: the devices, how many attack frames in
+    /// What the listening tools heard of what `band` says: the devices, how many attack frames in
     /// all, and whether the radio is actually listening (it needs wireless
     /// off).
-    Heard { devices: Vec<Device>, attacks: u32, listening: bool },
+    Heard { band: Band, devices: Vec<Device>, attacks: u32, listening: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -317,6 +406,12 @@ pub enum Problem {
     /// Something with this name is there already.
     Exists,
     TooLarge,
+    /// A file on the card is not whole, or was changed.
+    BadFile,
+    /// It was encrypted with a key that is not in this vault.
+    OtherKey,
+    /// A photo of a sort that the board cannot read.
+    NotPhoto,
     Other,
 }
 
@@ -328,10 +423,25 @@ pub struct Network {
     pub open: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Computer {
-    pub id: [u8; 8],
+    /// None for one that is only here with a cable.
+    pub id: Option<[u8; 8]>,
     pub label: String,
+    /// Its app works with the board now.
+    pub here: bool,
+    /// The version of that app, and the browsers that may use the board.
+    pub app: String,
+    pub browsers: String,
+}
+
+/// Where a computer can make a vault: on itself, or on a server.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Spot {
+    pub computer: String,
+    /// The id and the name of the server, or nothing.
+    pub server: String,
+    pub name: String,
 }
 
 /// The sorts of things on a computer that the board can work with.
@@ -371,6 +481,7 @@ pub struct Device {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Remote {
     pub sort: Sort,
+    /// Empty for a server that only this vault knows of now.
     pub computer: String,
     pub id: String,
     pub name: String,
@@ -379,6 +490,9 @@ pub struct Remote {
     pub state: State,
     /// What the computer is doing with it now.
     pub busy: Option<Wish>,
+    /// For how many seconds, and what it says about that.
+    pub time: u16,
+    pub note: String,
     /// Why the last thing did not work, as the computer says it.
     pub why: String,
 }
@@ -408,6 +522,20 @@ pub struct File {
     pub name: String,
     pub folder: bool,
     pub bytes: u32,
+    /// When it changed, as FAT writes that: the day in the upper half and the
+    /// time in the lower one. A later one is a larger number.
+    pub changed: u32,
+    /// The folder it is in.
+    pub place: String,
+}
+
+/// How the files of a folder are put in order; folders come first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Order {
+    #[default]
+    Name,
+    New,
+    Large,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -440,8 +568,6 @@ pub struct Settings {
     pub day: bool,
     /// Also ask before a key signs in to a server in the network at home.
     pub ask_inside: bool,
-    /// Only while somebody types letters, so the keys are wider.
-    pub wide_keys: bool,
     /// Quarters of an hour from UTC.
     pub zone: i8,
     pub calibration: Calibration,
@@ -470,7 +596,6 @@ impl Default for Settings {
             wide: false,
             day: false,
             ask_inside: false,
-            wide_keys: false,
             zone: 4,
             calibration: Calibration::default(),
         }
@@ -498,7 +623,7 @@ impl Settings {
     /// For the storage of the board.
     pub fn to_bytes(&self) -> Vec<u8> {
         let [dark, lock, off] = [self.dark_after, self.lock_after, self.off_after].map(u16::to_le_bytes);
-        let switches = u8::from(self.wide_keys) | u8::from(self.wide) << 1 | u8::from(self.day) << 2 | u8::from(self.ask_inside) << 3;
+        let switches = u8::from(self.wide) << 1 | u8::from(self.day) << 2 | u8::from(self.ask_inside) << 3;
         let mut out = Vec::from([self.language as u8, self.light, dark[0], dark[1], lock[0], lock[1], off[0], off[1]]);
         out.extend([self.panel, switches, self.zone as u8]);
         out.extend(self.calibration.to_bytes());
@@ -522,7 +647,6 @@ impl Settings {
             wide: s[9] & 2 != 0,
             day: s[9] & 4 != 0,
             ask_inside: s[9] & 8 != 0,
-            wide_keys: s[9] & 1 != 0,
             zone: (s[10] as i8).clamp(-48, 56),
             calibration: Calibration::from_bytes(rest).unwrap_or_default(),
         }

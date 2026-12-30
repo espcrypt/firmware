@@ -86,6 +86,7 @@ fn secret_entries() -> Vec<(Key, Key, Kind)> {
         (PASSKEY_NAMESPACE, Key::from_str("pin"), Kind::Blob),
         (SLOT_NAMESPACE, SLOT_KEY, Kind::Blob),
         (RADIO_NAMESPACE, Key::from_str("wpass"), Kind::Text),
+        (RADIO_NAMESPACE, Key::from_str("wpass2"), Kind::Text),
     ];
     for slot in 0..50 {
         entries.push((PASSKEY_NAMESPACE, resident_key(slot), Kind::Blob));
@@ -157,7 +158,7 @@ fn is_secret(namespace: &Key, key: &Key) -> bool {
     } else if *namespace == SLOT_NAMESPACE {
         name == b"list"
     } else if *namespace == RADIO_NAMESPACE {
-        name == b"wpass" || (name.len() == 2 && name[0] == b'c' && (b'0'..b'8').contains(&name[1]))
+        name == b"wpass" || name == b"wpass2" || (name.len() == 2 && name[0] == b'c' && (b'0'..b'8').contains(&name[1]))
     } else {
         false
     }

@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal};
 use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use esp_hal::{
@@ -23,6 +23,7 @@ use espcrypt_touch::{
 };
 
 use crate::{
+    card::BANDS,
     commands::{SharedDeviceCommands, lock_shared},
     panel::{Light, Parts, Screen, Touch, sleep_until_touched},
 };
@@ -45,6 +46,8 @@ static BATTERY: AtomicU32 = AtomicU32::new(0);
 /// A computer sent a command over the cable since the last look.
 static CABLE: AtomicBool = AtomicBool::new(false);
 static WAIT_UNTIL: AtomicU32 = AtomicU32::new(0);
+/// Somebody looks at the screen.
+static LIT: AtomicBool = AtomicBool::new(false);
 static HURRY: AtomicBool = AtomicBool::new(false);
 static GOING: AtomicU8 = AtomicU8::new(Going::No as u8);
 /// How far a long copy is, and one more than that; 0 is nothing.
@@ -92,6 +95,10 @@ pub fn waits(wait: u64) {
 /// The pages say so before the board restarts.
 pub fn leaves(going: Going) {
     GOING.fetch_max(going as u8, Ordering::Relaxed);
+}
+
+pub fn is_lit() -> bool {
+    LIT.load(Ordering::Relaxed)
 }
 
 pub fn in_a_hurry() -> bool {
@@ -153,11 +160,14 @@ impl Board for Device {
                 going if going == Going::Update as u8 => Going::Update,
                 _ => Going::No,
             },
+            doing: if lock == Lock::Open { crate::desks::doing() } else { None },
         }
     }
 
     fn start(&mut self, job: Job) {
         HURRY.store(false, Ordering::Relaxed);
+        // Of a photo before this.
+        BANDS.clear();
         // There is never a second one before the reply to the first.
         let _ = JOBS.try_send(job);
     }
@@ -322,8 +332,8 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     let (sound, red, green, blue) = hardware.quiet;
     let _quiet = [high(sound.into()), high(red.into()), high(green.into()), high(blue.into())];
     let mut meter = Meter::new(hardware.adc, hardware.battery);
-    let (clock, out, select, answer, down) = hardware.touch;
-    let mut touch = Touch::new(clock, out, select, answer, down);
+    let (clock, out, chosen, answer, down) = hardware.touch;
+    let mut touch = Touch::new(clock, out, chosen, answer, down);
     // A finger that woke the board is still there; one that was there when it
     // got power wants the colours and the panel set up again.
     let mut waking = touch.is_down();
@@ -345,10 +355,14 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     meter.gauge.start(dark, lit);
     let mut ticker = Ticker::every(Duration::from_millis(20));
     let mut round = 0u32;
+    // A photo is on the screen, which the pages do not know the points of.
+    let mut photo = false;
     loop {
         round = round.wrapping_add(1);
         waking &= touch.is_down();
         ui.touch(if waking && !held { None } else { touch.read().map(|(raw, _)| raw) }, &mut board);
+        ui.hear(&mut board);
+        LIT.store(ui.light() > 0, Ordering::Relaxed);
         if round % 5 == 0 {
             meter.feed(light.percent());
             // Only what differs enough to see, so that the picture is not made
@@ -366,7 +380,8 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
         if ui.light() == 0 {
             light.set(0);
         }
-        if ui.changed() {
+        photo &= ui.shows_photo();
+        if ui.changed() && !photo {
             screen.show(&ui).await;
             // Not all the rounds that the picture took at once.
             ticker.reset();
@@ -375,14 +390,24 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
         if board.off {
             break;
         }
-        ticker.next().await;
+        while let Either::Second(band) = select(ticker.next(), BANDS.receive()).await {
+            if ui.shows_photo() {
+                photo = true;
+                screen.paint(&band).await;
+            } else {
+                // Nobody looks at it anymore.
+                board.hurry();
+            }
+        }
     }
+    board.hurry();
     light.set(0);
     screen.off().await;
     TURN_OFF.signal(());
     // A command that hangs does not keep the board on. What it did not save is
     // lost, but the storage stays whole.
-    let _ = with_timeout(Duration::from_secs(20), READY.wait()).await;
+    let rest = async { loop { BANDS.receive().await; } };
+    let _ = with_timeout(Duration::from_secs(20), select(READY.wait(), rest)).await;
     keep_time(&hardware.clock);
     while touch.is_down() {
         Timer::after_millis(50).await;

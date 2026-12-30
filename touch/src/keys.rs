@@ -28,8 +28,6 @@ pub struct Typing<G> {
     pub shift: Shift,
     /// Large digits in place of letters.
     pub digits: bool,
-    /// The picture can be put on its side for this page alone.
-    pub turns: bool,
     /// The last sign is shown for a moment.
     pub peek: u8,
 }
@@ -61,7 +59,6 @@ impl<G> Typing<G> {
             layer: Layer::Letters,
             shift: Shift::Off,
             digits: false,
-            turns: false,
             peek: 0,
         }
     }
@@ -133,11 +130,7 @@ impl<G> Typing<G> {
     }
 
     pub fn view(&self, v: &mut View) {
-        let mut end = v.w - EDGE;
-        if self.turns && !self.digits {
-            end = v.action(Act::Turn, if v.wide() { Text::Upright } else { Text::Sideways });
-        }
-        v.title(v.say(self.title), end);
+        v.title(v.say(self.title), v.w - EDGE);
         let mut y = HEAD;
         self.field(v, y);
         y += 42;
@@ -161,7 +154,12 @@ impl<G> Typing<G> {
         let font = if self.secret { &LARGE } else { &BODY };
         let count = self.text.chars().count();
         let seen = |i: usize| !self.secret || self.show || (self.peek > 0 && i + 1 == count);
-        let sign = |i: usize, letter: char| if seen(i) { letter } else { '•' };
+        let sign = |i: usize, letter: char| match letter {
+            _ if !seen(i) => '•',
+            // Notes from the app can have more lines.
+            '\n' => ' ',
+            letter => letter,
+        };
         // The end is what somebody is typing.
         let mut room = at.w - 24 - eye;
         let shown = self.text.chars().rev().enumerate().take_while(|(back, letter)| {

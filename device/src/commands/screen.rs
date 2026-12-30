@@ -5,8 +5,8 @@ use alloc::{borrow::Cow, boxed::Box, format, string::ToString};
 
 use embassy_time::{Duration, Instant};
 use espcrypt_touch::board::{
-    About, Answer, Ask, Computer, From as Who, Going, Group, Item, Job, Kind, Login, Network, Part, Problem, Radio, Reply,
-    Secret, Settings,
+    About, Answer, Ask, From as Who, Going, Group, Item, Job, KeySort, Kind, Login, Network, Only, Part, Problem, Radio,
+    Remote, Reply, Secret, Settings, Sort, State,
 };
 use espcrypt_vault_core::logins::{self, Change};
 use hkdf::Hkdf;
@@ -26,7 +26,8 @@ const ONLY_DIGITS: &str = "the passphrase of this espvault is 4 to 64 digits: it
 pub(super) const STATIC: &str = "APIKEY";
 /// What the app keeps for itself: its servers, the key of its sealed files,
 /// and the one for files that others send.
-const HIDDEN: [&str; 3] = ["SERVER", "FILE", SEND_APP];
+const HIDDEN: [&str; 3] = ["SERVER", FILE_APP, SEND_APP];
+const FILE_APP: &str = "FILE";
 const ALWAYS_ASKS: &str = "an espvault with a screen always asks on it";
 
 struct Permit {
@@ -38,15 +39,21 @@ struct Permit {
 /// What was found last, so that a list does not search again for every page.
 struct Found {
     group: Group,
+    only: Only,
     find: String,
-    revision: u32,
+    /// Of the vault and of the passwords.
+    revision: (u32, u32),
+    /// The items of the vault, and after them the logins.
     places: Vec<usize>,
+    logins: Vec<u32>,
 }
 
 #[derive(Default)]
 pub(super) struct Kept {
     permits: Vec<Permit>,
     found: Option<Found>,
+    /// The servers in this vault, as it was then.
+    servers: Option<(u32, Vec<Remote>)>,
 }
 
 fn key(name: &str) -> esp_nvs::Key {
@@ -379,27 +386,68 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 done(self.ask_self("change_pin", |r| (r.pin, r.new_pin) = (Some(old), Some(new))).await)
             }
             Job::Lock => done(self.ask_self("lock", |_| {}).await),
-            Job::List { group, find, first, count } => self.list(group, find, first, count),
+            Job::List { group, only, find, first, count } => {
+                self.list(group, only, find, first, count).unwrap_or_else(|error| Reply::Failed(problem(Some(error))))
+            }
+            Job::Tags => match self.sides().and_then(|mut sides| logins::tags(&mut sides)) {
+                Ok(tags) => Reply::Tags(tags),
+                Err(error) => Reply::Failed(problem(Some(error))),
+            },
             Job::Open { id, kind } => self.look(id, kind),
             Job::AddStatic { label, text } => {
                 let data = Zeroizing::new(STANDARD.encode(text.as_bytes()));
                 done(self.create_keyfile(Some(&label), Some(STATIC), Some(&data)).await)
             }
             Job::AddLogin { title, username, password } => {
-                self.logins_done(Change::Add { title: &title, username: &username, password: &password })
+                self.logins_done(Change::Add { title: &title, username: &username, password: &password, totp: "" })
             }
-            Job::SetLogin { id, part, text } => {
+            Job::SetLogin { id, part, mut text } => {
                 let part = match part {
                     Part::Title => logins::Part::Title,
                     Part::Username => logins::Part::Username,
+                    Part::Email => logins::Part::Email,
                     Part::Password => logins::Part::Password,
                     Part::Notes => logins::Part::Notes,
+                    Part::Tag => logins::Part::Folder,
+                    Part::Site => logins::Part::Site,
+                    Part::Code => {
+                        if !text.is_empty() {
+                            let Some(secret) = secret_of_code(&text) else {
+                                return Reply::Failed(Problem::NotUsable);
+                            };
+                            text = secret;
+                        }
+                        logins::Part::Totp
+                    }
                 };
                 self.logins_done(Change::Set { id: id as u32, part, text: &text })
             }
             Job::ToLogins(id) => self.to_logins(id).await,
-            Job::AddCode { label, secret } => self.add_code(&label, &secret).await,
-            Job::AddSsh { label } => done(self.generate_ssh_key(Some(&label)).await),
+            Job::AddCode { label, secret } => match secret_of_code(&secret) {
+                Some(secret) => self.logins_done(Change::Add { title: &label, username: "", password: "", totp: &secret }),
+                None => Reply::Failed(Problem::NotUsable),
+            },
+            Job::AddKey { label, sort: KeySort::P256, ssh: true } => done(self.generate_ssh_key(Some(&label)).await),
+            Job::AddKey { label, sort, ssh } => {
+                let (alg, bits) = match sort {
+                    KeySort::Ed25519 => ("ed25519", 0.0),
+                    KeySort::P256 => ("p256", 0.0),
+                    KeySort::P384 => ("p384", 0.0),
+                    KeySort::Rsa2048 => ("rsa", 2048.0),
+                    KeySort::Rsa3072 => ("rsa", 3072.0),
+                };
+                let made = self.rsa_generate(Some(&label), Some(bits), Some(alg)).await;
+                match made.2.get("id").and_then(Value::as_i64).filter(|_| made.0 && ssh) {
+                    Some(id) => done(self.key_set_ssh(Some(id), Some("on")).await),
+                    None => done(made),
+                }
+            }
+            Job::AddKeyfile { label } => {
+                let mut bytes = Zeroizing::new([0; 64]);
+                crate::entropy::random(&mut *bytes);
+                let data = Zeroizing::new(STANDARD.encode(&*bytes));
+                done(self.create_keyfile(Some(&label), Some(""), Some(&data)).await)
+            }
             Job::Rename { id, kind: Kind::Passkey, label } => {
                 let found = self.passkey(id).map(|resident| hex_lower(&resident.credential_id));
                 done(self.passkey_rename(found.as_deref(), Some(&label)))
@@ -436,16 +484,22 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 wipe_value(&mut wanted);
                 done(self.set_radio(Some(&text)).await)
             }
+            Job::Spare(network) => {
+                let network = network.map(|(ssid, password)| crate::wifi::Network { ssid, password: password.as_str().into() });
+                match self.set_spare(network) {
+                    Ok(()) => Reply::Done,
+                    Err(error) => Reply::Failed(problem(Some(error))),
+                }
+            }
+            Job::Known => {
+                let status = self.radio_status();
+                Reply::Known { first: said(&status, "ssid").into(), spare: said(&status, "spare").into() }
+            }
             Job::Computers => {
                 let status = self.radio_status();
                 let clients = status.get("clients").and_then(Value::as_array).into_iter().flatten();
-                Reply::Computers(
-                    clients
-                        .filter_map(|client| {
-                            Some(Computer { id: decode_hex8(said(client, "kid"))?, label: said(client, "label").into() })
-                        })
-                        .collect(),
-                )
+                let paired = clients.filter_map(|client| Some((decode_hex8(said(client, "kid"))?, said(client, "label").into())));
+                Reply::Computers(desks::computers(paired.collect()))
             }
             Job::Pair { label } => self.pair_with_code(&label),
             Job::Unpair(id) => done(self.unpair_radio(Some(&hex_lower(&id)))),
@@ -489,80 +543,193 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if outcome.0 { Ok(()) } else { Err(outcome.1.unwrap_or("")) }
     }
 
-    fn list(&mut self, group: Group, find: String, first: usize, count: usize) -> Reply {
+    fn list(
+        &mut self,
+        group: Group,
+        only: Only,
+        find: String,
+        first: usize,
+        count: usize,
+    ) -> core::result::Result<Reply, &'static str> {
         if !self.vault.is_unlocked() {
-            return Reply::Failed(Problem::Other);
+            return Err("locked");
         }
-        if group == Group::Logins {
-            return self.list_logins(find, first, count).unwrap_or_else(|error| Reply::Failed(problem(Some(error))));
-        }
-        let find = find.to_lowercase();
         if group == Group::Passkeys {
+            let find = find.to_lowercase();
             let all: Vec<Item> = (0..50)
                 .filter_map(|slot| {
                     let resident = self.passkey(slot)?;
                     let name = if resident.display_name.is_empty() { &resident.user_name } else { &resident.display_name };
                     let detail = name.clone();
-                    Some(Item { id: slot, kind: Kind::Passkey, label: resident.rp_id, detail })
+                    Some(Item { id: slot, kind: Kind::Passkey, label: resident.rp_id, detail, code: None })
                 })
                 .filter(|item| item.label.to_lowercase().contains(&find) || item.detail.to_lowercase().contains(&find))
                 .collect();
             let total = all.len();
-            return Reply::Items { rows: all.into_iter().skip(first).take(count).collect(), total };
+            return Ok(Reply::Items { rows: all.into_iter().skip(first).take(count).collect(), total, first });
         }
-        let kinds: &[u8] = match group {
-            Group::Static => &[KIND_FILE],
-            Group::Codes => &[KIND_TOTP],
-            _ => &[KIND_SSH, KIND_KEY, KIND_FILE],
-        };
-        let revision = self.vault.revision();
-        let known = self.kept.found.as_ref().is_some_and(|found| {
-            found.group == group && found.find == find && found.revision == revision
+        let revision = (self.vault.revision(), self.store.as_mut().map_or(0, pwstore::revision));
+        let known = self.kept.found.take().filter(|found| {
+            found.group == group && found.only == only && found.find == find && found.revision == revision
         });
-        if !known {
-            let mut places: Vec<usize> = self.places(kinds).into_iter().map(|(place, _)| place).collect();
-            if !find.is_empty() || matches!(group, Group::Static | Group::Keys) {
-                let files: Vec<usize> = self.places(&[KIND_FILE]).into_iter().map(|(place, _)| place).collect();
-                places.retain(|place| {
-                    let file = files.contains(place);
-                    if !file && find.is_empty() {
-                        return true;
-                    }
-                    // What cannot be read is still shown, with the keys.
-                    let Some(mut item) = self.item(*place) else {
-                        return group != Group::Static && find.is_empty();
+        let found = match known {
+            Some(found) => found,
+            None => {
+                let places = self.search(group, &only, &find.to_lowercase());
+                let logins = if group == Group::Logins {
+                    let only = match &only {
+                        Only::All => logins::Only::All,
+                        Only::Codes => logins::Only::Codes,
+                        Only::Tag(tag) => logins::Only::Tag(tag),
                     };
-                    let app = said(&item, "app");
-                    let belongs = !file || (app == STATIC) == (group == Group::Static) && !HIDDEN.contains(&app);
-                    let matches = belongs && said(&item, "label").to_lowercase().contains(&find);
-                    wipe_value(&mut item);
-                    matches
+                    logins::find(&mut self.sides()?, &find, only)?
+                } else {
+                    Vec::new()
+                };
+                Found { group, only, find, revision, places, logins }
+            }
+        };
+        let codes = found.only == Only::Codes;
+        let page: Vec<usize> = found.places.iter().skip(first).take(count).copied().collect();
+        let mut rows: Vec<Item> = page.into_iter().filter_map(|place| self.row(place, codes)).collect();
+        let before = first.saturating_sub(found.places.len());
+        let page: Vec<u32> = found.logins.iter().skip(before).take(count - rows.len().min(count)).copied().collect();
+        if !page.is_empty() {
+            for row in logins::rows(&mut self.sides()?, &page, codes)? {
+                let code = row.code.and_then(|code| code_now(&code.secret, code.algorithm, code.digits, code.period));
+                let code = code.map(|(digits, left, _)| (digits, left));
+                rows.push(Item { id: row.id.into(), kind: Kind::Login, label: row.title, detail: row.name, code });
+            }
+        }
+        let total = found.places.len() + found.logins.len();
+        self.kept.found = Some(found);
+        Ok(Reply::Items { rows, total, first })
+    }
+
+    /// The items of the vault that belong to a group, with this in their name.
+    fn search(&mut self, group: Group, only: &Only, find: &str) -> Vec<usize> {
+        let kinds: &[u8] = match group {
+            Group::Logins if matches!(only, Only::Tag(_)) => &[],
+            Group::Logins => &[KIND_TOTP],
+            Group::Ssh => &[KIND_SSH, KIND_KEY],
+            Group::Keys => &[KIND_KEY],
+            _ => &[KIND_FILE],
+        };
+        let mut places: Vec<usize> = self.places(kinds).into_iter().map(|(place, _)| place).collect();
+        if find.is_empty() && matches!(group, Group::Logins | Group::Keys) {
+            return places;
+        }
+        let ssh: Vec<usize> = self.places(&[KIND_SSH]).into_iter().map(|(place, _)| place).collect();
+        places.retain(|place| {
+            // What cannot be read is still shown, with the keyfiles.
+            let Some(mut item) = self.item(*place) else {
+                return group == Group::Files && find.is_empty();
+            };
+            let app = said(&item, "app");
+            let belongs = match group {
+                Group::Static => app == STATIC,
+                Group::Files => app != STATIC && !HIDDEN.contains(&app),
+                Group::Ssh => ssh.contains(place) || item.get("ssh").and_then(Value::as_bool) == Some(true),
+                _ => true,
+            };
+            let matches = belongs && said(&item, "label").to_lowercase().contains(find);
+            wipe_value(&mut item);
+            matches
+        });
+        places
+    }
+
+    fn row(&mut self, place: usize, codes: bool) -> Option<Item> {
+        let (id, kind) = self.vault.items().nth(place)?;
+        let mut item = self.item(place).unwrap_or_else(|| serde_json::json!({ "label": "(damaged)" }));
+        let mut code = None;
+        let (kind, detail) = match kind {
+            KIND_TOTP => {
+                if codes && let Reply::Code { digits, left, .. } = self::code(&decoded(&item, "data")) {
+                    code = Some((digits, left));
+                }
+                (Kind::Code, String::new())
+            }
+            KIND_SSH => (Kind::Ssh, "P-256".into()),
+            KIND_KEY => (Kind::Key, key_sort(&item)),
+            _ if said(&item, "app") == STATIC => (Kind::Static, String::new()),
+            _ => (Kind::File, String::new()),
+        };
+        let label = said(&item, "label").into();
+        wipe_value(&mut item);
+        Some(Item { id: id.into(), kind, label, detail, code })
+    }
+
+    /// The servers that the app keeps in this vault, for when no computer
+    /// tells of them.
+    fn servers(&mut self) -> Vec<Remote> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Server {
+            id: String,
+            host: String,
+            port: u32,
+            user: String,
+        }
+        if !self.vault.is_unlocked() {
+            return Vec::new();
+        }
+        let revision = self.vault.revision();
+        if let Some((_, known)) = self.kept.servers.as_ref().filter(|known| known.0 == revision) {
+            return known.clone();
+        }
+        let mut rows = Vec::new();
+        for (place, _) in self.places(&[KIND_FILE]) {
+            let Some(mut item) = self.item(place) else { continue };
+            if said(&item, "app") == "SERVER"
+                && let Ok(server) = serde_json::from_slice::<Server>(&decoded(&item, "data"))
+            {
+                let port = if matches!(server.port, 0 | 22) { String::new() } else { format!(":{}", server.port) };
+                rows.push(Remote {
+                    sort: Sort::Server,
+                    computer: String::new(),
+                    id: server.id,
+                    name: said(&item, "label").into(),
+                    at: format!("{}@{}{port}", server.user, server.host),
+                    state: State::Unknown,
+                    busy: None,
+                    time: 0,
+                    note: String::new(),
+                    why: String::new(),
                 });
             }
-            self.kept.found = Some(Found { group, find, revision, places });
+            wipe_value(&mut item);
         }
-        let places = self.kept.found.as_ref().map(|found| &found.places[..]).unwrap_or_default();
-        let total = places.len();
-        let page: Vec<usize> = places.iter().skip(first).take(count).copied().collect();
-        let ids: Vec<(u32, u8)> = self.vault.items().collect();
-        let rows = page
-            .into_iter()
-            .filter_map(|place| {
-                let (id, kind) = *ids.get(place)?;
-                let mut item = self.item(place).unwrap_or_else(|| serde_json::json!({ "label": "(damaged)" }));
-                let (kind, detail) = match kind {
-                    KIND_TOTP => (Kind::Code, String::new()),
-                    KIND_SSH => (Kind::Ssh, "SSH, P-256".into()),
-                    KIND_KEY => (Kind::Key, key_sort(&item)),
-                    _ if group == Group::Static => (Kind::Static, String::new()),
-                    _ => (Kind::File, String::new()),
-                };
-                let label = said(&item, "label").into();
-                wipe_value(&mut item);
-                Some(Item { id: id.into(), kind, label, detail })
-            })
-            .collect();
-        Reply::Items { rows, total }
+        self.kept.servers = Some((revision, rows.clone()));
+        rows
+    }
+
+    /// The keys that files are encrypted with, here and in the app. With
+    /// `make` there is always one.
+    async fn file_keys(&mut self, make: bool) -> core::result::Result<crate::card::Keys, Problem> {
+        if !self.vault.is_unlocked() {
+            return Err(Problem::Other);
+        }
+        let mut keys = crate::card::Keys::new();
+        for (place, _) in self.places(&[KIND_FILE]) {
+            let Some(mut item) = self.item(place) else { continue };
+            let key = if said(&item, "app") == FILE_APP { decoded(&item, "data") } else { Default::default() };
+            wipe_value(&mut item);
+            if key.len() == 32 {
+                keys.push(key);
+            }
+        }
+        if keys.is_empty() && make {
+            let mut key = Zeroizing::new(alloc::vec![0u8; 32]);
+            crate::entropy::random(&mut key);
+            let text = Zeroizing::new(STANDARD.encode(&*key));
+            let made = self.create_keyfile(Some("Encrypted files"), Some(FILE_APP), Some(&text)).await;
+            if !made.0 {
+                return Err(problem(made.1));
+            }
+            keys.push(key);
+        }
+        Ok(keys)
     }
 
     fn sides(&mut self) -> core::result::Result<pwstore::Sides<'_, T, DeviceRng>, &'static str> {
@@ -571,24 +738,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         let store = self.store.as_mut().ok_or("storage is not ready")?;
         Ok(pwstore::Sides { store, vault: &self.vault, rng: &mut self.rng })
-    }
-
-    fn list_logins(&mut self, find: String, first: usize, count: usize) -> core::result::Result<Reply, &'static str> {
-        let revision = self.store.as_mut().map_or(0, pwstore::revision);
-        let known = self.kept.found.take().filter(|found| {
-            found.group == Group::Logins && found.find == find && found.revision == revision
-        });
-        let mut sides = self.sides()?;
-        let places = match known {
-            Some(found) => found.places,
-            None => logins::find(&mut sides, &find)?.into_iter().map(|id| id as usize).collect(),
-        };
-        let total = places.len();
-        let page: Vec<u32> = places.iter().skip(first).take(count).map(|id| *id as u32).collect();
-        let rows = if page.is_empty() { Vec::new() } else { logins::rows(&mut sides, &page)? };
-        self.kept.found = Some(Found { group: Group::Logins, find, revision, places });
-        let rows = rows.into_iter().map(|row| Item { id: row.id.into(), kind: Kind::Login, label: row.title, detail: row.name });
-        Ok(Reply::Items { rows: rows.collect(), total })
     }
 
     /// Writes the passwords again with this change, next to what is there.
@@ -632,7 +781,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if !known {
             return Reply::Failed(Problem::NotUsable);
         }
-        let made = self.logins_done(Change::Add { title: &title, username: "", password: &password });
+        let made = self.logins_done(Change::Add { title: &title, username: "", password: &password, totp: "" });
         if !matches!(made, Reply::Done) {
             return made;
         }
@@ -644,16 +793,20 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     fn login(&mut self, id: i64) -> core::result::Result<Reply, &'static str> {
         let opened = logins::open(&mut self.sides()?, id as u32)?;
-        let code = opened.code.zip(usage::now()).and_then(|(code, now)| {
-            let secret = Zeroizing::new(crate::totp::base32_decode(&code.secret)?);
-            let period = code.period.min(240);
-            let mut digits = crate::totp::code(&secret, code.algorithm, code.digits, period, now)?;
-            let shown = Zeroizing::new(text(&digits));
-            digits.as_mut_slice().zeroize();
-            Some((shown, (period - now % period) as u8, period as u8))
-        });
-        let (username, password, site, notes) = (opened.username, opened.password, opened.site, opened.notes);
-        Ok(Reply::Login(Login { username, password, site, notes, code }))
+        let code = opened.code.as_ref();
+        let needs_time = code.is_some() && usage::now().is_none();
+        let code = code.and_then(|code| code_now(&code.secret, code.algorithm, code.digits, code.period));
+        Ok(Reply::Login(Login {
+            username: opened.username,
+            email: opened.email,
+            password: opened.password,
+            sites: opened.sites,
+            tag: opened.tag,
+            notes: opened.notes,
+            code,
+            needs_time,
+            fields: opened.fields,
+        }))
     }
 
     /// What is in an item.
@@ -682,23 +835,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             self.note_usage(Command::Read, Some(id), None);
         }
         reply
-    }
-
-    async fn add_code(&mut self, label: &str, secret: &str) -> Reply {
-        let clean: Zeroizing<String> =
-            Zeroizing::new(secret.chars().filter(|sign| !matches!(sign, ' ' | '-' | '=')).collect::<String>().to_uppercase());
-        let Some(mut raw) = crate::totp::base32_decode(&clean).filter(|raw| raw.len() >= 5) else {
-            return Reply::Failed(Problem::NotUsable);
-        };
-        raw.zeroize();
-        // As the app writes them.
-        let mut record = serde_json::json!({
-            "version": 1, "secret": clean.as_str(), "algorithm": "SHA1", "digits": 6, "period": 30,
-            "bootPresses": 1, "bootHoldMs": 0
-        });
-        let data = Zeroizing::new(STANDARD.encode(Zeroizing::new(record.to_string()).as_bytes()));
-        wipe_value(&mut record);
-        done(self.create_keyfile(Some(label), Some("TOTP"), Some(&data)).await)
     }
 
     /// A code for a computer without a cable. Both sides make the same key of
@@ -738,7 +874,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             version: crate::ESP_APP_DESC.version().into(),
             serial: device_identifier(),
             address: said(&status, "ip").into(),
-            network: if crate::wifi::active() { said(&status, "ssid").into() } else { String::new() },
+            network: match (crate::wifi::active(), crate::wifi::on_spare()) {
+                (false, _) => String::new(),
+                (true, spare) => said(&status, if spare { "spare" } else { "ssid" }).into(),
+            },
             items: self.vault.count(),
             used: used as usize * 32,
             total: total as usize * 32,
@@ -770,6 +909,32 @@ pub fn plain(bytes: &[u8]) -> Reply {
     }
 }
 
+/// The secret of a code as somebody typed it, as the app keeps it.
+fn secret_of_code(typed: &str) -> Option<Zeroizing<String>> {
+    let clean: Zeroizing<String> =
+        Zeroizing::new(typed.chars().filter(|sign| !matches!(sign, ' ' | '-' | '=')).collect::<String>().to_uppercase());
+    let raw = Zeroizing::new(crate::totp::base32_decode(&clean)?);
+    (raw.len() >= 5).then_some(clean)
+}
+
+/// The code of now in two halves, for how many seconds, and of how many.
+/// None when the board does not know the time.
+fn code_now(secret: &str, algorithm: &str, digits: u32, period: u64) -> Option<(Secret, u8, u8)> {
+    let now = usage::now()?;
+    let secret = Zeroizing::new(crate::totp::base32_decode(secret)?);
+    let period = period.clamp(1, 240);
+    let mut digits = crate::totp::code(&secret, algorithm, digits, period, now)?;
+    let mut shown = Zeroizing::new(String::with_capacity(12));
+    for (at, digit) in digits.iter().enumerate() {
+        if at > 0 && at == digits.len() / 2 {
+            shown.push(' ');
+        }
+        shown.push((*digit).into());
+    }
+    digits.as_mut_slice().zeroize();
+    Some((shown, (period - now % period) as u8, period as u8))
+}
+
 /// The code of now, or the password that the app keeps in the same way.
 fn code(record: &[u8]) -> Reply {
     let Ok(mut record) = serde_json::from_slice::<Value>(record) else {
@@ -778,17 +943,10 @@ fn code(record: &[u8]) -> Reply {
     let number = |name: &str, usual: u64| record.get(name).and_then(Value::as_u64).unwrap_or(usual);
     let reply = if said(&record, "kind") == "password" {
         Reply::Text(Zeroizing::new(said(&record, "password").into()))
-    } else if let Some(now) = usage::now() {
-        let period = number("period", 30).clamp(1, 240);
+    } else if usage::now().is_some() {
         let algorithm = Some(said(&record, "algorithm")).filter(|name| !name.is_empty()).unwrap_or("SHA1");
-        let secret = crate::totp::base32_decode(said(&record, "secret")).map(Zeroizing::new);
-        let digits = secret.and_then(|secret| crate::totp::code(&secret, algorithm, number("digits", 6) as u32, period, now));
-        match digits {
-            Some(mut digits) => {
-                let shown = Zeroizing::new(text(&digits));
-                digits.as_mut_slice().zeroize();
-                Reply::Code { digits: shown, left: (period - now % period) as u8, period: period as u8 }
-            }
+        match code_now(said(&record, "secret"), algorithm, number("digits", 6) as u32, number("period", 30)) {
+            Some((digits, left, period)) => Reply::Code { digits, left, period },
             None => Reply::Failed(Problem::NotUsable),
         }
     } else {
@@ -840,7 +998,11 @@ fn heard() -> Reply {
             attacks: d.attacks,
         })
         .collect();
-    Reply::Heard { devices, attacks, listening }
+    let band = match crate::sniff::band() {
+        crate::sniff::Band::Wifi => espcrypt_touch::board::Band::Wifi,
+        crate::sniff::Band::Mesh => espcrypt_touch::board::Band::Mesh,
+    };
+    Reply::Heard { band, devices, attacks, listening }
 }
 
 fn asked(there: bool) -> Reply {
@@ -864,21 +1026,45 @@ pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
             crate::sniff::end();
             Reply::Done
         }
-        Job::Look(sort) => desks::look(sort),
+        Job::Look(sort) => {
+            let mut reply = desks::look(sort);
+            if let Reply::Remotes { rows, .. } = &mut reply
+                && sort == Sort::Server
+            {
+                let mut own = lock_shared(shared).await.servers();
+                own.retain(|own| !rows.iter().any(|row| row.id == own.id || row.name == own.name));
+                rows.append(&mut own);
+                rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.computer.clone()));
+            }
+            reply
+        }
         Job::Wish { sort, computer, id, wish } => asked(desks::wish(sort, &computer, &id, wish)),
         Job::CloseVaults => {
             desks::close_all();
             Reply::Done
         }
-        Job::MakeVault { computer, name, megabytes } => asked(desks::make(&computer, &name, megabytes)),
+        Job::MakeVault { spot, name, megabytes } => asked(desks::make(&spot, &name, megabytes)),
         job @ (Job::Files { .. }
         | Job::Carry { .. }
         | Job::DeleteFiles(_)
         | Job::MakeFolder(_)
         | Job::RenameFile { .. }
         | Job::ReadFile(_)
+        | Job::Photo { .. }
+        | Job::Seal(_)
+        | Job::Unseal(_)
+        | Job::HasCard
         | Job::Space
-        | Job::Format) => Box::pin(crate::card::job(job)).await,
+        | Job::Format) => {
+            let mut keys = crate::card::Keys::new();
+            if let Some(make) = crate::card::needs(&job) {
+                match lock_shared(shared).await.file_keys(make).await {
+                    Ok(found) => keys = found,
+                    Err(problem) => return Reply::Failed(problem),
+                }
+            }
+            Box::pin(crate::card::job(job, keys)).await
+        }
         job => {
             let mut commands = lock_shared(shared).await;
             commands.via = usage::VIA_SCREEN;

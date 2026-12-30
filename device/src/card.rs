@@ -1,12 +1,17 @@
 //! The memory card: its driver, the FAT on it, and what the pages do with
 //! files. The card is opened for every job, because it can be taken out at
-//! any moment. Long work stops often to let the rest of the board go on.
+//! any moment. Long work stops often to let the rest of the board go on, and
+//! ends when somebody wants that.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use embassy_futures::yield_now;
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::{Mutex, MutexGuard}};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex,
+    channel::Channel,
+    mutex::{Mutex, MutexGuard},
+};
 use embedded_sdmmc::{Block, BlockDevice, BlockIdx, SdCard};
 use esp_hal::{
     Blocking,
@@ -19,8 +24,18 @@ use esp_hal::{
     },
     time::Rate,
 };
-use espcrypt_touch::board::{File as Row, Job, Problem, Reply};
+use espcrypt_touch::{
+    board::{File as Row, Job, Order, Problem, Reply},
+    canvas::rect,
+    photo::{Band, Photo, Source, Wrong},
+};
 use fatfs::{Date, DateTime, FileSystem, FsOptions, Time, TimeProvider};
+use zeroize::Zeroizing;
+
+use crate::{
+    files::{FileError, OpenFile, SealFile, key_id},
+    screen::{copied, in_a_hurry},
+};
 
 pub use core_io::{Read, Seek, SeekFrom, Write};
 
@@ -32,8 +47,14 @@ const KEPT: usize = 6;
 pub const PIECE: usize = 8 * 1024;
 /// Of a folder with more, the first are shown.
 const MOST: usize = 1000;
-/// The longest text that the screen shows.
-const TEXT: u64 = 16 * 1024;
+/// So much of a text goes on the screen.
+const TEXT: usize = 16 * 1024;
+/// A search ends when it found so many.
+const HITS: usize = 60;
+/// The end of the name of a file that is encrypted as the app does it.
+const ENCRYPTED: &str = ".ef32";
+/// That of a backup, which is encrypted already.
+const BACKUP: &str = ".espcrypt";
 const LOST: &str = "the card does not answer";
 const LOST_CARD: core_io::Error = core_io::Error::new(core_io::ErrorKind::Other, LOST);
 const SPACE: &str = "No space left on device";
@@ -319,6 +340,40 @@ pub fn wrong(error: core_io::Error) -> Problem {
     }
 }
 
+/// Sends an order to the card, and gives its first answer: 0xff is none.
+fn order(bus: &mut Bus, bytes: [u8; 6]) -> u8 {
+    use embedded_hal::spi::SpiBus;
+    bus.select.set_low();
+    let mut answer = [0xff; 8];
+    let sent = SpiBus::write(&mut bus.spi, &bytes).and_then(|()| SpiBus::transfer_in_place(&mut bus.spi, &mut answer));
+    bus.select.set_high();
+    // The card lets go of the line after one more byte.
+    let _ = SpiBus::write(&mut bus.spi, &[0xff]);
+    let _ = SpiBus::flush(&mut bus.spi);
+    if sent.is_err() { 0xff } else { answer.into_iter().find(|byte| byte & 0x80 == 0).unwrap_or(0xff) }
+}
+
+/// Whether the card that was opened is still in. This is asked often, so it
+/// only wants to know how the card is.
+async fn is_in() -> bool {
+    const STATUS: [u8; 6] = [0x4d, 0, 0, 0, 0, 0x0d];
+    let held = Held(CARD.lock().await);
+    held.0.as_ref().is_some_and(|card| card.spi(|bus| order(bus, STATUS) != 0xff || order(bus, STATUS) != 0xff))
+}
+
+/// Without a card the driver tries for more than half a second, with all else
+/// on hold. This is known in a few milliseconds.
+async fn wakes(card: &Card) -> bool {
+    const REST: [u8; 6] = [0x40, 0, 0, 0, 0, 0x95];
+    for _ in 0..10 {
+        if card.spi(|bus| order(bus, REST)) == 1 {
+            return true;
+        }
+        embassy_time::Timer::after_millis(2).await;
+    }
+    false
+}
+
 /// Wakes the card that is in now. Gives how many sectors it has.
 async fn begin() -> Result<(Held, u32)> {
     let held = Held(CARD.lock().await);
@@ -331,6 +386,9 @@ async fn begin() -> Result<(Held, u32)> {
         let _ = bus.spi.write(&[0xff; 16]);
         let _ = embedded_hal::spi::SpiBus::flush(&mut bus.spi);
     });
+    if !wakes(card).await {
+        return Err(Problem::NoCard);
+    }
     let bytes = card.num_bytes().map_err(|_| Problem::NoCard)?;
     card.spi(|bus| {
         let _ = bus.spi.apply_config(&speed(20_000));
@@ -416,8 +474,37 @@ fn rows<'a>(files: &'a Files, folder: &str) -> Result<impl Iterator<Item = Resul
         if name == "." || name == ".." {
             return None;
         }
-        Some(Ok(Row { name, folder: entry.is_dir(), bytes: entry.len().min(u32::MAX.into()) as u32 }))
+        let DateTime { date, time } = entry.modified();
+        let day = date.year.saturating_sub(1980) << 9 | date.month << 5 | date.day;
+        let moment = time.hour << 11 | time.min << 5 | time.sec / 2;
+        Some(Ok(Row {
+            name,
+            folder: entry.is_dir(),
+            bytes: entry.len().min(u32::MAX.into()) as u32,
+            changed: u32::from(day) << 16 | u32::from(moment),
+            place: String::new(),
+        }))
     }))
+}
+
+/// When something changed, in seconds since 1970.
+fn unix(changed: u32) -> i64 {
+    let part = |from: u32, bits: u32| i64::from(changed >> from & ((1 << bits) - 1));
+    // Years that start in March, so that a leap day is the last.
+    let from_march = (part(21, 4) + 9) % 12;
+    let year = 1980 + part(25, 7) - i64::from(from_march >= 10);
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * from_march + 2) / 5 + part(16, 5) - 1 - 719_468;
+    let seconds = part(11, 5) * 3600 + part(5, 6) * 60 + part(0, 5) * 2;
+    days * 86_400 + seconds - i64::from(ZONE.load(Ordering::Relaxed)) * 900
+}
+
+/// Something that computers and phones keep there for themselves.
+fn hidden(name: &str) -> bool {
+    name.starts_with('.') || name == "System Volume Information"
+}
+
+fn ends(name: &str, end: &str) -> bool {
+    name.len().checked_sub(end.len()).and_then(|at| name.get(at..)).is_some_and(|last| last.eq_ignore_ascii_case(end))
 }
 
 /// A name in the folder that nothing has yet: `name`, or with a number.
@@ -432,22 +519,78 @@ pub fn free_name(files: &Files, folder: &str, name: &str) -> Result<String> {
     Err(Problem::Exists)
 }
 
-fn list(files: &Files, folder: &str, first: usize, count: usize) -> Result<Reply> {
-    let mut all: Vec<(bool, String, Row)> = Vec::new();
+fn in_order(all: &mut [(String, Row)], order: Order) {
+    let place = |row: &Row| match order {
+        Order::Name => 0,
+        Order::New => u32::MAX - row.changed,
+        Order::Large => u32::MAX - row.bytes,
+    };
+    all.sort_unstable_by(|(a, x), (b, y)| (!x.folder, place(x), a).cmp(&(!y.folder, place(y), b)));
+}
+
+fn list(files: &Files, folder: &str, order: Order, first: usize, count: usize) -> Result<Reply> {
+    let mut all: Vec<(String, Row)> = Vec::new();
     for row in rows(files, inside(folder))? {
         let row = row?;
-        // What computers and phones keep there for themselves.
-        if row.name.starts_with('.') || row.name == "System Volume Information" {
+        if hidden(&row.name) {
             continue;
         }
         if all.len() == MOST || esp_alloc::HEAP.free() < 40 * 1024 {
             break;
         }
-        all.push((!row.folder, row.name.to_lowercase(), row));
+        all.push((row.name.to_lowercase(), row));
     }
-    all.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    in_order(&mut all, order);
     let total = all.len();
-    Ok(Reply::Files { rows: all.into_iter().skip(first).take(count).map(|row| row.2).collect(), total })
+    let page = all.into_iter().skip(first).take(count);
+    Ok(Reply::Files { rows: page.map(|(_, row)| Row { place: folder.into(), ..row }).collect(), total, first })
+}
+
+/// What has this in its name, also in the folders of this folder.
+async fn search(files: &Files, folder: &str, find: &str, order: Order) -> Result<Reply> {
+    let find = find.to_lowercase();
+    let mut found = Vec::new();
+    let mut folders = Vec::from([String::from(folder)]);
+    'all: while let Some(folder) = folders.pop() {
+        for (count, row) in rows(files, inside(&folder))?.enumerate() {
+            let row = row?;
+            if count % 32 == 31 {
+                pause().await?;
+            }
+            if hidden(&row.name) {
+                continue;
+            }
+            if row.folder && folders.len() < MOST {
+                folders.push(format!("{folder}/{}", row.name));
+            }
+            let name = row.name.to_lowercase();
+            if name.contains(&find) {
+                found.push((name, Row { place: folder.clone(), ..row }));
+                if found.len() == HITS {
+                    break 'all;
+                }
+            }
+        }
+        pause().await?;
+    }
+    in_order(&mut found, order);
+    // All of them at once, so that it does not search again for the next.
+    let rows: Vec<Row> = found.into_iter().map(|(_, row)| row).collect();
+    Ok(Reply::Files { total: rows.len(), rows, first: 0 })
+}
+
+/// Lets the rest of the board go on. An error when somebody wants this to
+/// end; the reply says so then, whatever the error is.
+async fn pause() -> Result<()> {
+    yield_now().await;
+    if in_a_hurry() { Err(Problem::Other) } else { Ok(()) }
+}
+
+fn buffer(count: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(count).map_err(|_| Problem::Memory)?;
+    bytes.resize(count, 0);
+    Ok(bytes)
 }
 
 /// All of a folder: where it is, seen from there, and what it is. A folder
@@ -477,7 +620,7 @@ async fn copy(files: &Files, from: &str, to: &str, progress: &mut impl FnMut(usi
     let root = files.root_dir();
     let mut source = root.open_file(from).map_err(wrong)?;
     let mut target = root.create_file(to).map_err(wrong)?;
-    let mut piece = alloc::vec![0u8; PIECE];
+    let mut piece = buffer(PIECE)?;
     loop {
         let mut filled = 0;
         while filled < PIECE {
@@ -488,18 +631,22 @@ async fn copy(files: &Files, from: &str, to: &str, progress: &mut impl FnMut(usi
         }
         target.write_all(&piece[..filled]).map_err(wrong)?;
         progress(filled);
-        yield_now().await;
+        pause().await?;
         if filled < PIECE {
             return target.flush().map_err(wrong);
         }
     }
 }
 
-async fn delete(files: &Files, path: &str) -> Result<()> {
+/// With `stops` somebody can end it halfway.
+async fn delete(files: &Files, path: &str, stops: bool) -> Result<()> {
     for (place, ..) in tree(files, path).await?.iter().rev() {
         let path = joined(path, place);
         files.root_dir().remove(path.trim_end_matches('/')).map_err(wrong)?;
-        yield_now().await;
+        let go_on = pause().await;
+        if stops {
+            go_on?;
+        }
     }
     Ok(())
 }
@@ -539,7 +686,7 @@ async fn carry(files: &Files, from: &[String], to: &str, keep: bool) -> Result<(
             } else if keep {
                 copy(files, from, target, &mut |count| {
                     done += count as u64;
-                    crate::screen::copied(Some((done * 100 / bytes.max(1)) as u8));
+                    copied(Some((done * 100 / bytes.max(1)) as u8));
                 })
                 .await
             } else {
@@ -552,7 +699,7 @@ async fn carry(files: &Files, from: &[String], to: &str, keep: bool) -> Result<(
         }
         if result.is_err() && keep {
             // Half a copy is of no use to anybody.
-            let _ = delete(files, &target).await;
+            let _ = delete(files, &target, false).await;
         }
         result?;
         if !keep {
@@ -584,6 +731,347 @@ fn rename(files: &Files, path: &str, name: &str) -> Result<()> {
     root.rename(inside(path), &root, &target).map_err(wrong)
 }
 
+/// A file on the card that is read in whole sectors, which is much faster.
+struct Reader<'a> {
+    file: File<'a>,
+    kept: Vec<u8>,
+    at: usize,
+    count: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(file: File<'a>, kept: usize) -> Result<Self> {
+        Ok(Self { file, kept: buffer(kept)?, at: 0, count: 0 })
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        if self.at == self.count {
+            (self.at, self.count) = (0, 0);
+            while self.count < self.kept.len() {
+                match self.file.read(&mut self.kept[self.count..]).map_err(wrong)? {
+                    0 => break,
+                    count => self.count += count,
+                }
+            }
+        }
+        let count = out.len().min(self.count - self.at);
+        out[..count].copy_from_slice(&self.kept[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+
+    fn fill(&mut self, mut out: &mut [u8]) -> Result<()> {
+        while !out.is_empty() {
+            let count = self.read(out)?;
+            if count == 0 {
+                return Err(Problem::BadFile);
+            }
+            out = &mut out[count..];
+        }
+        Ok(())
+    }
+}
+
+/// The same for one that is written.
+struct Writer<'a> {
+    file: File<'a>,
+    kept: Vec<u8>,
+    at: usize,
+}
+
+impl<'a> Writer<'a> {
+    fn new(file: File<'a>) -> Result<Self> {
+        Ok(Self { file, kept: buffer(PIECE)?, at: 0 })
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let count = bytes.len().min(PIECE - self.at);
+            self.kept[self.at..self.at + count].copy_from_slice(&bytes[..count]);
+            (self.at, bytes) = (self.at + count, &bytes[count..]);
+            if self.at == PIECE {
+                self.file.write_all(&self.kept).map_err(wrong)?;
+                self.at = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn end(mut self) -> Result<()> {
+        self.file.write_all(&self.kept[..self.at]).map_err(wrong)?;
+        self.file.flush().map_err(wrong)
+    }
+}
+
+/// The keys for files in the vault.
+pub type Keys = Vec<Zeroizing<Vec<u8>>>;
+
+type Fill<'a> = Box<dyn FnMut(&mut [u8]) -> Result<()> + 'a>;
+
+/// What is in a file, encrypted or not.
+enum Contents<'a> {
+    Plain(Reader<'a>),
+    Sealed(Box<OpenFile<Fill<'a>>>),
+}
+
+fn bad(error: FileError<Problem>) -> Problem {
+    match error {
+        FileError::Unknown => Problem::NotUsable,
+        FileError::OtherKey => Problem::OtherKey,
+        FileError::Damaged => Problem::BadFile,
+        FileError::Place(problem) => problem,
+    }
+}
+
+/// An encrypted file, and what it says about itself.
+fn unlocked<'a>(files: &'a Files, path: &str, keys: &Keys, kept: usize) -> Result<(OpenFile<Fill<'a>>, serde_json::Value)> {
+    let mut file = files.root_dir().open_file(inside(path)).map_err(wrong)?;
+    let size = file.seek(SeekFrom::End(0)).map_err(wrong)?;
+    file.seek(SeekFrom::Start(0)).map_err(wrong)?;
+    let mut reader = Reader::new(file, kept)?;
+    let fill: Fill = Box::new(move |out| reader.fill(out));
+    let key = |id: &[u8; 8]| keys.iter().find(|key| key_id(key) == *id).cloned();
+    let (file, about) = OpenFile::new(fill, size, key).map_err(bad)?;
+    let about: serde_json::Value = serde_json::from_slice(&about).map_err(|_| Problem::BadFile)?;
+    if about["folder"] == true {
+        // A folder is in there as an archive, which only the app opens.
+        return Err(Problem::NotUsable);
+    }
+    Ok((file, about))
+}
+
+impl<'a> Contents<'a> {
+    fn open(files: &'a Files, path: &str, keys: &Keys, kept: usize) -> Result<Self> {
+        if ends(path, ENCRYPTED) {
+            return Ok(Self::Sealed(Box::new(unlocked(files, path, keys, kept)?.0)));
+        }
+        Ok(Self::Plain(Reader::new(files.root_dir().open_file(inside(path)).map_err(wrong)?, kept)?))
+    }
+}
+
+impl Source for Contents<'_> {
+    type Error = Problem;
+
+    fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        if in_a_hurry() {
+            return Err(Problem::Other);
+        }
+        match self {
+            Self::Plain(file) => file.read(out),
+            Self::Sealed(file) => file.read(out).map_err(bad),
+        }
+    }
+}
+
+/// The start of a text; most are not longer than that.
+async fn text(files: &Files, path: &str, keys: &Keys) -> Result<Reply> {
+    let mut file = Contents::open(files, path, keys, PIECE)?;
+    let mut bytes = Zeroizing::new(buffer(TEXT)?);
+    let mut filled = 0;
+    while filled < TEXT {
+        match file.read(&mut bytes[filled..])? {
+            0 => break,
+            count => filled += count,
+        }
+        yield_now().await;
+    }
+    bytes.truncate(filled);
+    if filled == TEXT && file.read(&mut [0])? > 0 {
+        // Not in the middle of a letter.
+        if let Err(error) = core::str::from_utf8(&bytes)
+            && error.error_len().is_none()
+        {
+            let end = error.valid_up_to();
+            bytes.truncate(end);
+        }
+        let end = bytes.len().saturating_sub(4);
+        let end = core::str::from_utf8(&bytes).map_or(end, |text| text.floor_char_boundary(end));
+        bytes.truncate(end);
+        bytes.extend_from_slice("\n…".as_bytes());
+    }
+    Ok(crate::commands::plain(&bytes))
+}
+
+/// Parts of a photo, on their way to the screen. One without points is a
+/// black screen.
+pub static BANDS: Channel<CriticalSectionRawMutex, Band, 1> = Channel::new();
+
+/// The photos of a folder, by name.
+fn photos(files: &Files, folder: &str) -> Result<Vec<String>> {
+    let mut all = Vec::new();
+    for row in rows(files, folder)? {
+        let row = row?;
+        if !row.folder && !hidden(&row.name) && row.photo() && all.len() < MOST {
+            all.push(row.name);
+        }
+    }
+    all.sort_unstable_by_key(|name| name.to_lowercase());
+    Ok(all)
+}
+
+async fn photo(files: &Files, path: &str, step: i8, room: (i32, i32), keys: &Keys) -> Result<Reply> {
+    let (folder, name) = parted(path);
+    if step == 0 {
+        show(files, path, room, keys).await?;
+        return Ok(Reply::Photo(path.into()));
+    }
+    let all = photos(files, folder)?;
+    let here = all.iter().position(|other| other == name).unwrap_or(0) as isize;
+    let mut result = Err(Problem::NotPhoto);
+    for far in 1..=all.len() as isize {
+        let next = (here + far * isize::from(step)).rem_euclid(all.len() as isize);
+        let path = format!("/{}", joined(folder, &all[next as usize]));
+        result = show(files, &path, room, keys).await.map(|()| Reply::Photo(path));
+        // One that cannot be shown is not in the way of the others.
+        if !matches!(result, Err(Problem::NotPhoto | Problem::BadFile | Problem::NotUsable | Problem::OtherKey)) {
+            break;
+        }
+    }
+    result
+}
+
+async fn show(files: &Files, path: &str, room: (i32, i32), keys: &Keys) -> Result<()> {
+    let not = |error| match error {
+        Wrong::Unknown => Problem::NotPhoto,
+        Wrong::Damaged => Problem::BadFile,
+        Wrong::Memory => Problem::Memory,
+        Wrong::Source(problem) => problem,
+    };
+    let mut photo = Photo::open(Contents::open(files, path, keys, PIECE / 2)?, room).map_err(not)?;
+    BANDS.send(Band { at: rect(0, 0, room.0, room.1), points: Vec::new() }).await;
+    while let Some(band) = photo.band().map_err(not)? {
+        if !band.points.is_empty() {
+            BANDS.send(band).await;
+        }
+        pause().await?;
+    }
+    Ok(())
+}
+
+/// How far a lot of files is.
+struct Progress {
+    done: u64,
+    all: u64,
+}
+
+impl Progress {
+    fn add(&mut self, count: usize) {
+        self.done += count as u64;
+        copied(Some((self.done * 100 / self.all.max(1)).min(100) as u8));
+    }
+}
+
+/// Encrypts files as the app does. Of a folder that is all that is in it.
+async fn seal(files: &Files, paths: &[String], keys: &Keys) -> Result<()> {
+    let key = keys.first().ok_or(Problem::Other)?;
+    let mut work = Vec::new();
+    for path in paths {
+        for (place, folder, _) in tree(files, inside(path)).await? {
+            let path = joined(inside(path), &place);
+            let path = path.trim_end_matches('/');
+            if !folder && !hidden(parted(path).1) && !ends(path, ENCRYPTED) && !ends(path, BACKUP) {
+                work.push(String::from(path));
+            }
+        }
+        pause().await?;
+    }
+    if work.is_empty() {
+        return Err(Problem::NotUsable);
+    }
+    let mut rows = Vec::with_capacity(work.len());
+    for path in &work {
+        rows.push(look(files, path)?.ok_or(Problem::Other)?);
+    }
+    // It is written, and then read to see that it is good.
+    let all = rows.iter().map(|row| u64::from(row.bytes) * 2).sum();
+    let mut progress = Progress { done: 0, all };
+    for (path, row) in work.iter().zip(&rows) {
+        let (folder, name) = parted(path);
+        let target = free_name(files, folder, &format!("{name}{ENCRYPTED}"))?;
+        let result = seal_one(files, path, row, &target, key, keys, &mut progress).await;
+        if result.is_err() {
+            let _ = files.root_dir().remove(&target);
+        }
+        result?;
+        files.root_dir().remove(path).map_err(wrong)?;
+    }
+    Ok(())
+}
+
+async fn seal_one(
+    files: &Files,
+    path: &str,
+    row: &Row,
+    target: &str,
+    key: &[u8],
+    keys: &Keys,
+    progress: &mut Progress,
+) -> Result<()> {
+    let mut source = files.root_dir().open_file(path).map_err(wrong)?;
+    let mut target_file = Writer::new(files.root_dir().create_file(target).map_err(wrong)?)?;
+    let about = serde_json::json!({ "name": row.name, "size": row.bytes, "modified": unix(row.changed) });
+    let about = Zeroizing::new(serde_json::to_vec(&about).map_err(|_| Problem::Other)?);
+    let mut salt = [0; 32];
+    crate::entropy::random(&mut salt);
+    let mut sealed = SealFile::new(|bytes: &[u8]| target_file.write(bytes), key, &salt, about, row.bytes.into())?;
+    let mut piece = Zeroizing::new(buffer(PIECE)?);
+    while !sealed.done() {
+        let count = source.read(&mut piece).map_err(wrong)?;
+        if count == 0 {
+            return Err(Problem::BadFile);
+        }
+        sealed.write(&mut piece[..count])?;
+        progress.add(count);
+        pause().await?;
+    }
+    drop(sealed);
+    target_file.end()?;
+    drop(source);
+    let (mut file, _) = unlocked(files, target, keys, PIECE)?;
+    let mut size = 0;
+    loop {
+        let count = file.read(&mut piece).map_err(bad)?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        progress.add(count);
+        pause().await?;
+    }
+    if size == u64::from(row.bytes) { Ok(()) } else { Err(Problem::BadFile) }
+}
+
+/// Makes the readable file next to an encrypted one, which stays.
+async fn unseal(files: &Files, path: &str, keys: &Keys) -> Result<()> {
+    let (mut file, about) = unlocked(files, path, keys, PIECE)?;
+    let (folder, name) = parted(path);
+    // The name comes out of the file, so it can be anything.
+    let own = about["name"].as_str().unwrap_or_default().rsplit(['/', '\\']).next().unwrap_or_default();
+    let own: String = own.chars().filter(|sign| !sign.is_control() && !"<>:\"|?*".contains(*sign)).collect();
+    let own = own.trim_end_matches(['.', ' ']).trim_start();
+    let own = if own.is_empty() { &name[..name.len() - ENCRYPTED.len()] } else { own };
+    let target = free_name(files, folder, own)?;
+    let mut progress = Progress { done: 0, all: file.left() };
+    let result = async {
+        let mut out = Writer::new(files.root_dir().create_file(&target).map_err(wrong)?)?;
+        let mut piece = Zeroizing::new(buffer(PIECE)?);
+        loop {
+            let count = file.read(&mut piece).map_err(bad)?;
+            if count == 0 {
+                return out.end();
+            }
+            out.write(&piece[..count])?;
+            progress.add(count);
+            pause().await?;
+        }
+    };
+    let result = result.await;
+    if result.is_err() {
+        let _ = files.root_dir().remove(&target);
+    }
+    result
+}
+
 /// All of a small file.
 pub fn read(files: &Files, path: &str, most: u64) -> Result<Vec<u8>> {
     let mut file = files.root_dir().open_file(inside(path)).map_err(wrong)?;
@@ -597,13 +1085,14 @@ pub fn read(files: &Files, path: &str, most: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn work(files: &Files, job: Job) -> Result<Reply> {
+async fn work(files: &Files, job: Job, keys: &Keys) -> Result<Reply> {
     match job {
-        Job::Files { folder, first, count } => return list(files, &folder, first, count),
+        Job::Files { folder, find, order, first, count } if find.is_empty() => return list(files, &folder, order, first, count),
+        Job::Files { folder, find, order, .. } => return search(files, &folder, &find, order).await,
         Job::Carry { files: from, to, keep } => carry(files, &from, &to, keep).await?,
         Job::DeleteFiles(paths) => {
             for path in &paths {
-                delete(files, inside(path)).await?;
+                delete(files, inside(path), true).await?;
             }
         }
         Job::MakeFolder(path) => {
@@ -613,27 +1102,45 @@ async fn work(files: &Files, job: Job) -> Result<Reply> {
             files.root_dir().create_dir(inside(&path)).map_err(wrong)?;
         }
         Job::RenameFile { file, name } => rename(files, &file, &name)?,
-        Job::ReadFile(path) => return Ok(crate::commands::plain(&read(files, &path, TEXT)?)),
+        Job::ReadFile(path) => return text(files, &path, keys).await,
+        Job::Photo { file, step, room } => return photo(files, &file, step, room, keys).await,
+        Job::Seal(paths) => seal(files, &paths, keys).await?,
+        Job::Unseal(path) => unseal(files, &path, keys).await?,
         _ => return Err(Problem::Other),
     }
     Ok(Reply::Done)
 }
 
+/// Whether this needs the keys for files, and one is made when there is none.
+pub fn needs(job: &Job) -> Option<bool> {
+    match job {
+        Job::Seal(_) => Some(true),
+        Job::Unseal(_) | Job::Photo { .. } => Some(false),
+        Job::ReadFile(path) if ends(path, ENCRYPTED) => Some(false),
+        _ => None,
+    }
+}
+
 /// The jobs that need no vault.
-pub async fn job(job: Job) -> Reply {
+pub async fn job(job: Job, keys: Keys) -> Reply {
     let result = async {
         match job {
             Job::Format => return format_card().await.map(|()| Reply::Done),
             Job::Space => return space().await,
+            Job::HasCard => return if is_in().await { Ok(Reply::Done) } else { Err(Problem::NoCard) },
             _ => {}
         }
         let files = open().await?;
-        let reply = work(&files, job).await;
+        let reply = Box::pin(work(&files, job, &keys)).await;
         let closed = close(files);
         let reply = reply?;
         closed.map(|()| reply)
     };
-    result.await.unwrap_or_else(Reply::Failed)
+    match result.await {
+        Ok(reply) => reply,
+        Err(_) if in_a_hurry() => Reply::Stopped,
+        Err(problem) => Reply::Failed(problem),
+    }
 }
 
 /// How much is free. The FAT code can tell as well, but takes a minute for a
@@ -683,7 +1190,7 @@ async fn space() -> Result<Reply> {
             left -= count;
         }
         yield_now().await;
-        if crate::screen::in_a_hurry() {
+        if in_a_hurry() {
             return Ok(Reply::Stopped);
         }
     }
@@ -726,7 +1233,7 @@ async fn format_card() -> Result<()> {
         let count = (end - at).min(zeros.len() as u32);
         write(at, &zeros[..count as usize])?;
         at += count;
-        crate::screen::copied(Some((u64::from(at - FIRST) * 100 / u64::from(end - FIRST)) as u8));
+        copied(Some((u64::from(at - FIRST) * 100 / u64::from(end - FIRST)) as u8));
         yield_now().await;
     }
     drop(zeros);

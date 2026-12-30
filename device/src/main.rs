@@ -58,6 +58,8 @@ mod uart;
 #[cfg(feature = "chip-esp32")]
 mod card;
 #[cfg(feature = "chip-esp32")]
+mod files;
+#[cfg(feature = "chip-esp32")]
 mod desks;
 #[cfg(feature = "chip-esp32")]
 mod screen;

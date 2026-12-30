@@ -9,7 +9,7 @@ use crate::{
     keys::Typing,
     kit::*,
     pen::{CROSSES, Raw},
-    text::Text,
+    text::{Text, say},
     time,
     ui::{Goal, SHOWN, Ui},
 };
@@ -21,7 +21,7 @@ pub enum Page {
     /// The crosses that were touched, and where the finger is now.
     Cross(Vec<Raw>, Option<Raw>),
     /// The start, the lock, or what is in the vault.
-    Home,
+    Home(Place),
     Type(Typing<Goal>),
     List(List),
     Item(ItemPage),
@@ -30,70 +30,143 @@ pub enum Page {
     /// Whether to type a password or to have one made, and what it is for.
     New(For),
     Made(Made),
-    Menu(usize),
+    Menu(Place),
     Screen,
     Direction,
     Power,
-    Wireless,
-    /// What was found, and the first one on the screen.
-    Networks(Option<Vec<Network>>, usize),
-    Computers(Option<Vec<Computer>>, usize),
+    /// The names of the first network and the one for when that is not there.
+    Wireless(Option<(String, String)>, Place),
+    /// What was found, and whether it is for that second one.
+    Networks(Option<Vec<Network>>, Place, bool),
+    Computers(Option<Vec<Computer>>, Place),
+    Computer(Computer),
     PairCode(Secret),
     Time,
     About(Option<About>),
     Sure(Sure),
     Remotes(Remotes),
-    Remote(Remote),
+    /// With where a vault can be made.
+    Remote(Remote, Vec<Spot>),
     /// The listening tools: what is in the air around the board.
     Tools(Tools),
     NewVault(NewVault),
     Card(CardPage),
-    /// Something on the card, with the folder it is in.
-    File(String, File),
+    /// Something on the card.
+    File(File),
     /// The text of a file or a note, and its first line on the screen.
     Reading(String, Option<Secret>, usize),
+    Photo(PhotoPage),
     ToCard(Vec<(i64, Kind)>),
     /// What can be done on the page under this one.
     Actions(Actions),
+    /// Which logins the list under this one shows; the tags come from the
+    /// board.
+    Filter(Option<Vec<String>>, Place, Only),
+    /// The sorts of keys, for a new one with this name.
+    KeySorts(String, bool),
 }
 
-/// Where a list is that comes from the board in parts.
+/// Where a list is that comes from the board in parts: more rows than are on
+/// the screen, so that it moves along with a finger.
 #[derive(Default)]
 pub struct Place {
     pub top: usize,
     pub total: usize,
     pub ready: bool,
-    /// The rows are of another place in the list.
+    /// Other rows are needed, now or soon.
     pub stale: bool,
+    /// The rows that are here: the place of the first, and how many.
+    from: usize,
+    count: usize,
 }
 
+/// So many rows come at once.
+pub const PART: usize = 20;
+
 impl Place {
-    /// The rows are there; a list that became shorter goes back to its end.
-    pub fn found(&mut self, total: usize) {
-        (self.total, self.ready) = (total, true);
-        let last = total.saturating_sub(FIT);
-        if self.top > last {
-            (self.top, self.stale) = (last, true);
-        }
+    /// The first row to ask for: as many before what is on the screen as
+    /// behind it.
+    pub fn first(&self, fit: usize) -> usize {
+        self.top.min(self.total.saturating_sub(fit)).saturating_sub((PART - fit) / 2)
     }
 
-    fn scroll(&self) -> (bool, bool) {
-        scroll(self.top, self.total)
+    /// The rows are there; a list that became shorter goes back to its end.
+    pub fn found(&mut self, total: usize, first: usize, count: usize, fit: usize) {
+        (self.total, self.ready, self.from, self.count) = (total, true, first, count);
+        self.go(self.top, fit);
+    }
+
+    /// The same for a list that is here as a whole.
+    pub fn all(&mut self, total: usize, fit: usize) {
+        self.found(total, 0, total, fit);
+    }
+
+    /// A new one, at its start.
+    pub fn whole(total: usize) -> Self {
+        Self { total, ready: true, count: total, ..Self::default() }
+    }
+
+    pub fn go(&mut self, top: usize, fit: usize) {
+        const SOON: usize = 3;
+        self.top = top.min(self.total.saturating_sub(fit));
+        let end = self.from + self.count;
+        self.stale = self.from > 0 && self.top < self.from + SOON
+            || end < self.total && self.top + fit + SOON > end && self.count > 0;
+    }
+
+    /// The row at this place on the screen.
+    pub fn at<'t, T>(&self, rows: &'t [T], i: usize) -> Option<&'t T> {
+        rows.get((self.top + i).checked_sub(self.from)?)
+    }
+
+    fn shown<'t, T>(&self, rows: &'t [T], fit: usize) -> impl Iterator<Item = (usize, &'t T)> {
+        (0..fit).filter_map(move |i| Some((i, self.at(rows, i)?)))
+    }
+
+    /// How many rows are on the screen.
+    fn fits(&self, fit: usize) -> usize {
+        self.total.saturating_sub(self.top).min(fit)
+    }
+
+    fn scroll(&self, fit: usize) -> (bool, bool) {
+        (self.top > 0, self.top + fit < self.total)
     }
 }
 
 pub struct List {
     pub group: Group,
+    pub only: Only,
     pub find: String,
     pub place: Place,
     pub rows: Vec<Item>,
+    /// Ticks since the rows are here.
+    pub age: u32,
     /// While somebody chooses more items at once.
     pub chosen: Option<Vec<(i64, Kind)>>,
 }
 
 impl List {
     pub fn new(group: Group) -> Self {
-        Self { group, find: String::new(), place: Place::default(), rows: Vec::new(), chosen: None }
+        Self {
+            group,
+            only: Only::All,
+            find: String::new(),
+            place: Place::default(),
+            rows: Vec::new(),
+            age: 0,
+            chosen: None,
+        }
+    }
+
+    /// Shows other rows, from the first one.
+    pub fn again(&mut self) {
+        (self.place, self.rows) = (Place::default(), Vec::new());
+    }
+
+    /// One of the codes in it is not good any more.
+    pub fn old(&self) -> bool {
+        let left = self.rows.iter().filter_map(|item| item.code.as_ref()).map(|code| u32::from(code.1)).min();
+        left.is_some_and(|left| self.age >= left * crate::TICKS)
     }
 }
 
@@ -103,30 +176,79 @@ pub struct CardPage {
     pub folder: String,
     pub place: Place,
     pub rows: Vec<File>,
-    /// Names in this folder, while somebody chooses more of them at once.
+    /// Then the rows are also from the folders in this one.
+    pub find: String,
+    pub order: Order,
+    /// While somebody chooses more of them at once.
     pub chosen: Option<Vec<String>>,
     /// What will be copied to the folder that somebody opens now, or moved
     /// when the last is false.
     pub carry: Option<(Vec<String>, bool)>,
+    /// There is no card, or not one that the board can read.
+    pub wrong: Option<Problem>,
 }
 
 impl CardPage {
     pub fn new(folder: String) -> Self {
-        Self { folder, place: Place::default(), rows: Vec::new(), chosen: None, carry: None }
+        Self {
+            folder,
+            place: Place::default(),
+            rows: Vec::new(),
+            find: String::new(),
+            order: Order::Name,
+            chosen: None,
+            carry: None,
+            wrong: None,
+        }
     }
 
     pub fn open(&mut self, folder: String) {
-        *self = Self { carry: self.carry.take(), ..Self::new(folder) };
+        *self = Self { carry: self.carry.take(), order: self.order, ..Self::new(folder) };
     }
+}
+
+impl File {
+    pub fn path(&self) -> String {
+        format!("{}/{}", self.place, self.name)
+    }
+
+    /// The name without the end that an encrypted file has.
+    fn plain_name(&self) -> &str {
+        let end = self.name.len().saturating_sub(ENCRYPTED.len());
+        match self.name.get(end..) {
+            Some(last) if last.eq_ignore_ascii_case(ENCRYPTED) => &self.name[..end],
+            _ => &self.name,
+        }
+    }
+
+    pub fn encrypted(&self) -> bool {
+        self.plain_name().len() < self.name.len()
+    }
+
+    pub fn photo(&self) -> bool {
+        let name = self.plain_name().to_lowercase();
+        name.ends_with(".jpg") || name.ends_with(".jpeg")
+    }
+}
+
+/// A photo that fills the screen. The board puts it there itself, because
+/// there is no memory for all of it.
+pub struct PhotoPage {
+    pub file: String,
+    /// To the next one of the folder, or the one before.
+    pub step: i8,
+    /// The board was asked for it, and nothing was over it since.
+    pub asked: bool,
 }
 
 /// The vaults, machines or servers of the computers.
 pub struct Remotes {
     pub sort: Sort,
     pub rows: Option<Vec<Remote>>,
-    pub top: usize,
-    /// The computers that can make a vault.
-    pub able: Vec<String>,
+    pub place: Place,
+    pub find: String,
+    /// Where a vault can be made.
+    pub able: Vec<Spot>,
     /// There is a computer that tells about these.
     pub heard: bool,
 }
@@ -138,14 +260,14 @@ pub struct Tools {
     pub attacks: u32,
     /// False when wireless is on and the radio cannot listen.
     pub listening: bool,
-    pub top: usize,
+    pub place: Place,
 }
 
 /// A vault that a computer will make.
 pub struct NewVault {
     pub name: String,
-    pub computers: Vec<String>,
-    pub computer: usize,
+    pub spots: Vec<Spot>,
+    pub spot: usize,
     pub size: usize,
 }
 
@@ -154,6 +276,8 @@ pub const SIZES: [u32; 10] = [100, 500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_
 
 /// The files that the vault of a board can be read from.
 pub const SEALED: &str = ".espcrypt";
+/// What the app makes of a file that it encrypts.
+const ENCRYPTED: &str = ".ef32";
 
 pub struct ItemPage {
     pub item: Item,
@@ -163,11 +287,59 @@ pub struct ItemPage {
     pub age: u32,
     /// The first line of a long text.
     pub top: usize,
+    /// Of what is in a login.
+    pub place: Place,
+}
+
+/// What is on a row of a login, and what a touch on it does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Change(Part),
+    /// The password, or what somebody added in the app.
+    Secret,
+    Own(usize),
+    Code,
+    Notes,
+}
+
+impl Login {
+    /// What is in it, with its name and as it can be seen.
+    pub fn rows(&self, language: Language) -> Vec<(Field, &str, &str)> {
+        const DOTS: &str = "••••••••••";
+        let mut rows = Vec::with_capacity(8);
+        let mut add = |field, name, value| rows.push((field, say(language, name), value));
+        if !self.username.is_empty() {
+            add(Field::Change(Part::Username), Text::Username, self.username.as_str());
+        }
+        if !self.email.is_empty() {
+            add(Field::Change(Part::Email), Text::Email, &self.email);
+        }
+        if !self.password.is_empty() {
+            add(Field::Secret, Text::Password, DOTS);
+        }
+        if let Some((digits, ..)) = &self.code {
+            add(Field::Code, Text::Code, digits);
+        } else if self.needs_time {
+            add(Field::Code, Text::Code, say(language, Text::NoTime));
+        }
+        for (i, site) in self.sites.iter().enumerate() {
+            // Only the first one can be changed here.
+            add(if i == 0 { Field::Change(Part::Site) } else { Field::Code }, Text::Website, site);
+        }
+        if !self.tag.is_empty() {
+            add(Field::Change(Part::Tag), Text::Tag, &self.tag);
+        }
+        if !self.notes.is_empty() {
+            add(Field::Notes, Text::Notes, self.notes.lines().next().unwrap_or_default());
+        }
+        rows.extend(self.fields.iter().enumerate().map(|(i, (name, _))| (Field::Own(i), name.as_str(), DOTS)));
+        rows
+    }
 }
 
 impl ItemPage {
     pub fn new(item: Item) -> Self {
-        Self { item, open: None, age: 0, top: 0 }
+        Self { item, open: None, age: 0, top: 0, place: Place::default() }
     }
 
     /// The seconds that the code on this page is still good for.
@@ -257,6 +429,9 @@ pub enum Then {
     DeleteRemote(Remote),
     Unpair([u8; 8]),
     Radio(Radio, Option<(String, Secret)>),
+    /// The network for when the first one is not there.
+    Spare(Option<(String, Secret)>),
+    Seal(Vec<String>, usize),
     Backup,
     Format,
     Erase,
@@ -273,6 +448,7 @@ impl Then {
 pub struct Actions {
     pub title: String,
     pub rows: Vec<Text>,
+    pub place: Place,
     /// How much is free on the card, and of how much, once that is known.
     pub space: Option<(u32, u32)>,
 }
@@ -317,11 +493,51 @@ impl Page {
         match self {
             Page::Type(typing) => typing.secret,
             Page::Made(_) | Page::PairCode(_) | Page::Reading(..) | Page::Secret(_) => true,
+            Page::Photo(photo) => photo.file.to_lowercase().ends_with(ENCRYPTED),
             _ => false,
         }
     }
 
+    /// How many rows of its list are on the screen: one more when there is
+    /// nothing under it.
+    pub fn fit(&self, wide: bool) -> usize {
+        const ALONE: usize = 5;
+        let all = match self {
+            Page::Menu(place)
+            | Page::Computers(_, place)
+            | Page::Wireless(_, place)
+            | Page::Filter(_, place, _)
+            | Page::Actions(Actions { place, .. })
+            | Page::Item(ItemPage { place, .. }) => place.total,
+            Page::Tools(tools) => return tools.fit(wide),
+            Page::Home(_) => return fit(wide) + usize::from(!wide),
+            _ => usize::MAX,
+        };
+        if all <= ALONE { ALONE } else { fit(wide) }
+    }
+
+    /// Where the list of this page is.
+    pub fn place(&mut self) -> Option<&mut Place> {
+        match self {
+            // There is none on it while the vault is locked.
+            Page::Home(place) => Some(place).filter(|place| place.total > 0),
+            Page::List(List { place, .. })
+            | Page::Card(CardPage { place, .. })
+            | Page::Menu(place)
+            | Page::Wireless(_, place)
+            | Page::Networks(_, place, _)
+            | Page::Computers(_, place)
+            | Page::Filter(_, place, _)
+            | Page::Actions(Actions { place, .. })
+            | Page::Remotes(Remotes { place, .. })
+            | Page::Tools(Tools { place, .. }) => Some(place),
+            Page::Item(ItemPage { place, open: Some(Reply::Login(_)), .. }) => Some(place),
+            _ => None,
+        }
+    }
+
     pub fn view(&self, v: &mut View, ui: &Ui) {
+        let fit = self.fit(v.wide());
         match self {
             Page::Languages => {
                 v.head(v.say(Text::Language), None);
@@ -332,10 +548,10 @@ impl Page {
             }
             Page::Colours => colours(v, ui.take_part()),
             Page::Cross(seen, now) => cross(v, seen.len(), now.is_some()),
-            Page::Home => home(v, &ui.status),
+            Page::Home(place) => home(v, ui, place, fit),
             Page::Type(typing) => typing.view(v),
             Page::List(list) => list.view(v),
-            Page::Item(page) => page.view(v),
+            Page::Item(page) => page.view(v, fit),
             Page::Secret(shown) => shown.view(v),
             Page::New(_) => {
                 v.head(v.say(Text::Password), None);
@@ -345,7 +561,7 @@ impl Page {
                 }
             }
             Page::Made(made) => made.view(v),
-            Page::Menu(top) => menu_page(v, ui, *top),
+            Page::Menu(place) => menu_page(v, ui, place, fit),
             Page::Screen => screen(v, &ui.settings),
             Page::Direction => {
                 v.head(v.say(Text::Direction), None);
@@ -357,13 +573,11 @@ impl Page {
                 }
             }
             Page::Power => power(v, &ui.settings, ui.status.battery),
-            Page::Wireless => wireless(v, &ui.status),
-            Page::Networks(networks, top) => {
+            Page::Wireless(known, place) => wireless(v, &ui.status, known.as_ref(), place, fit),
+            Page::Networks(networks, place, _) => {
                 v.head(v.say(Text::Networks), None);
-                v.beside(TOOLS);
-                let found = networks.as_deref().unwrap_or_default();
-                v.list(HEAD, found.iter().skip(*top).take(FIT).count());
-                for (i, network) in found.iter().skip(*top).take(FIT).enumerate() {
+                v.list(HEAD, place.fits(fit));
+                for (i, network) in place.shown(networks.as_deref().unwrap_or_default(), fit) {
                     let detail = v.say(if network.open { Text::OpenNetwork } else { signal(network.bars) });
                     let row = Row { icon: Some(Icon::Wifi), title: &network.name, detail, next: true, ..Row::default() };
                     v.row(i, Act::Pick(i as u16), row);
@@ -374,27 +588,43 @@ impl Page {
                     _ => {}
                 }
                 let tools = [(Text::Find, Look::Plain), (Text::TypeName, Look::Plain)];
-                let tools = if networks.is_some() { &tools[..] } else { &tools[1..] };
-                v.tools(tools, scroll(*top, networks.as_ref().map_or(0, Vec::len)));
+                v.tools(if networks.is_some() { &tools[..] } else { &tools[1..] }, place.scroll(fit));
             }
-            Page::Computers(computers, top) => {
+            Page::Computers(computers, place) => {
                 v.head(v.say(Text::Computers), computers.is_some().then_some(Text::New));
-                let count = computers.as_ref().map_or(0, Vec::len);
-                if count > FIT {
-                    v.beside(TOOLS);
+                v.list(HEAD, place.fits(fit));
+                for (i, computer) in place.shown(computers.as_deref().unwrap_or_default(), fit) {
+                    let title = if computer.label.is_empty() { "?" } else { &computer.label };
+                    let detail = v.say(match computer.id {
+                        None => Text::OnCableNow,
+                        _ if computer.here => Text::ConnectedNow,
+                        _ => Text::AwayNow,
+                    });
+                    let row = Row { icon: Some(Icon::Machine), dim: !computer.here, title, detail, ..Row::default() };
+                    v.row(i, Act::Pick(i as u16), Row { next: true, ..row });
                 }
-                let known = computers.as_deref().unwrap_or_default();
-                v.list(HEAD, known.iter().skip(*top).take(FIT).count());
-                for (i, computer) in known.iter().skip(*top).take(FIT).enumerate() {
-                    let row = Row { icon: Some(Icon::Machine), title: &computer.label, next: true, ..Row::default() };
-                    v.row(i, Act::Pick(i as u16), row);
+                match computers {
+                    None => nothing(v, None, Text::Searching),
+                    Some(c) if c.is_empty() => nothing(v, Some(Icon::Machine), Text::NoComputers),
+                    _ => {}
                 }
-                if computers.is_none() {
-                    nothing(v, None, Text::Searching);
-                } else if known.is_empty() {
-                    nothing(v, Some(Icon::Machine), Text::NoComputers);
+                v.tools(&[], place.scroll(fit));
+            }
+            Page::Computer(computer) => {
+                v.head(&computer.label, None);
+                let text = if computer.here { Text::ConnectedNow } else { Text::AwayNow };
+                let mut y = stand(v, Icon::Machine, computer.here, text, "");
+                for (name, value) in [(Text::App, &computer.app), (Text::Extension, &computer.browsers)] {
+                    if !value.is_empty() {
+                        y = v.center(y, &SMALL, MUTE, &format!("{}: {value}", v.say(name)));
+                    }
                 }
-                v.tools(&[], scroll(*top, count));
+                if !computer.here {
+                    v.center(y, &SMALL, MUTE, v.say(Text::NeedsApp));
+                }
+                if computer.id.is_some() {
+                    v.button(low(v), Act::No, Look::Danger, Text::Remove);
+                }
             }
             Page::PairCode(code) => pair_code(v, code),
             Page::Time => clock(v, ui),
@@ -402,16 +632,23 @@ impl Page {
             Page::Sure(sure) => sure.view(v, ui),
             Page::Remotes(page) => page.view(v),
             Page::Tools(page) => page.view(v),
-            Page::Remote(remote) => remote_page(v, remote),
+            Page::Remote(remote, able) => remote_page(v, remote, able),
             Page::NewVault(new) => new.view(v),
             Page::Card(page) => page.view(v),
-            Page::File(_, file) => file_page(v, file),
+            Page::File(file) => file_page(v, file),
             Page::Reading(name, text, top) => {
                 v.head(name, None);
                 match text {
                     Some(text) => long(v, under_head(v), &BODY, text, *top, true),
                     None => nothing(v, None, Text::Searching),
                 }
+            }
+            Page::Photo(_) => {
+                v.fill(rect(0, 0, v.w, v.h), Tone::Own(Color(0)));
+                let side = v.w / 3;
+                v.touch(rect(0, 0, side, v.h), Act::Less(0));
+                v.touch(rect(side, 0, v.w - 2 * side, v.h), Act::Back);
+                v.touch(rect(v.w - side, 0, side, v.h), Act::More(0));
             }
             Page::ToCard(items) => {
                 v.head(v.say(Text::ToCard), None);
@@ -422,7 +659,32 @@ impl Page {
                 v.button(left, Act::Say(Text::Move), Look::Plain, Text::Move);
                 v.button(right, Act::Say(Text::Copy), Look::Main, Text::Copy);
             }
-            Page::Actions(page) => page.view(v),
+            Page::Actions(page) => page.view(v, fit),
+            Page::Filter(tags, place, only) => {
+                v.head(v.say(Text::Filter), None);
+                v.list(HEAD, place.fits(fit));
+                let tags = tags.as_deref().unwrap_or_default();
+                for i in 0..place.fits(fit) {
+                    let (title, chosen) = match place.top + i {
+                        0 => (v.say(Text::Everything), *only == Only::All),
+                        1 => (v.say(Text::Codes), *only == Only::Codes),
+                        n => {
+                            let tag = tags.get(n - 2).map(String::as_str).unwrap_or_default();
+                            (tag, matches!(only, Only::Tag(now) if now == tag))
+                        }
+                    };
+                    let detail = if place.top + i > 1 { v.say(Text::Tag) } else { "" };
+                    v.choice(i, title, detail, chosen);
+                }
+                v.tools(&[], place.scroll(fit));
+            }
+            Page::KeySorts(..) => {
+                v.head(v.say(Text::KeySort), None);
+                v.list(HEAD, KEY_SORTS.len());
+                for (i, (_, title)) in KEY_SORTS.iter().enumerate() {
+                    v.row(i, Act::Pick(i as u16), Row { icon: Some(Icon::Shield), title, next: true, ..Row::default() });
+                }
+            }
         }
     }
 }
@@ -444,36 +706,9 @@ fn size(mut count: u64, mut unit: usize) -> String {
     if tenth > 0 && count < 10 { format!("{count}.{tenth} {}", units[unit]) } else { format!("{count} {}", units[unit]) }
 }
 
-/// What belongs to these words.
-fn icon(text: Text) -> Icon {
-    match text {
-        Text::Logins | Text::ToLogins | Text::ChangePassword | Text::TypeText => Icon::Password,
-        Text::Codes | Text::Time | Text::SetTime => Icon::Clock,
-        Text::Passkeys => Icon::Key,
-        Text::Keys | Text::ChangePassphrase | Text::MakePassword => Icon::Shield,
-        Text::Static => Icon::Code,
-        Text::Vaults => Icon::Disk,
-        Text::Machines | Text::Screen | Text::Computers => Icon::Machine,
-        Text::Servers | Text::Inside => Icon::Server,
-        Text::Card | Text::NewFolder | Text::Move => Icon::Folder,
-        Text::Settings | Text::Direction | Text::SetUpPanel => Icon::Sliders,
-        Text::Lock | Text::IntoVault => Icon::Lock,
-        Text::LockAndPower | Text::TurnOff => Icon::Power,
-        Text::Wireless | Text::ChooseNetwork => Icon::Wifi,
-        Text::Language => Icon::List,
-        Text::Delete | Text::EraseAll | Text::Format => Icon::Trash,
-        Text::ToCard => Icon::Download,
-        Text::Backup => Icon::Sync,
-        Text::Copy => Icon::Copy,
-        Text::Look | Text::Colour => Icon::Eye,
-        Text::ChangeName | Text::ChangeUsername | Text::Rename | Text::RenameFolder => Icon::Edit,
-        _ => Icon::Info,
-    }
-}
-
 /// A row that says what a touch on it does.
 fn entry(v: &View, text: Text) -> Row<'static> {
-    let danger = matches!(text, Text::Delete | Text::EraseAll | Text::Format);
+    let danger = matches!(text, Text::Delete | Text::EraseAll | Text::Format | Text::Remove);
     Row { icon: Some(icon(text)), title: v.say(text), next: !danger, danger, ..Row::default() }
 }
 
@@ -488,14 +723,20 @@ fn about(v: &mut View, icon: Icon, name: &str, danger: bool) -> i32 {
 }
 
 impl Actions {
-    fn view(&self, v: &mut View) {
+    pub fn new(title: String, rows: Vec<Text>) -> Self {
+        let place = Place::whole(rows.len());
+        Self { title, rows, place, space: None }
+    }
+
+    fn view(&self, v: &mut View, fit: usize) {
         v.head(&self.title, None);
-        v.list(HEAD, self.rows.len());
-        for (i, text) in self.rows.iter().enumerate() {
+        v.list(HEAD, self.place.fits(fit));
+        for (i, text) in self.place.shown(&self.rows, fit) {
             v.row(i, Act::Say(*text), entry(v, *text));
         }
+        v.tools(&[], self.place.scroll(fit));
         if let Some((free, total)) = self.space {
-            let y = HEAD + self.rows.len() as i32 * v.row_high() + 16;
+            let y = HEAD + self.rows.len() as i32 * v.row_high() + if v.wide() { 8 } else { 16 };
             let used = 100 - (u64::from(free) * 100 / u64::from(total.max(1))).min(100) as u8;
             v.bar(rect(EDGE + 2, y, v.w - 2 * EDGE - 4, 6), used, ACCENT);
             let text = format!("{}: {} / {}", v.say(Text::Free), size(free.into(), 2), size(total.into(), 2));
@@ -504,17 +745,40 @@ impl Actions {
     }
 }
 
+/// What a computer is doing with it.
+fn work(sort: Sort, wish: Wish) -> Text {
+    match (wish, sort) {
+        (Wish::Open, Sort::Machine) => Text::Starting,
+        (Wish::Open, _) => Text::Opening,
+        (Wish::Close, Sort::Machine) => Text::Stopping,
+        (Wish::Close, _) => Text::Closing,
+        (Wish::Delete, _) => Text::Removing,
+        (Wish::Check, _) => Text::Checking,
+    }
+}
+
+/// What it is once that is done.
+pub fn worked(doing: &Doing) -> Option<Text> {
+    Some(match (doing.wish, doing.sort) {
+        (Wish::Open, Sort::Machine) => Text::On,
+        (Wish::Open, _) => Text::VaultOpen,
+        (Wish::Close, Sort::Machine) => Text::Stopped,
+        (Wish::Close, _) => Text::VaultClosed,
+        (Wish::Delete, _) => Text::Removed,
+        (Wish::Check, _) => return None,
+    })
+}
+
+/// Minutes and seconds.
+fn passed(time: u16) -> String {
+    format!("{}:{:02}", time / 60, time % 60)
+}
+
 /// How it is with a vault, a machine or a server, and whether that is good to
 /// see at once.
 fn state(remote: &Remote) -> (Text, bool) {
-    let machine = remote.sort == Sort::Machine;
     let text = match (remote.busy, remote.sort, remote.state) {
-        (Some(Wish::Open), ..) if machine => Text::Starting,
-        (Some(Wish::Open), ..) => Text::Opening,
-        (Some(Wish::Close), ..) if machine => Text::Stopping,
-        (Some(Wish::Close), ..) => Text::Closing,
-        (Some(Wish::Delete), ..) => Text::Removing,
-        (Some(Wish::Check), ..) => Text::Checking,
+        (Some(wish), sort, _) => work(sort, wish),
         (None, _, State::Unknown) => Text::Unknown,
         (None, Sort::Vault, State::On) => Text::VaultOpen,
         (None, Sort::Vault, State::Off) => Text::VaultClosed,
@@ -537,7 +801,11 @@ fn remote_icon(remote: &Remote) -> Icon {
 
 /// Where it is, on one line.
 fn whereabouts(remote: &Remote) -> String {
-    if remote.at.is_empty() { remote.computer.clone() } else { format!("{} · {}", remote.at, remote.computer) }
+    match (remote.at.is_empty(), remote.computer.is_empty()) {
+        (true, _) => remote.computer.clone(),
+        (_, true) => remote.at.clone(),
+        _ => format!("{} · {}", remote.at, remote.computer),
+    }
 }
 
 impl Remotes {
@@ -548,21 +816,34 @@ impl Remotes {
             Sort::Server => Text::Servers,
         };
         let make = self.sort == Sort::Vault && !self.able.is_empty();
-        v.head(v.say(title), make.then_some(Text::New));
-        let all = self.rows.as_deref().unwrap_or_default();
-        let open = self.sort == Sort::Vault && all.iter().any(|row| row.state == State::On);
-        let tools = [(Text::CloseThem, Look::Plain)];
-        let tools = if open { &tools[..] } else { &[] };
-        if open || all.len() > FIT {
-            v.beside(TOOLS);
+        if self.find.is_empty() {
+            v.head(v.say(title), make.then_some(Text::New));
+        } else {
+            v.head(&format!("“{}”", self.find), make.then_some(Text::New));
         }
-        v.list(HEAD, all.iter().skip(self.top).take(FIT).count());
-        for (i, remote) in all.iter().skip(self.top).take(FIT).enumerate() {
+        let all = self.rows.as_deref().unwrap_or_default();
+        let fit = v.fit();
+        let mut tools = Vec::with_capacity(3);
+        if self.sort == Sort::Vault {
+            tools.push((Text::Keyfiles, Look::Plain));
+            if all.iter().any(|row| row.state == State::On) {
+                tools.push((Text::CloseThem, Look::Plain));
+            }
+        }
+        if all.len() > fit || !self.find.is_empty() {
+            tools.push((Text::Find, Look::Plain));
+        }
+        v.list(HEAD, self.place.fits(fit));
+        for (i, remote) in self.place.shown(all, fit) {
             let (text, lit) = state(remote);
-            let value = v.say(text);
+            let value = match remote.busy {
+                Some(_) => format!("{} {}", v.say(text), passed(remote.time)),
+                None if remote.computer.is_empty() => String::new(),
+                None => v.say(text).into(),
+            };
             let detail = whereabouts(remote);
             let icon = Some(remote_icon(remote));
-            let row = Row { icon, dim: !lit, title: &remote.name, detail: &detail, value, lit, ..Row::default() };
+            let row = Row { icon, dim: !lit, title: &remote.name, detail: &detail, value: &value, lit, ..Row::default() };
             v.row(i, Act::Pick(i as u16), row);
         }
         let none = match self.sort {
@@ -574,13 +855,15 @@ impl Remotes {
             nothing(v, None, Text::Searching);
         } else if all.is_empty() {
             nothing(v, Some(none), match (self.heard, self.sort) {
+                _ if !self.find.is_empty() => Text::NotFound,
+                (_, Sort::Server) => Text::NoServers,
                 (true, _) => Text::NoneThere,
                 (false, Sort::Vault) => Text::NoRemotes,
                 (false, _) if self.able.is_empty() => Text::NoRemotes,
                 (false, _) => Text::OldApp,
             });
         }
-        v.tools(tools, scroll(self.top, all.len()));
+        v.tools(&tools, self.place.scroll(fit));
     }
 }
 
@@ -599,18 +882,17 @@ impl Tools {
             (Text::Mesh, if wifi { Look::Plain } else { Look::Main }),
         ];
         let all = self.devices.as_deref().unwrap_or_default();
-        v.beside(TOOLS);
+        let fit = self.fit(v.wide());
         let mut y = HEAD;
         if self.attacks > 0 {
-            let narrow = if v.wide() { TOOLS } else { 0 };
-            let at = rect(EDGE, y, v.w - 2 * EDGE - narrow, 30);
+            let at = rect(EDGE, y, v.w - 2 * EDGE, 30);
             v.round(at, 9, BAD_SOFT);
             let text = format!("{} ({})", v.say(Text::UnderAttack), self.attacks);
             v.line(at.smaller(8), &SMALL, BAD_INK, &text);
             y += 36;
         }
-        v.list(y, all.iter().skip(self.top).take(FIT).count());
-        for (i, d) in all.iter().skip(self.top).take(FIT).enumerate() {
+        v.list(y, self.place.fits(fit));
+        for (i, d) in self.place.shown(all, fit) {
             let icon = Some(if d.mesh { Icon::Chip } else if d.access { Icon::Wifi } else { Icon::Machine });
             let title = mac_tail(&d.mac);
             let detail = format!("{} {} · {}", v.say(Text::Channel), d.channel, d.packets);
@@ -624,43 +906,64 @@ impl Tools {
         } else if self.devices.is_none() || all.is_empty() {
             nothing(v, Some(Icon::Wifi), if self.devices.is_none() { Text::Listening } else { Text::NoDevices });
         }
-        v.tools(&tools, scroll(self.top, all.len()));
+        v.tools(&tools, self.place.scroll(fit));
+    }
+
+    /// The warning of an attack takes the place of a row.
+    pub fn fit(&self, wide: bool) -> usize {
+        fit(wide) - usize::from(self.attacks > 0)
     }
 }
 
-fn remote_page(v: &mut View, remote: &Remote) {
-    let delete = remote.sort == Sort::Vault && remote.busy.is_none() && remote.state == State::Off;
-    v.head(&remote.name, delete.then_some(Text::Delete));
+/// Something with its icon and how it is, in the middle of the page. Gives
+/// where the rest goes.
+fn stand(v: &mut View, icon: Icon, lit: bool, text: Text, about: &str) -> i32 {
+    let (top, side) = if v.wide() { (HEAD, 48) } else { (HEAD + 12, 72) };
+    let mark = rect((v.w - side) / 2, top, side, side);
+    v.round(mark, side / 4, if lit { SOFT } else { RAISED });
+    v.large_icon(mark, icon, if lit { ACCENT } else { MUTE });
+    let y = v.center(top + side + 6, &TITLE, if lit { ACCENT } else { INK }, v.say(text)) + 2;
+    if about.is_empty() { y } else { v.center(y, &BODY, MUTE, about) + 4 }
+}
+
+fn remote_page(v: &mut View, remote: &Remote, able: &[Spot]) {
+    let more = match remote.sort {
+        _ if remote.busy.is_some() || remote.id.is_empty() => None,
+        Sort::Vault if remote.state == State::Off => Some(Text::Delete),
+        // A vault on it.
+        Sort::Server if able.iter().any(|spot| spot.server == remote.id) => Some(Text::New),
+        _ => None,
+    };
+    v.head(&remote.name, more);
     let (text, lit) = state(remote);
-    // The icon with how it is under it, or next to it.
-    let (mark, x, mut y) = match v.wide() {
-        true => (rect(EDGE + 6, HEAD + 6, 72, 72), EDGE + 94, HEAD + 10),
-        false => (rect((v.w - 72) / 2, HEAD + 16, 72, 72), EDGE, HEAD + 96),
-    };
-    let wide = v.w - EDGE - x;
-    let write = |v: &mut View, y: i32, font: &'static Font, tone: Tone, text: &str| {
-        let left = if v.wide() { x } else { x + (wide - font.width(text)).max(0) / 2 };
-        v.line(rect(left, y, wide, font.line()), font, tone, text);
-        y + font.line()
-    };
-    v.round(mark, 18, if lit { SOFT } else { RAISED });
-    v.large_icon(mark, remote_icon(remote), if lit { ACCENT } else { MUTE });
-    y = write(v, y, &TITLE, if lit { ACCENT } else { INK }, v.say(text)) + 2;
-    y = write(v, y, &BODY, MUTE, &whereabouts(remote)) + 4;
+    let known = remote.computer.is_empty();
+    let y = stand(v, remote_icon(remote), lit, if known { Text::Offline } else { text }, &whereabouts(remote));
     if remote.busy.is_some() {
+        // It can take a while, and the computer knows best with what.
+        let y = v.center(y + 4, &LARGE, INK, &passed(remote.time));
+        v.center(y + 4, &SMALL, MUTE, if remote.note.is_empty() { v.say(Text::ComputerBusy) } else { &remote.note });
         return;
     }
     let low = low(v);
+    if known {
+        v.center(y, &SMALL, MUTE, v.say(Text::NeedsApp));
+        return;
+    }
     let room = (low.y - y) / SMALL.line();
-    for line in lines(&remote.why, &SMALL, wide).take(room.max(0) as usize) {
-        y = write(v, y, &SMALL, BAD_INK, line);
+    let mut y = y;
+    for line in lines(&remote.why, &SMALL, v.w - 2 * EDGE - 8).take(room.max(0) as usize) {
+        y = v.center(y, &SMALL, BAD_INK, line);
     }
     // One that could not be made is not there.
     if remote.id.is_empty() {
         return;
     }
     let text = match (remote.sort, remote.state) {
-        (Sort::Server, _) => Text::CheckIt,
+        (Sort::Server, _) => {
+            let (left, right) = halves(v);
+            v.button(left, Act::Say(Text::Vaults), Look::Plain, Text::Vaults);
+            return v.button(right, Act::Yes, Look::Main, Text::CheckIt);
+        }
         (Sort::Vault, State::On) => Text::CloseIt,
         (Sort::Vault, _) => Text::OpenIt,
         (Sort::Machine, State::On) => Text::StopIt,
@@ -669,19 +972,24 @@ fn remote_page(v: &mut View, remote: &Remote) {
     v.button(low, Act::Yes, Look::Main, text);
 }
 
+/// On a computer, or on a server through that computer.
+fn spot_name(spot: &Spot) -> String {
+    if spot.server.is_empty() { spot.computer.clone() } else { format!("{} · {}", spot.name, spot.computer) }
+}
+
 impl NewVault {
     fn view(&self, v: &mut View) {
         v.head(v.say(Text::NewVault), None);
         let y = about(v, Icon::Disk, &self.name, false);
         let [first, second] = two(v, y - 2);
         v.steps(first, 0, Text::Size, &size(SIZES[self.size].into(), 2));
-        let computer = &self.computers[self.computer];
+        let spot = spot_name(&self.spots[self.spot]);
         let y;
-        if self.computers.len() > 1 {
-            v.steps(second, 1, Text::Computer, computer);
+        if self.spots.len() > 1 {
+            v.steps(second, 1, Text::Place, &spot);
             y = second.1 + 66;
         } else {
-            v.pair(rect(second.0 + 2, second.1, second.2 - 2, 36), Text::Computer, computer, None);
+            v.pair(rect(second.0 + 2, second.1, second.2 - 2, 36), v.say(Text::Place), &spot, None);
             y = second.1 + if v.wide() { 66 } else { 44 };
         }
         v.block(EDGE + 2, y, v.w - 2 * EDGE - 4, &SMALL, MUTE, v.say(Text::MakeVaultRule));
@@ -691,6 +999,17 @@ impl NewVault {
 
 impl CardPage {
     fn view(&self, v: &mut View) {
+        if let Some(problem) = self.wrong {
+            v.head(v.say(Text::Card), None);
+            if problem == Problem::NoCard {
+                let y = nothing_yet(v, Some(Icon::Card), Text::NoCard);
+                v.center(y + 6, &SMALL, MUTE, v.say(Text::PutIn));
+            } else {
+                nothing(v, Some(Icon::Card), Text::OtherCard);
+                v.button(low(v), Act::Say(Text::Format), Look::Danger, Text::Format);
+            }
+            return;
+        }
         let name = self.folder.rsplit('/').next().unwrap_or_default();
         let more = self.place.ready.then_some(Text::More);
         match (&self.chosen, &self.carry) {
@@ -698,42 +1017,75 @@ impl CardPage {
             (None, Some((_, keep))) => {
                 v.head(v.say(if *keep { Text::Copy } else { Text::Move }), Some(Text::Cancel));
             }
+            (None, None) if !self.find.is_empty() => v.head(&format!("“{}”", self.find), None),
             (None, None) if name.is_empty() => v.head(v.say(Text::Card), more),
             (None, None) => v.head(name, more),
         }
-        v.beside(TOOLS);
-        v.list(HEAD, self.rows.len());
-        for (i, file) in self.rows.iter().enumerate() {
-            let value = if file.folder { String::new() } else { size(file.bytes.into(), 0) };
-            let mark = self.chosen.as_ref().map(|c| c.contains(&file.name));
-            let (icon, next) = (Some(if file.folder { Icon::Folder } else { Icon::File }), file.folder);
-            let row = Row { icon, dim: !file.folder, title: &file.name, value: &value, mark, next, ..Row::default() };
-            v.row(i, Act::Pick(i as u16), row);
+        let fit = v.fit();
+        v.list(HEAD, self.place.fits(fit));
+        for (i, file) in self.place.shown(&self.rows, fit) {
+            let value = match self.order {
+                // One that was found needs the room for its name and place.
+                _ if file.folder || !self.find.is_empty() => String::new(),
+                Order::New => day(file.changed),
+                _ => size(file.bytes.into(), 0),
+            };
+            let mark = self.chosen.as_ref().map(|c| c.contains(&file.path()));
+            let icon = match () {
+                () if file.folder => Icon::Folder,
+                () if file.encrypted() => Icon::Lock,
+                () if file.photo() => Icon::Eye,
+                () => Icon::File,
+            };
+            let detail = if file.place == self.folder { "" } else { &file.place };
+            let row = Row { icon: Some(icon), dim: !file.folder, title: &file.name, detail, value: &value, mark, ..Row::default() };
+            v.row(i, Act::Pick(i as u16), Row { next: file.folder, ..row });
         }
         if !self.place.ready {
             nothing(v, None, Text::Searching);
-        } else if self.rows.is_empty() {
-            nothing(v, Some(Icon::Folder), Text::FolderEmpty);
+        } else if self.place.total == 0 {
+            nothing(v, Some(Icon::Folder), if self.find.is_empty() { Text::FolderEmpty } else { Text::NotFound });
         }
-        let scroll = self.place.scroll();
+        let scroll = self.place.scroll(fit);
         if let Some(chosen) = &self.chosen {
             let tools = [(Text::Actions, Look::Main)];
             v.tools(if chosen.is_empty() { &[] } else { &tools }, scroll);
         } else if self.carry.is_some() {
             v.tools(&[(Text::Here, Look::Main)], scroll);
         } else {
-            v.tools(if self.rows.is_empty() { &[] } else { &[(Text::Select, Look::Plain)] }, scroll);
+            let tools = [(Text::Select, Look::Plain), (Text::Find, Look::Plain)];
+            let from = if self.place.ready { usize::from(self.place.total == 0) } else { 2 };
+            v.tools(&tools[from..], scroll);
         }
     }
 }
 
+/// The day that something on the card changed, or nothing when the board or
+/// camera did not know that.
+fn day(changed: u32) -> String {
+    let (year, month, day) = (1980 + (changed >> 25), changed >> 21 & 15, changed >> 16 & 31);
+    if year == 1980 { String::new() } else { format!("{day}-{month}-{year}") }
+}
+
 fn file_page(v: &mut View, file: &File) {
     v.head(&file.name, None);
-    v.line(rect(EDGE + 2, HEAD - 4, v.w - 2 * EDGE, 18), &SMALL, MUTE, &size(file.bytes.into(), 0));
+    let mut line = size(file.bytes.into(), 0);
+    let day = day(file.changed);
+    if !day.is_empty() {
+        let (hour, minute) = (file.changed >> 11 & 31, file.changed >> 5 & 63);
+        line = format!("{line}, {day} {hour}:{minute:02}");
+    }
+    v.line(rect(EDGE + 2, HEAD - 4, v.w - 2 * EDGE, 18), &SMALL, MUTE, &line);
     let sealed = file.name.ends_with(SEALED);
     let first = (!sealed).then_some((Text::Look, Look::Main));
-    let into = Some((Text::IntoVault, if sealed { Look::Main } else { Look::Plain }));
+    let into = match () {
+        () if sealed => Some((Text::IntoVault, Look::Main)),
+        () if file.encrypted() => None,
+        // An item of the vault holds no more than this.
+        () => (file.bytes <= 4096).then_some((Text::IntoVault, Look::Plain)),
+    };
     let rest = [
+        (!sealed).then_some((if file.encrypted() { Text::Unseal } else { Text::Seal }, Look::Plain)),
         Some((Text::Copy, Look::Plain)),
         Some((Text::Move, Look::Plain)),
         Some((Text::Rename, Look::Plain)),
@@ -778,21 +1130,24 @@ fn two(v: &View, y: i32) -> [(i32, i32, i32); 2] {
     }
 }
 
-/// Whether a list goes on above and below the screen.
-fn scroll(top: usize, count: usize) -> (bool, bool) {
-    (top > 0, top + FIT < count)
-}
-
 /// A page with nothing on it, or nothing yet.
 fn nothing(v: &mut View, icon: Option<Icon>, text: Text) {
+    if text == Text::Searching && v.soon {
+        return;
+    }
+    nothing_yet(v, icon, text);
+}
+
+/// The same, for something under it.
+fn nothing_yet(v: &mut View, icon: Option<Icon>, text: Text) -> i32 {
     let mut y = HEAD + if v.wide() { 6 } else { 40 };
     if let Some(icon) = icon {
-        let at = rect((v.right - 64) / 2, y, 64, 64);
+        let at = rect((v.w - 64) / 2, y, 64, 64);
         v.round(at, 16, SOFT);
         v.large_icon(at, icon, ACCENT);
         y += 76;
     }
-    v.center(y, &BODY, MUTE, v.say(text));
+    v.center(y, &BODY, MUTE, v.say(text))
 }
 
 /// A secret, broken wherever the line is full: every sign counts.
@@ -834,24 +1189,45 @@ fn cross(v: &mut View, done: usize, down: bool) {
     }
 }
 
-fn home(v: &mut View, status: &Status) {
+/// The first page of an open vault.
+pub const HOME: [Text; 10] = [
+    Text::Logins,
+    Text::Passkeys,
+    Text::Static,
+    Text::SshKeys,
+    Text::Keys,
+    Text::Vaults,
+    Text::Servers,
+    Text::Machines,
+    Text::Card,
+    Text::Settings,
+];
+
+fn home(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
+    let status = &ui.status;
     if status.lock == Lock::Open {
-        let tiles = [
-            Text::Logins,
-            Text::Codes,
-            Text::Passkeys,
-            Text::Static,
-            Text::Keys,
-            Text::Vaults,
-            Text::Machines,
-            Text::Servers,
-            Text::Card,
-            Text::Settings,
-            Text::Lock,
-        ];
-        return v.tiles(&tiles.map(|text| (text, icon(text))), status);
+        if let Some(doing) = status.doing.as_ref().filter(|doing| doing.end.is_none()) {
+            let time = passed(doing.time);
+            let room = v.w - 2 * EDGE - 96;
+            let wide = SMALL.width(&time);
+            let what = format!("{}: {}", doing.name, v.say(work(doing.sort, doing.wish)));
+            v.text(EDGE, (TOP - SMALL.line()) / 2, &SMALL, ACCENT, &time);
+            v.line(rect(EDGE + wide + 6, 0, room - wide - 6, TOP), &SMALL, INK, &what);
+        } else {
+            v.text(PAD, (TOP - BODY.line()) / 2, &BODY, INK, "espcrypt");
+            if let Some(unix) = status.time {
+                let (_, now) = time::show(unix, ui.settings.zone);
+                v.text(PAD + BODY.width("espcrypt") + 8, (TOP - SMALL.line()) / 2, &SMALL, MUTE, &now);
+            }
+        }
+        v.state(status, TOP);
+        v.list_at_top(place.fits(fit));
+        for (i, text) in place.shown(&HOME, fit) {
+            v.row(i, Act::Say(*text), Row { icon: Some(icon(*text)), title: v.say(*text), next: true, ..Row::default() });
+        }
+        return v.tools(&[(Text::Lock, Look::Main)], place.scroll(fit));
     }
-    v.state(status);
+    v.state(status, HEAD);
     let new = status.lock == Lock::New;
     let (logo, name) = if v.wide() { (14, 78) } else { (58, 130) };
     v.logo(logo);
@@ -860,6 +1236,10 @@ fn home(v: &mut View, status: &Status) {
     let (left, right) = halves(v);
     let main = rect(EDGE, left.y - GAP - 48, v.w - 2 * EDGE, 48);
     v.button(main, Act::Yes, Look::Main, if new { Text::Start } else { Text::Unlock });
+    // Without a battery the cable is what turns it off.
+    if status.battery.is_none() {
+        return v.button(low(v), Act::Say(Text::Settings), Look::Plain, Text::Settings);
+    }
     v.button(left, Act::Say(Text::Settings), Look::Plain, Text::Settings);
     v.button(right, Act::Say(Text::TurnOff), Look::Plain, Text::TurnOff);
 }
@@ -883,11 +1263,12 @@ fn item_icon(kind: Kind) -> Icon {
 
 pub fn title(group: Group) -> Text {
     match group {
-        Group::Logins => Text::Logins,
-        Group::Codes => Text::Codes,
+        Group::Logins => Text::Passwords,
         Group::Passkeys => Text::Passkeys,
-        Group::Keys => Text::Keys,
         Group::Static => Text::Static,
+        Group::Ssh => Text::SshKeys,
+        Group::Keys => Text::Keys,
+        Group::Files => Text::Keyfiles,
     }
 }
 
@@ -897,35 +1278,46 @@ impl List {
         let new = (self.group != Group::Passkeys).then_some(Text::New);
         match &self.chosen {
             Some(chosen) => v.head(&format!("{} {}", chosen.len(), v.say(Text::Chosen)), None),
-            None if self.find.is_empty() => v.head(v.say(title(self.group)), new),
-            None => v.head(&format!("“{}”", self.find), new),
+            None if !self.find.is_empty() => v.head(&format!("“{}”", self.find), new),
+            None => match &self.only {
+                Only::All => v.head(v.say(title(self.group)), new),
+                Only::Codes => v.head("2FA", new),
+                Only::Tag(tag) => v.head(tag, new),
+            },
         }
-        v.beside(TOOLS);
-        v.list(HEAD, self.rows.len());
-        for (i, item) in self.rows.iter().enumerate() {
+        let fit = v.fit();
+        v.list(HEAD, self.place.fits(fit));
+        for (i, item) in self.place.shown(&self.rows, fit) {
             let mark = self.chosen.as_ref().map(|c| c.contains(&(item.id, item.kind)));
-            let detail = if item.kind == Kind::File { v.say(Text::Keyfile) } else { &item.detail };
+            let value = item.code.as_ref().map(|code| code.0.as_str()).unwrap_or_default();
             let icon = Some(item_icon(item.kind));
-            v.row(i, Act::Pick(i as u16), Row { icon, title: &item.label, detail, mark, ..Row::default() });
+            v.row(i, Act::Pick(i as u16), Row { icon, title: &item.label, detail: &item.detail, value, lit: true, mark, ..Row::default() });
         }
-        if self.place.ready && self.rows.is_empty() {
+        if self.place.ready && self.place.total == 0 {
             nothing(v, Some(icon(title(self.group))), match self.group {
-                _ if !self.find.is_empty() => Text::NotFound,
+                _ if !self.find.is_empty() || self.only != Only::All => Text::NotFound,
                 Group::Passkeys => Text::NoPasskeys,
                 _ => Text::Nothing,
             });
         } else if !self.place.ready {
             nothing(v, None, Text::Searching);
         }
-        let scroll = self.place.scroll();
+        let scroll = self.place.scroll(fit);
         if let Some(chosen) = &self.chosen {
             let tools = [if list_only(self.group) { (Text::Delete, Look::Danger) } else { (Text::Actions, Look::Main) }];
             return v.tools(if chosen.is_empty() { &[] } else { &tools }, scroll);
         }
-        let tools = [(Text::Select, Look::Plain), (Text::Find, Look::Plain)];
-        let find = self.place.total > FIT || !self.find.is_empty();
-        let from = usize::from(self.rows.is_empty());
-        v.tools(&tools[from..if find { 2 } else { 1 }], scroll);
+        let mut tools = Vec::with_capacity(3);
+        if self.place.total > 0 {
+            tools.push((Text::Select, Look::Plain));
+        }
+        if self.place.total > fit || !self.find.is_empty() {
+            tools.push((Text::Find, Look::Plain));
+        }
+        if self.group == Group::Logins && (self.place.total > 0 || self.only != Only::All) {
+            tools.push((Text::Filter, if self.only == Only::All { Look::Plain } else { Look::Main }));
+        }
+        v.tools(&tools, scroll);
     }
 }
 
@@ -936,17 +1328,16 @@ fn code_bar(v: &mut View, at: Rect, left: u32, period: u8) {
 }
 
 impl ItemPage {
-    fn view(&self, v: &mut View) {
+    fn view(&self, v: &mut View, fit: usize) {
         v.head(&self.item.label, Some(Text::More));
         let wide = v.w - 2 * EDGE;
         let left = self.code_left().unwrap_or(0);
         let kind = item_icon(self.item.kind);
         match &self.open {
-            Some(Reply::Login(login)) => self.login(v, login, left),
+            Some(Reply::Login(login)) => self.login(v, login, left, fit),
             Some(Reply::Public(text)) => long(v, under_head(v), &MONO, text, self.top, false),
             Some(Reply::Code { digits, period, .. }) => {
                 let high = if v.wide() { 130 } else { 150 };
-                v.card(rect(EDGE, HEAD, wide, high));
                 v.middle(rect(EDGE, HEAD + high / 2 - 50, wide, 50), &DIGITS, INK, digits);
                 code_bar(v, rect(EDGE + 16, HEAD + high / 2 + 14, wide - 32, 6), left, *period);
                 v.center(HEAD + high / 2 + 32, &BODY, MUTE, &format!("{left} s"));
@@ -962,40 +1353,40 @@ impl ItemPage {
                 }
                 Kind::File => nothing(v, Some(kind), Text::KeyfileRule),
                 Kind::Passkey => {
-                    v.card(rect(EDGE, HEAD, wide, 93));
-                    v.pair(rect(EDGE + PAD, HEAD, wide - 2 * PAD, 46), Text::Website, &self.item.label, None);
-                    v.fill(rect(EDGE + 1, HEAD + 46, wide - 2, 1), LINE);
-                    v.pair(rect(EDGE + PAD, HEAD + 47, wide - 2 * PAD, 46), Text::Username, &self.item.detail, None);
+                    v.list(HEAD, 2);
+                    let (high, wide) = (v.row_high(), v.w - 2 * PAD);
+                    v.pair(rect(PAD, HEAD, wide, high), v.say(Text::Website), &self.item.label, None);
+                    v.pair(rect(PAD, HEAD + high, wide, high), v.say(Text::Username), &self.item.detail, None);
                 }
                 _ => nothing(v, None, Text::Searching),
             },
         }
     }
 
-    fn login(&self, v: &mut View, login: &Login, left: u32) {
-        let code = login.code.as_ref();
-        let first = login.notes.lines().next().unwrap_or_default();
-        let fields = [
-            (!login.username.is_empty()).then_some((Text::Username, login.username.as_str(), None)),
-            (!login.password.is_empty()).then_some((Text::Password, "••••••••••", Some((Act::Show, Icon::Eye)))),
-            code.map(|(digits, ..)| (Text::Code, digits.as_str(), None)),
-            (!login.site.is_empty()).then_some((Text::Website, login.site.as_str(), None)),
-            (!login.notes.is_empty()).then_some((Text::Notes, first, Some((Act::Say(Text::Notes), Icon::Eye)))),
-        ];
-        let (high, wide) = (v.row_high(), v.w - 2 * EDGE);
-        v.list(HEAD, fields.iter().flatten().count());
-        for (i, (name, value, act)) in fields.into_iter().flatten().enumerate() {
-            let at = rect(EDGE + PAD, HEAD + i as i32 * high, wide - 2 * PAD, high);
-            if i > 0 {
-                v.fill(rect(EDGE + 1, at.y, wide - 2, 1), LINE);
-            }
-            v.pair(at, name, value, act);
-            if let (Text::Code, Some((_, _, period))) = (name, code) {
+    fn login(&self, v: &mut View, login: &Login, left: u32, fit: usize) {
+        let rows = login.rows(v.language);
+        let high = v.row_high();
+        v.list(HEAD, self.place.fits(fit));
+        for (i, (field, name, value)) in self.place.shown(&rows, fit) {
+            let at = rect(PAD, HEAD + i as i32 * high, v.w - 2 * PAD, high);
+            let icon = match field {
+                Field::Change(_) => Some(Icon::Edit),
+                Field::Code => None,
+                _ => Some(Icon::Eye),
+            };
+            v.pair(at, name, value, icon.map(|icon| (Act::Pick(i as u16), icon)));
+            if let (Field::Code, Some((digits, _, period))) = (field, &login.code)
+                && *value == digits.as_str()
+            {
                 let seconds = format!("{left} s");
                 v.text(at.right() - SMALL.width(&seconds), at.y + high / 2 - 16, &SMALL, MUTE, &seconds);
                 code_bar(v, rect(at.right() - 60, at.y + high / 2 + 6, 60, 4), left, *period);
             }
         }
+        if rows.is_empty() {
+            nothing(v, Some(Icon::Password), Text::Nothing);
+        }
+        v.tools(&[], self.place.scroll(fit));
     }
 }
 
@@ -1066,15 +1457,15 @@ fn span(v: &View, seconds: u32) -> String {
     }
 }
 
-fn menu_page(v: &mut View, ui: &Ui, top: usize) {
+fn menu_page(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
     v.head(v.say(Text::Settings), None);
     let open = ui.status.lock == Lock::Open;
-    let count = menu(open).count();
-    if count > FIT {
-        v.beside(TOOLS);
-    }
-    v.list(HEAD, menu(open).skip(top).take(FIT).count());
-    for (i, text) in menu(open).skip(top).take(FIT).enumerate() {
+    v.list(HEAD, place.fits(fit));
+    for (i, mut text) in menu(open).skip(place.top).take(fit).enumerate() {
+        // Without a battery there is only the lock.
+        if text == Text::LockAndPower && ui.status.battery.is_none() {
+            text = Text::LockAfter;
+        }
         let value = match text {
             Text::Wireless => match ui.status.radio {
                 Radio::Off => v.say(Text::Off),
@@ -1083,13 +1474,14 @@ fn menu_page(v: &mut View, ui: &Ui, top: usize) {
             }
             .into(),
             Text::Inside => v.say(if ui.settings.ask_inside { Text::Asks } else { Text::AsksNot }).into(),
+            Text::LockAfter => span(v, u32::from(ui.settings.lock_after) * 60),
             Text::Language => LANGUAGES[ui.settings.language as usize].1.into(),
             Text::Time => ui.status.time.map(|unix| time::show(unix, ui.settings.zone).1).unwrap_or_default(),
             _ => String::new(),
         };
         v.row(i, Act::Say(text), Row { value: &value, next: text != Text::Inside && entry(v, text).next, ..entry(v, text) });
     }
-    v.tools(&[], scroll(top, count));
+    v.tools(&[], place.scroll(fit));
 }
 
 fn screen(v: &mut View, settings: &Settings) {
@@ -1111,40 +1503,48 @@ fn screen(v: &mut View, settings: &Settings) {
 }
 
 fn power(v: &mut View, settings: &Settings, battery: Option<Battery>) {
-    v.head(v.say(Text::LockAndPower), None);
     let (lock, off) = (span(v, u32::from(settings.lock_after) * 60), span(v, u32::from(settings.off_after) * 60));
     let [first, second] = two(v, HEAD - 6);
+    let Some(b) = battery else {
+        v.head(v.say(Text::LockAfter), None);
+        return v.steps((EDGE, HEAD, v.w - 2 * EDGE), 0, Text::LockAfter, &lock);
+    };
+    v.head(v.say(Text::LockAndPower), None);
     v.steps(first, 0, Text::LockAfter, &lock);
     v.steps(second, 1, Text::OffAfter, &off);
-    let mut y = second.1 + 68;
-    if let Some(b) = battery {
-        let mut state = format!("{}%   {}.{:02} V", b.percent, b.millivolts / 1000, b.millivolts % 1000 / 10);
-        if b.cable {
-            state = format!("{state}   {}", v.say(if b.percent == 100 { Text::Charged } else { Text::Charging }));
-        }
-        v.middle(rect(EDGE, y, v.w - 2 * EDGE, 20), &BODY, INK, &state);
-        y += 24;
+    let y = second.1 + 68;
+    let mut state = format!("{}%   {}.{:02} V", b.percent, b.millivolts / 1000, b.millivolts % 1000 / 10);
+    if b.cable {
+        state = format!("{state}   {}", v.say(if b.percent == 100 { Text::Charged } else { Text::Charging }));
     }
-    let rule = match battery {
-        None => Text::StaysOn,
-        Some(b) if b.cable => Text::OnCable,
-        _ => Text::OffRule,
-    };
-    v.center(y, &SMALL, MUTE, v.say(rule));
+    v.middle(rect(EDGE, y, v.w - 2 * EDGE, 20), &BODY, INK, &state);
+    v.center(y + 24, &SMALL, MUTE, v.say(if b.cable { Text::OnCable } else { Text::OffRule }));
     v.button(low(v), Act::Yes, Look::Plain, Text::TurnOff);
 }
 
-fn wireless(v: &mut View, status: &Status) {
+fn wireless(v: &mut View, status: &Status, known: Option<&(String, String)>, place: &Place, fit: usize) {
     v.head(v.say(Text::Wireless), None);
-    let ways = [(Radio::Off, v.say(Text::Off)), (Radio::Wifi, "Wi-Fi"), (Radio::Bluetooth, "Bluetooth")];
-    v.list(HEAD, 4);
-    for (i, (radio, title)) in ways.into_iter().enumerate() {
-        v.choice(i, title, "", status.radio == radio);
+    let radios = [(Radio::Off, v.say(Text::Off)), (Radio::Wifi, "Wi-Fi"), (Radio::Bluetooth, "Bluetooth")];
+    v.list(HEAD, place.fits(fit));
+    for i in 0..place.fits(fit) {
+        let which = place.top + i;
+        if let Some((radio, title)) = radios.get(which) {
+            v.choice(i, title, "", status.radio == *radio);
+            continue;
+        }
+        let (text, name) = match known {
+            Some((first, _)) if which == 3 => (Text::MainNetwork, first.as_str()),
+            Some((_, spare)) => (Text::SpareNetwork, spare.as_str()),
+            None => (if which == 3 { Text::MainNetwork } else { Text::SpareNetwork }, ""),
+        };
+        let value = if name.is_empty() && known.is_some() { v.say(Text::None) } else { name };
+        v.row(i, Act::Pick(i as u16), Row { title: v.say(text), value, next: true, ..Row::default() });
     }
-    let title = v.say(Text::ChooseNetwork);
-    v.row(3, Act::Say(Text::ChooseNetwork), Row { title, next: true, ..Row::default() });
-    let y = HEAD + 4 * v.row_high() + if v.wide() { 4 } else { 12 };
-    v.block(EDGE + 2, y, v.w - 2 * EDGE - 4, &SMALL, MUTE, v.say(Text::WirelessRule));
+    v.tools(&[], place.scroll(fit));
+    if !v.wide() {
+        let y = HEAD + place.fits(fit) as i32 * v.row_high() + 10;
+        v.center(y, &SMALL, MUTE, v.say(Text::WirelessRule));
+    }
 }
 
 fn signal(bars: u8) -> Text {
@@ -1176,25 +1576,30 @@ fn pair_code(v: &mut View, code: &str) {
 fn clock(v: &mut View, ui: &Ui) {
     v.head(v.say(Text::Time), None);
     // The zone is under the time, or next to it.
-    let (mut place, mut rule) = ((EDGE, HEAD + 84, v.w - 2 * EDGE), HEAD + 156);
-    if v.wide() {
-        v.beside(170);
-        (place, rule) = ((v.right, HEAD + 6, 170 - EDGE), HEAD + 86);
-    }
+    let ((left, wide), place, rule) = if v.wide() {
+        let half = (v.w - 2 * EDGE - 2 * GAP) / 2;
+        ((EDGE, half), (EDGE + half + 2 * GAP, HEAD + 6, half), HEAD + 90)
+    } else {
+        ((EDGE, v.w - 2 * EDGE), (EDGE, HEAD + 84, v.w - 2 * EDGE), HEAD + 156)
+    };
     match ui.status.time {
         Some(unix) => {
             let (date, clock) = time::show(unix, ui.settings.zone);
-            v.middle(rect(0, HEAD + 2, v.right, 48), &DIGITS, INK, &clock);
-            v.center(HEAD + 52, &BODY, MUTE, &date);
+            v.middle(rect(left, HEAD + 2, wide, 48), &DIGITS, INK, &clock);
+            v.middle(rect(left, HEAD + 52, wide, 20), &BODY, MUTE, &date);
         }
         None => {
-            v.center(HEAD + 24, &BODY, MUTE, v.say(Text::NoTime));
+            let mut y = HEAD + 14;
+            for line in lines(v.say(Text::NoTime), &BODY, wide) {
+                v.middle(rect(left, y, wide, BODY.line()), &BODY, MUTE, line);
+                y += BODY.line();
+            }
         }
     }
     let (sign, zone) = (if ui.settings.zone < 0 { '–' } else { '+' }, ui.settings.zone.unsigned_abs());
     let zone = format!("UTC{sign}{}:{:02}", zone / 4, zone % 4 * 15);
     v.steps(place, 0, Text::Zone, &zone);
-    v.block(EDGE + 2, rule, v.w - 2 * EDGE - 4, &SMALL, MUTE, v.say(Text::TimeRule));
+    v.center(rule, &SMALL, MUTE, v.say(Text::TimeRule));
     v.button(low(v), Act::Say(Text::SetTime), Look::Main, Text::SetTime);
 }
 
@@ -1214,15 +1619,14 @@ fn about_page(v: &mut View, about: Option<&About>) {
         (Text::Memory, format!("{} KB", kilobytes(about.memory))),
     ];
     let across = if v.wide() { 2 } else { 1 };
-    let wide = (v.w - 2 * EDGE - 2 * PAD - (across - 1) * GAP) / across;
+    let wide = (v.w - 2 * PAD - (across - 1) * GAP) / across;
     let lines = lines.into_iter().filter(|(_, value)| !value.is_empty());
     let high = if v.wide() { 44 } else { 38 };
-    let down = (lines.clone().count() as i32 + across - 1) / across;
-    v.card(rect(EDGE, HEAD - 2, v.w - 2 * EDGE, down * high + 2));
+    v.fill(rect(0, HEAD, v.w, 1), LINE);
     for (i, (name, value)) in lines.enumerate() {
         let i = i as i32;
-        let at = rect(EDGE + PAD + i % across * (wide + GAP), HEAD - 1 + i / across * high, wide, high);
-        v.pair(at, name, &value, None);
+        let at = rect(PAD + i % across * (wide + GAP), HEAD + 1 + i / across * high, wide, high);
+        v.pair(at, v.say(name), &value, None);
     }
 }
 
@@ -1236,16 +1640,20 @@ impl Sure {
             Then::DeleteRemote(_) => (Text::Delete, Text::DeleteVault, Text::HoldToDelete),
             Then::Unpair(_) => (Text::Remove, Text::UnpairRule, Text::Remove),
             Then::Radio(..) => (Text::Wireless, Text::RadioRule, Text::Change),
+            Then::Spare(Some(_)) => (Text::SpareNetwork, Text::SpareRule, Text::Keep),
+            Then::Spare(None) => (Text::SpareNetwork, Text::RadioRule, Text::Remove),
+            Then::Seal(..) => (Text::Seal, Text::SealRule, Text::Seal),
             Then::Backup => (Text::Backup, Text::BackupRule, Text::Make),
             Then::Format => (Text::Format, Text::FormatRule, Text::HoldToErase),
             Then::Erase => (Text::EraseAll, Text::EraseRule, Text::HoldToErase),
         };
         v.head(v.say(title), None);
-        let good = matches!(self.then, Then::Radio(..) | Then::Backup);
+        let good = matches!(self.then, Then::Radio(..) | Then::Spare(Some(_)) | Then::Backup | Then::Seal(..));
         let sign = match &self.then {
             Then::Radio(Radio::Bluetooth, _) => Icon::Bluetooth,
-            Then::Radio(..) => Icon::Wifi,
+            Then::Radio(..) | Then::Spare(_) => Icon::Wifi,
             Then::Backup => Icon::Sync,
+            Then::Seal(..) => Icon::Lock,
             Then::Unpair(_) => Icon::Machine,
             Then::DeleteRemote(_) => Icon::Disk,
             _ => Icon::Trash,
@@ -1377,13 +1785,13 @@ pub fn empty(v: &mut View) {
     v.center(y + 8, &BODY, TEXT, v.say(Text::BatteryEmptyMore));
 }
 
-/// What went wrong, over the bottom of the page.
-pub fn message(v: &mut View, text: Text) {
-    let text = v.say(text);
+/// What went wrong, or where something is now, over the bottom of the page.
+pub fn message(v: &mut View, text: &str, wrong: bool) {
     let wide = v.w - 2 * EDGE - 2 * PAD - 24;
     let high = lines(text, &BODY, wide).count() as i32 * BODY.line() + 20;
     let at = rect(EDGE, v.h - high - 6, v.w - 2 * EDGE, high);
     v.edged(at, 10, RAISED, RIM);
-    v.icon(rect(at.x + PAD, at.y, 16, high), Icon::Warning, BAD);
+    let (icon, tone) = if wrong { (Icon::Warning, BAD) } else { (Icon::Check, ACCENT) };
+    v.icon(rect(at.x + PAD, at.y, 16, high), icon, tone);
     v.block(at.x + PAD + 24, at.y + 10, wide, &BODY, INK, text);
 }

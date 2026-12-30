@@ -6,7 +6,7 @@
 use alloc::string::String;
 
 use crate::{
-    board::{Battery, Charge, Language, Radio, Status},
+    board::{Battery, Charge, Language, Lock, Radio, Status},
     canvas::*,
     font::*,
     text::{Text, say},
@@ -33,7 +33,6 @@ pub enum Act {
     Shift,
     Layer(Layer),
     Show,
-    Turn,
     Enter,
 }
 
@@ -90,6 +89,9 @@ pub enum Icon {
     Password,
     Disk,
     Server,
+    Search,
+    Card,
+    WifiOff,
     Logo = 0xE100,
 }
 
@@ -107,12 +109,14 @@ pub const GAP: i32 = 6;
 pub const PAD: i32 = 10;
 pub const HEAD: i32 = 42;
 pub const BUTTON: i32 = 44;
-/// So many rows of a list are on the screen, upright and sideways.
-pub const FIT: usize = 5;
-/// The room for `tools` next to a list.
-pub const TOOLS: i32 = 90;
-/// The square with an icon in it.
-const MARK: i32 = 34;
+/// The strip above the first page.
+pub const TOP: i32 = 28;
+
+/// So many rows of a list are on the screen.
+pub const fn fit(wide: bool) -> usize {
+    if wide { 4 } else { 5 }
+}
+
 
 /// What is on a row of a list.
 #[derive(Clone, Copy, Default)]
@@ -143,10 +147,11 @@ pub struct View<'a> {
     light: bool,
     pub w: i32,
     pub h: i32,
-    /// Where the page ends, when there are buttons next to it.
-    pub right: i32,
-    /// Where the rows of the list begin.
+    /// Where the rows of the list begin, and how high they are.
     first: i32,
+    high: i32,
+    /// Nobody waits long enough yet to say so.
+    pub soon: bool,
 }
 
 impl<'a> View<'a> {
@@ -162,7 +167,7 @@ impl<'a> View<'a> {
 
     /// To find what is under a finger.
     pub fn search(finger: (i32, i32), (w, h): (i32, i32), language: Language) -> Self {
-        Self { canvas: None, finger, found: None, pressed: None, language, light: false, w, h, right: w, first: HEAD }
+        Self { canvas: None, finger, found: None, pressed: None, language, light: false, w, h, first: HEAD, high: if w > h { 38 } else { 46 }, soon: false }
     }
 
     pub fn found(&self) -> Option<Act> {
@@ -174,16 +179,19 @@ impl<'a> View<'a> {
         self.w > self.h
     }
 
-    /// Leaves room for buttons next to the page, where there is none under it.
-    pub fn beside(&mut self, wide: i32) {
-        if self.wide() {
-            self.right = self.w - wide;
-        }
+    pub fn fit(&self) -> usize {
+        fit(self.wide())
     }
 
     /// How high the rows of a list are.
     pub fn row_high(&self) -> i32 {
-        if self.wide() { 38 } else { 46 }
+        self.high
+    }
+
+    /// The same as `list`, right under the state at the top of the first page.
+    pub fn list_at_top(&mut self, rows: usize) {
+        self.high = 41;
+        self.list(TOP, rows);
     }
 
     pub fn say(&self, text: Text) -> &'static str {
@@ -235,12 +243,6 @@ impl<'a> View<'a> {
         self.sign(at, &LARGE_ICONS, icon, tone);
     }
 
-    /// The square with an icon in it, as in the app.
-    pub fn mark(&mut self, at: Rect, icon: Icon, dim: bool) {
-        self.round(at, 8, if dim { RAISED } else { SOFT });
-        self.icon(at, icon, if dim { MUTE } else { ACCENT });
-    }
-
     pub fn logo(&mut self, y: i32) {
         // The line of its font is lower than the mark.
         if let Some(letter) = char::from_u32(Icon::Logo as u32) {
@@ -278,7 +280,7 @@ impl<'a> View<'a> {
 
     /// The same, every line in the middle.
     pub fn center(&mut self, y: i32, font: &'static Font, tone: Tone, text: &str) -> i32 {
-        let (left, w) = (EDGE + 4, self.right - 2 * EDGE - 8);
+        let (left, w) = (EDGE + 4, self.w - 2 * EDGE - 8);
         let mut y = y;
         for line in lines(text, font, w) {
             self.text(left + (w - font.width(line)) / 2, y, font, tone, line);
@@ -354,42 +356,6 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The first page: only icons, that fill the screen. The last place tells
-    /// how the board is.
-    pub fn tiles(&mut self, tiles: &[(Text, Icon); 11], status: &Status) {
-        const TILE: i32 = 80;
-        let across = self.w / TILE;
-        let place = |i: usize| rect(i as i32 % across * TILE, i as i32 / across * TILE, TILE, TILE);
-        for (i, (text, icon)) in tiles.iter().enumerate() {
-            let held = self.touch(place(i), Act::Say(*text));
-            let (under, ink) = match (*text == Text::Lock, held) {
-                (true, false) => (ACCENT, ON_ACCENT),
-                (true, true) => (ACCENT_HI, ON_ACCENT),
-                (false, false) => (SOFT, ACCENT),
-                (false, true) => (PRESSED, INK),
-            };
-            self.round(place(i).smaller(4), 16, under);
-            self.sign(place(i), &HUGE_ICONS, *icon, ink);
-        }
-        let place = place(tiles.len());
-        let held = self.touch(place, Act::Say(Text::LockAndPower));
-        self.edged(place.smaller(4), 16, if held { PRESSED } else { SURFACE }, LINE);
-        let radio = match status.radio {
-            Radio::Off => None,
-            Radio::Wifi => Some(Icon::Wifi),
-            Radio::Bluetooth => Some(Icon::Bluetooth),
-        };
-        let ink = if status.linked { ACCENT } else { FAINT };
-        match (status.battery, radio) {
-            (Some(battery), None) => self.battery(place.x + 17, place.y + 29, 2, battery),
-            (Some(battery), Some(icon)) => {
-                self.battery(place.x + 17, place.y + 12, 2, battery);
-                self.large_icon(rect(place.x, place.y + 38, TILE, 32), icon, ink);
-            }
-            (None, icon) => self.sign(place, &HUGE_ICONS, icon.unwrap_or(Icon::Power), if icon.is_some() { ink } else { MUTE }),
-        }
-    }
-
     /// A button that fills up while it is held down; `part` of 100.
     pub fn hold_button(&mut self, at: Rect, part: u8, text: Text) {
         self.touch(at, Act::Hold);
@@ -452,18 +418,21 @@ impl<'a> View<'a> {
         self.icon(rect(6, 0, 24, HEAD), Icon::Back, if down { ACCENT } else { TEXT });
         let w = end - 36;
         let font = [&TITLE, &BODY].into_iter().find(|font| font.width(title) <= w).unwrap_or(&SMALL);
-        self.line(rect(36, 0, w, HEAD), font, INK, title);
+        // In the middle of the screen, or as near to that as there is room.
+        let wide = font.width(title).min(w);
+        let x = ((self.w - wide) / 2).clamp(36, 36 + w - wide);
+        self.line(rect(x, 0, wide, HEAD), font, INK, title);
     }
 
-    /// 23 wide and 11 high, or `times` that.
-    fn battery(&mut self, x: i32, y: i32, times: i32, battery: Battery) {
-        let part = |x1: i32, y1: i32, w: i32, h: i32| rect(x + x1 * times, y + y1 * times, w * times, h * times);
+    /// 23 wide and 11 high.
+    fn battery(&mut self, x: i32, y: i32, battery: Battery) {
+        let part = |x1: i32, y1: i32, w: i32, h: i32| rect(x + x1, y + y1, w, h);
         let tone = if battery.cable || battery.charge == Charge::Fine { TEXT } else { BAD_INK };
-        self.round(part(0, 0, 21, 11), 3 * times, tone);
+        self.round(part(0, 0, 21, 11), 3, tone);
         self.fill(part(21, 3, 2, 5), tone);
         self.fill(part(2, 2, 17, 7), BG);
-        let wide = (i32::from(battery.percent.min(100)) * 15 * times + 99) / 100;
-        self.fill(Rect { w: wide, ..part(3, 3, 0, 5) }, if battery.cable { ACCENT } else { tone });
+        let wide = (i32::from(battery.percent.min(100)) * 15 + 99) / 100;
+        self.fill(part(3, 3, wide, 5), if battery.cable { ACCENT } else { tone });
         if battery.cable {
             // A flash of lightning, with an edge around it.
             const FLASH: [(i32, i32); 11] =
@@ -477,64 +446,62 @@ impl<'a> View<'a> {
     }
 
     /// Wireless and the battery, at the end of the top.
-    pub fn state(&mut self, status: &Status) {
+    pub fn state(&mut self, status: &Status, high: i32) {
         let mut x = self.w - EDGE;
         if let Some(battery) = status.battery {
             let mut text = String::new();
             let _ = core::fmt::write(&mut text, format_args!("{}%", battery.percent));
             x -= SMALL.width(&text);
-            self.text(x, (HEAD - SMALL.line()) / 2, &SMALL, MUTE, &text);
+            self.text(x, (high - SMALL.line()) / 2, &SMALL, TEXT, &text);
             x -= 28;
-            self.battery(x, HEAD / 2 - 5, 1, battery);
+            self.battery(x, high / 2 - 5, battery);
             x -= 6;
         }
-        let icon = match status.radio {
-            Radio::Off => return,
-            Radio::Wifi => Icon::Wifi,
-            Radio::Bluetooth => Icon::Bluetooth,
+        let (icon, tone) = match status.radio {
+            Radio::Off => (Icon::WifiOff, FAINT),
+            Radio::Bluetooth => (Icon::Bluetooth, if status.linked { ACCENT } else { MUTE }),
+            Radio::Wifi => (if status.linked { Icon::Wifi } else { Icon::WifiOff }, if status.linked { ACCENT } else { MUTE }),
         };
-        self.icon(rect(x - 20, 0, 20, HEAD), icon, if status.linked { ACCENT } else { MUTE });
+        let at = rect(x - 20, 0, 20, high);
+        self.icon(at, icon, tone);
+        if status.lock == Lock::Open {
+            self.touch(rect(at.x - 12, 0, 40, high), Act::Say(Text::Wireless));
+        }
     }
 
-    /// The card for a number of rows; `row` counts from its top.
+    /// The place for a number of rows; `row` counts from its top. They go from
+    /// one side of the screen to the other, with only a line between them.
     pub fn list(&mut self, y: i32, rows: usize) {
         self.first = y;
         if rows > 0 {
-            self.card(rect(EDGE, y, self.right - 2 * EDGE, rows as i32 * self.row_high() + 1));
+            for i in 0..=rows as i32 {
+                self.fill(rect(0, y + i * self.row_high(), self.w, 1), LINE);
+            }
         }
     }
 
     /// One of a list of things to choose from.
     pub fn row(&mut self, i: usize, act: Act, row: Row) {
         let high = self.row_high();
-        let at = rect(EDGE, self.first + i as i32 * high, self.right - 2 * EDGE, high);
-        if i > 0 {
-            self.fill(rect(at.x + 1, at.y, at.w - 2, 1), LINE);
-        }
+        let at = rect(0, self.first + i as i32 * high, self.w, high);
         if self.touch(at, act) {
-            self.round(rect(at.x + 2, at.y + 2, at.w - 4, high - 3), 8, RAISED);
+            self.fill(rect(0, at.y + 1, at.w, high - 1), RAISED);
         }
         let mut left = at.x + PAD;
         let mut end = at.right() - PAD;
         if let Some(on) = row.mark {
-            let tick = rect(left + (MARK - 24) / 2, at.y + (high - 24) / 2, 24, 24);
+            let tick = rect(left - 2, at.y + (high - 24) / 2, 24, 24);
             if on {
                 self.round(tick, 6, ACCENT);
                 self.icon(tick, Icon::Check, ON_ACCENT);
             } else {
                 self.edged(tick, 6, FIELD, FAINT);
             }
-            left += MARK + PAD;
+            left += 20 + PAD;
         } else if let Some(icon) = row.icon {
-            let side = MARK.min(high - 6);
-            let place = rect(left, at.y + (high - side) / 2, side, side);
-            if row.danger {
-                self.round(place, 8, BAD_SOFT);
-                self.icon(place, icon, BAD_INK);
-            } else {
-                self.mark(place, icon, row.dim);
-            }
-            left += MARK + PAD;
+            let tone = if row.danger { BAD_INK } else if row.dim { MUTE } else { ACCENT };
+            self.icon(rect(left, at.y, 20, high), icon, tone);
+            left += 20 + PAD;
         }
         if row.next {
             self.icon(rect(end - 14, at.y, 20, high), Icon::Chevron, FAINT);
@@ -565,7 +532,7 @@ impl<'a> View<'a> {
         self.row(i, Act::Pick(i as u16), Row { title, detail, ..Row::default() });
         if chosen {
             let high = self.row_high();
-            let at = rect(self.right - EDGE - PAD - 20, self.first + i as i32 * high, 20, high);
+            let at = rect(self.w - PAD - 20, self.first + i as i32 * high, 20, high);
             self.icon(at, Icon::Check, ACCENT);
         }
     }
@@ -584,12 +551,13 @@ impl<'a> View<'a> {
             let ink = self.plate(at, Look::Plain, down);
             self.middle(at, &TITLE, ink, sign);
         }
-        self.middle(rect(left + button + 2, y, w - 2 * button - 4, 40), &BODY, INK, value);
+        let at = rect(left + button + 2, y, w - 2 * button - 4, 40);
+        if BODY.width(value) <= at.w { self.middle(at, &BODY, INK, value) } else { self.words(at, INK, value) }
     }
 
     /// What something is called, and what it is; `icon` does something with
     /// it.
-    pub fn pair(&mut self, at: Rect, name: Text, value: &str, icon: Option<(Act, Icon)>) {
+    pub fn pair(&mut self, at: Rect, name: &str, value: &str, icon: Option<(Act, Icon)>) {
         let mut w = at.w;
         if let Some((act, icon)) = icon {
             let place = rect(at.right() - 30, at.y, 30, at.h);
@@ -598,53 +566,99 @@ impl<'a> View<'a> {
             w -= 34;
         }
         let top = at.y + (at.h - 36) / 2;
-        self.line(rect(at.x, top, w, 16), &SMALL, MUTE, self.say(name));
+        self.line(rect(at.x, top, w, 16), &SMALL, MUTE, name);
         let font = if BODY.width(value) <= w { &BODY } else { &SMALL };
         self.line(rect(at.x, top + 16, w, 20), font, INK, value);
     }
 
-    /// The buttons under a list, or next to it; the arrows are there when it
-    /// goes on above or below the screen.
+    /// The buttons under a list; the arrows are there when it goes on above or
+    /// below the screen. Words without enough room are only an icon.
     pub fn tools(&mut self, words: &[(Text, Look)], scroll: (bool, bool)) {
-        let arrows = scroll.0 || scroll.1;
-        let count = words.len() as i32;
-        let up_down = [(scroll.0, Act::Up, Icon::Up), (scroll.1, Act::Down, Icon::Down)];
-        if self.wide() {
-            let left = self.w - TOOLS + 2;
-            let wide = self.w - EDGE - left;
-            for (i, (text, look)) in words.iter().enumerate() {
-                let at = rect(left, HEAD + i as i32 * (BUTTON + GAP), wide, BUTTON);
-                self.button(at, Act::Say(*text), *look, *text);
-            }
-            for (i, (there, act, icon)) in up_down.into_iter().enumerate() {
-                if there {
-                    let half = (wide - GAP) / 2;
-                    let at = rect(left + i as i32 * (half + GAP), self.h - 40 - 7, half, 40);
-                    self.icon_button(at, act, icon, Look::Plain);
-                }
-            }
-            return;
-        }
         let y = self.h - 43;
         let mut room = self.w - 2 * EDGE;
-        if arrows {
-            for (i, (there, act, icon)) in up_down.into_iter().enumerate() {
+        let count = words.len() as i32;
+        if scroll.0 || scroll.1 {
+            // Without other buttons they take all of it.
+            let half = if count > 0 { 39 } else { (room - GAP) / 2 };
+            let left = self.w - EDGE - 2 * half - GAP;
+            for (i, (there, act, icon)) in
+                [(scroll.0, Act::Up, Icon::Up), (scroll.1, Act::Down, Icon::Down)].into_iter().enumerate()
+            {
+                let at = rect(left + i as i32 * (half + GAP), y, half, 38);
                 if there {
-                    self.icon_button(rect(self.w - EDGE - 82 + i as i32 * 43, y, 39, 38), act, icon, Look::Plain);
+                    self.icon_button(at, act, icon, Look::Plain);
+                } else {
+                    self.edged(at, 8, SURFACE, LINE);
+                    self.icon(at, icon, FAINT);
                 }
             }
-            room -= 82 + GAP;
+            room = left - GAP - EDGE;
         }
         if count > 0 {
-            let wide = (room - (count - 1) * GAP) / count;
-            for (i, (text, look)) in words.iter().enumerate() {
-                self.button(rect(EDGE + i as i32 * (wide + GAP), y, wide, 38), Act::Say(*text), *look, *text);
+            // A longer word gets more of it than a short one.
+            let language = self.language;
+            let need = |text: Text| SMALL.width(say(language, text)) + 12;
+            let left = room - (count - 1) * GAP - words.iter().map(|(text, _)| need(*text)).sum::<i32>();
+            let fits = left >= 0;
+            let mut x = EDGE;
+            for (text, look) in words {
+                let wide = if fits { need(*text) + left / count } else { (room - (count - 1) * GAP) / count };
+                let at = rect(x, y, wide, 38);
+                x += wide + GAP;
+                if fits {
+                    self.button(at, Act::Say(*text), *look, *text);
+                } else {
+                    self.icon_button(at, Act::Say(*text), icon(*text), *look);
+                }
             }
         }
     }
 }
 
-/// Breaks text between words, or inside a word that is longer than a line.
+/// What belongs to these words.
+pub fn icon(text: Text) -> Icon {
+    match text {
+        Text::Logins | Text::Passwords | Text::ToLogins | Text::Password | Text::TypeText => Icon::Password,
+        Text::Codes | Text::Time | Text::SetTime | Text::ByDate => Icon::Clock,
+        Text::Passkeys => Icon::Key,
+        Text::Keys | Text::ChangePassphrase | Text::MakePassword | Text::LockAfter => Icon::Shield,
+        Text::SshKeys => Icon::Terminal,
+        Text::Static => Icon::Code,
+        Text::Vaults | Text::BySize => Icon::Disk,
+        Text::Keyfiles => Icon::File,
+        Text::Machines | Text::Screen | Text::Computers => Icon::Machine,
+        Text::Servers | Text::Inside => Icon::Server,
+        Text::Card => Icon::Card,
+        Text::NewFolder | Text::Move => Icon::Folder,
+        Text::Settings | Text::Direction | Text::SetUpPanel | Text::Filter => Icon::Sliders,
+        Text::Lock | Text::IntoVault | Text::Seal | Text::CloseThem => Icon::Lock,
+        Text::Unseal => Icon::Unlock,
+        Text::LockAndPower | Text::TurnOff => Icon::Power,
+        Text::Wireless | Text::ChooseNetwork | Text::Tools => Icon::Wifi,
+        Text::Language | Text::Sort | Text::ByName | Text::Everything => Icon::List,
+        Text::Delete | Text::EraseAll | Text::Format | Text::Remove => Icon::Trash,
+        Text::ToCard => Icon::Download,
+        Text::Backup => Icon::Sync,
+        Text::Copy => Icon::Copy,
+        Text::Look | Text::Colour => Icon::Eye,
+        Text::Find => Icon::Search,
+        Text::Select => Icon::Check,
+        Text::Actions => Icon::More,
+        Text::ChangeName
+        | Text::Name
+        | Text::Username
+        | Text::Email
+        | Text::Website
+        | Text::CodeSecret
+        | Text::Tag
+        | Text::Notes
+        | Text::Rename
+        | Text::RenameFolder => Icon::Edit,
+        _ => Icon::Info,
+    }
+}
+
+/// Breaks text between words, after a hyphen, or inside a word that is longer than a line.
 pub fn lines<'t>(text: &'t str, font: &'static Font, wide: i32) -> impl Iterator<Item = &'t str> {
     let mut rest = Some(text);
     core::iter::from_fn(move || {
@@ -662,8 +676,8 @@ pub fn lines<'t>(text: &'t str, font: &'static Font, wide: i32) -> impl Iterator
                 rest = Some(text[end..].trim_start_matches(' '));
                 return Some(&text[..end]);
             }
-            if letter == ' ' && at > 0 {
-                space = Some(at);
+            if at > 0 && matches!(letter, ' ' | '-') {
+                space = Some(at + usize::from(letter == '-'));
             }
         }
         rest = None;

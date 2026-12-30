@@ -415,7 +415,37 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             .ok()
             .flatten()
             .unwrap_or_default();
-        Some(crate::RadioMode::Wifi(crate::wifi::Settings { ssid, password, name, device_id }))
+        let network = crate::wifi::Network { ssid, password };
+        let spare = self.spare_network();
+        Some(crate::RadioMode::Wifi(crate::wifi::Settings { network, spare, name, device_id }))
+    }
+
+    /// The network for when the first one is not there.
+    fn spare_network(&mut self) -> Option<crate::wifi::Network> {
+        let store = self.store.as_mut()?;
+        let mut read = |name| {
+            let found = store.read_string(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str(name));
+            found.ok().flatten().unwrap_or_default()
+        };
+        let ssid = Some(read("ssid2")).filter(|ssid| !ssid.is_empty())?;
+        Some(crate::wifi::Network { ssid, password: read("wpass2") })
+    }
+
+    /// Saves another one, or none. It is there for the radio at once.
+    fn set_spare(&mut self, spare: Option<crate::wifi::Network>) -> Result<(), &'static str> {
+        if spare.as_ref().is_some_and(|spare| spare.ssid.len() > 32 || spare.password.len() > 64) {
+            return Err("Wi-Fi name or password is too long");
+        }
+        let store = self.store.as_mut().ok_or("storage is not ready")?;
+        let (ssid, password) = spare.as_ref().map_or(("", ""), |spare| (spare.ssid.as_str(), spare.password.as_str()));
+        // First without a name, so that a password is never with another one.
+        for (name, text) in [("ssid2", ""), ("wpass2", password), ("ssid2", ssid)] {
+            store
+                .write_string(&crate::storage::RADIO_NAMESPACE, &esp_nvs::Key::from_str(name), text)
+                .map_err(|_| "could not save the radio settings")?;
+        }
+        crate::wifi::set_spare(spare);
+        Ok(())
     }
 
     /// Wi-Fi, Bluetooth, off and round again, for a press on BOOT while the
@@ -431,10 +461,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return;
         }
         let now = match self.radio_mode() {
-            Some(crate::RadioMode::Wifi(mut settings)) => {
-                settings.password.zeroize();
-                crate::led::RADIO_WIFI
-            }
+            Some(crate::RadioMode::Wifi(_)) => crate::led::RADIO_WIFI,
             Some(crate::RadioMode::Bluetooth { .. }) => crate::led::RADIO_BLUETOOTH,
             None => crate::led::RADIO_OFF,
         };
@@ -2304,11 +2331,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             name
         };
         let safe_mode = self.wifi_safe_mode();
+        let spare = self.spare_network().map(|spare| spare.ssid.clone()).unwrap_or_default();
         serde_json::json!({
             "supported": true,
             "name": name,
             "features": { "wifiMirror": flags & RADIO_WIFI_MIRROR != 0, "ble": flags & RADIO_BLE != 0 },
             "ssid": ssid,
+            // For when that network is not there.
+            "spare": spare,
+            "onSpare": crate::wifi::on_spare(),
             "wifiConnected": crate::wifi::connected(),
             "wifiActive": crate::wifi::active(),
             "rssi": if crate::ble::active() { crate::ble::signal() } else { crate::wifi::signal() },
@@ -2387,14 +2418,25 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 Value::Null,
             );
         }
-        let Some(store) = self.store.as_mut() else {
-            wipe_value(&mut config);
-            return (false, Some("storage is not ready"), Value::Null);
-        };
         let new_name = config
             .get("newName")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // {"ssid", "password"}, and null for none any more.
+        let spare = config.get("spare").map(|spare| {
+            let part = |name: &str| spare.get(name).and_then(Value::as_str).unwrap_or("").into();
+            Some(crate::wifi::Network { ssid: part("ssid"), password: part("password") }).filter(|spare| !spare.ssid.is_empty())
+        });
+        if let Some(spare) = spare
+            && let Err(error) = self.set_spare(spare)
+        {
+            wipe_value(&mut config);
+            return (false, Some(error), Value::Null);
+        }
+        let Some(store) = self.store.as_mut() else {
+            wipe_value(&mut config);
+            return (false, Some("storage is not ready"), Value::Null);
+        };
         let result = store
             .write_u32(&crate::storage::RADIO_NAMESPACE, &flags_key, flags)
             .and_then(|()| store.write_string(&crate::storage::RADIO_NAMESPACE, &ssid_key, ssid))

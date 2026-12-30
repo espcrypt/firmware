@@ -24,7 +24,7 @@ KEYS = [
 # In the order of `Icon` in kit.rs, after those of the keyboard.
 ICONS = (
     "MORE CHEVRON BACK SLIDERS LOCK UNLOCK CLOCK CODE TERMINAL VM KEY CHIP SHIELD SYNC WIFI BLUETOOTH LIST COPY CHECK X "
-    "PLUS TRASH EDIT DOWNLOAD UPLOAD UP FOLDER FILE EYEOFF EYE POWER BOLT WARNING INFO PASSWORD DISK SERVER"
+    "PLUS TRASH EDIT DOWNLOAD UPLOAD UP FOLDER FILE EYEOFF EYE POWER BOLT WARNING INFO PASSWORD DISK SERVER SEARCH CARD WIFIOFF"
 ).split()
 FIRST = 0xE000
 LOGO = 0xE100
@@ -33,31 +33,86 @@ BEFORE = 2
 EXACT = 32
 
 
-def packed(image):
-    """The part of a picture with something on it, 4 bits for a point."""
+def lines(image):
+    """The part of a picture with something on it, 0 to 15 for a point."""
     box = image.getbbox()
     if not box:
-        return (0, 0, 0, 0), b""
+        return (0, 0, 0, 0), []
     x, y, right, bottom = box
     part = image.crop(box)
-    data = bytearray()
-    for row in range(part.height):
-        line = [(part.getpixel((column, row)) + 8) // 17 for column in range(part.width)]
-        line += [0] * (len(line) % 2)
-        data += bytes(a << 4 | b for a, b in zip(line[::2], line[1::2]))
-    return (x, y, right - x, bottom - y), bytes(data)
+    rows = [[(part.getpixel((column, row)) + 8) // 17 for column in range(part.width)] for row in range(part.height)]
+    return (x, y, right - x, bottom - y), rows
+
+
+def around(rows):
+    """Every point, with a number for what is left of it and above it."""
+    level = lambda ink: 0 if ink == 0 else 3 if ink == 15 else 1 if ink < 8 else 2
+    for y, row in enumerate(rows):
+        above = [*rows[y - 1], 0] if y else [0] * (len(row) + 1)
+        for x, ink in enumerate(row):
+            yield level(row[x - 1] if x else 0) * 16 + level(above[x]) * 4 + level(above[x + 1]), ink
+
+
+def steps(ink):
+    """The questions that lead to a point, with their answers: is there
+    anything, is it full, and then its four bits."""
+    yield 0, ink > 0
+    if ink:
+        yield 1, ink == 15
+        if ink < 15:
+            node = 1
+            for bit in (3, 2, 1, 0):
+                yield 1 + node, ink >> bit & 1
+                node = node * 2 | ink >> bit & 1
+
+
+QUESTIONS = 17
+found = []
 
 
 def save(name, line, glyphs):
+    found.append((name, line, [(code, advance, *lines(image)) for code, advance, image in sorted(glyphs, key=lambda g: g[0])]))
+
+
+def write():
     """Line height and number of glyphs; then for each its code, place, size,
-    how far the next one is and where its points start; then the points."""
-    table, points = bytearray(), bytearray()
-    for code, advance, image in sorted(glyphs, key=lambda glyph: glyph[0]):
-        (x, y, w, h), data = packed(image)
-        table += struct.pack("<HBBBBBxH", code, x, y, w, h, advance, len(points))
-        points += data
-    assert len(points) < 1 << 16
-    (HERE / name).write_bytes(struct.pack("<BxH", line, len(glyphs)) + table + points)
+    how far the next one is and where its points start; then the points, that
+    are packed with an arithmetic coder. How likely an answer is no, of 256,
+    is in odds.bin, the same for all."""
+    count = [[1, 1] for _ in range(64 * QUESTIONS)]
+    for _, _, glyphs in found:
+        for *_, rows in glyphs:
+            for place, ink in around(rows):
+                for step, answer in steps(ink):
+                    count[place * QUESTIONS + step][answer] += 1
+    odds = [min(255, max(1, round(256 * no / (no + yes)))) for no, yes in count]
+    (HERE / "odds.bin").write_bytes(bytes(odds))
+    for name, line, glyphs in found:
+        table, points = bytearray(), bytearray()
+        for code, advance, (x, y, w, h), rows in glyphs:
+            table += struct.pack("<HBBBBBxH", code, x, y, w, h, advance, len(points))
+            points += packed(rows, odds)
+        # The last one is read a little further than it is.
+        points += bytes(4)
+        assert len(points) < 1 << 16
+        (HERE / name).write_bytes(struct.pack("<BxH", line, len(glyphs)) + table + points)
+
+
+def packed(rows, odds):
+    if not rows:
+        return b""
+    low, wide, size = 0, (1 << 32) - 1, 32
+    for place, ink in around(rows):
+        for step, answer in steps(ink):
+            part = (wide >> 8) * odds[place * QUESTIONS + step]
+            low, wide = (low + part, wide - part) if answer else (low, part)
+            while wide < 1 << 24:
+                low, wide, size = low << 8, wide << 8, size + 8
+    # The fewest bytes that are right whatever comes behind them.
+    for left in range(size - 8, -1, -8):
+        start = -(-low >> left)
+        if (start + 1) << left <= low + wide:
+            return start.to_bytes((size - left) // 8, "big")
 
 
 def letters(name, font, line, codes, step=None, exact=None):
@@ -139,6 +194,9 @@ letters("digits.bin", plex("SemiBold", 24), 48, DIGITS, 24)
 
 app = Path(sys.argv[3])
 drawings = dict(re.findall(r'^    ([A-Z]+) "([^"]+)"$', (app / "src" / "icon.rs").read_text(), re.M))
+# These two are not in the app.
+drawings["CARD"] = "M6 22h12a2 2 0 0 0 2-2V8l-6-6H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2zM8 7v4M12 7v4M16 10v1"
+drawings["WIFIOFF"] = drawings["WIFI"] + "M4 3l17 18"
 mark = (app / "data" / "logo.txt").read_text()
 
 
@@ -151,8 +209,7 @@ def signs(name, size, wanted, marks=()):
 
 names = {name: FIRST + len(KEYS) + i for i, name in enumerate(ICONS)}
 signs("icons.bin", 20, lambda code: True, [(LOGO, 29, logo(mark, 20))])
-large = "UNLOCK LOCK CLOCK CODE VM KEY SHIELD WIFI BLUETOOTH COPY CHECK TRASH EDIT FOLDER FILE EYE PASSWORD DISK SERVER".split()
-huge = "PASSWORD CLOCK KEY CODE SHIELD DISK VM SERVER FOLDER SLIDERS LOCK WIFI BLUETOOTH POWER".split()
+large = "UNLOCK LOCK CLOCK CODE TERMINAL VM KEY SHIELD WIFI COPY CHECK TRASH EDIT FOLDER FILE EYE PASSWORD DISK SERVER SLIDERS CARD".split()
 signs("large_icons.bin", 32, lambda code: code == FIRST or code in {names[n] for n in large}, [(LOGO, 87, logo(mark, 60))])
-signs("huge_icons.bin", 48, lambda code: code in {names[n] for n in huge})
+write()
 print({name: hex(code) for name, code in names.items()})

@@ -14,6 +14,7 @@ mod keys;
 mod kit;
 mod pages;
 pub mod pen;
+pub mod photo;
 pub mod text;
 mod time;
 mod ui;

@@ -41,6 +41,8 @@ pub struct Stream {
     mask: [u8; 16],
     partial: [u8; 16],
     done: usize,
+    /// What is not sealed but has to be the same.
+    beside: usize,
 }
 
 impl Stream {
@@ -58,16 +60,31 @@ impl Stream {
         stream.seek(16u32);
         let hash = GHash::new(&hash_key);
         hash_key.zeroize();
-        Self { stream, hash, mask: mask.into(), partial: [0; 16], done: 0 }
+        Self { stream, hash, mask: mask.into(), partial: [0; 16], done: 0, beside: 0 }
     }
 
     pub fn done(&self) -> usize {
         self.done
     }
 
+    /// Before anything else: what is not sealed, but is in the tag as well.
+    pub fn beside(&mut self, bytes: &[u8]) {
+        self.hash.update_padded(bytes);
+        self.beside = bytes.len();
+    }
+
     /// Adds sealed text to the tag.
     pub fn check(&mut self, sealed: &[u8]) {
-        for &byte in sealed {
+        let mut rest = sealed;
+        if self.done % 16 == 0 {
+            // Whole blocks at once, which is most of it.
+            let (blocks, end) = rest.split_at(rest.len() / 16 * 16);
+            for block in blocks.chunks_exact(16) {
+                self.hash.update(core::slice::from_ref(Block::from_slice(block)));
+            }
+            (self.done, rest) = (self.done + blocks.len(), end);
+        }
+        for &byte in rest {
             let at = self.done % 16;
             self.partial[at] = byte;
             self.done += 1;
@@ -97,6 +114,7 @@ impl Stream {
             hash.update(&[last.into()]);
         }
         let mut lengths = [0u8; 16];
+        lengths[..8].copy_from_slice(&(self.beside as u64 * 8).to_be_bytes());
         lengths[8..].copy_from_slice(&(self.done as u64 * 8).to_be_bytes());
         hash.update(&[lengths.into()]);
         let mut tag: [u8; 16] = hash.finalize().into();

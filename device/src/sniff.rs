@@ -113,7 +113,7 @@ fn heard(pkt: PromiscuousPkt<'_>) {
     let rssi = pkt.rx_cntl.rssi.clamp(-110, 0) as i8;
     let channel = pkt.rx_cntl.channel as u8;
     let Some(frame) = parse(pkt.data) else { return };
-    if frame.mac_is_broadcast() {
+    if frame.of_no_device() {
         return;
     }
     with(|t| {
@@ -165,8 +165,9 @@ fn heard(pkt: PromiscuousPkt<'_>) {
 }
 
 impl Frame {
-    fn mac_is_broadcast(&self) -> bool {
-        self.from == [0xff; 6] || self.from[0] & 0x01 == 1 && self.from == [0; 6]
+    /// No device sends from the address of a group, or from none.
+    fn of_no_device(&self) -> bool {
+        self.from[0] & 1 == 1 || self.from == [0; 6]
     }
 }
 
@@ -206,8 +207,28 @@ pub fn end() {
     });
 }
 
-pub fn is_running() -> bool {
-    with(|t| t.running)
+pub fn band() -> Band {
+    with(|t| t.band)
+}
+
+const ALONE: Duration = Duration::from_secs(3);
+
+impl Table {
+    fn wanted(&self) -> bool {
+        self.running && self.watched.is_some_and(|at| at.elapsed() < ALONE)
+    }
+}
+
+/// Whether somebody looks at the page. What was seen is forgotten when
+/// nobody does.
+pub fn wanted() -> bool {
+    with(|t| {
+        if !t.wanted() {
+            (t.running, t.attacks) = (false, 0);
+            t.seen = Vec::new();
+        }
+        t.running
+    })
 }
 
 /// Runs the sniffer: promiscuous mode on, and the channel hops on so every
@@ -217,9 +238,8 @@ pub async fn run(sniffer: &mut Sniffer) {
     if sniffer.set_promiscuous_mode(true).is_err() {
         return;
     }
-    const ALONE: Duration = Duration::from_secs(3);
     let mut channel: u8 = 1;
-    while with(|t| t.running && t.watched.is_some_and(|at| at.elapsed() < ALONE)) {
+    while with(|t| t.wanted()) {
         // Safe: only the sniffer uses the radio now.
         let _ = unsafe { esp_wifi_sys::include::esp_wifi_set_channel(channel, 0) };
         with(|t| t.channel = channel);

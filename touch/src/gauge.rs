@@ -39,7 +39,12 @@ const SURE: u8 = 3;
 /// Without a battery the charger fills and empties a capacitor all the time,
 /// between 4.05 and 4.2 volts. A battery never makes so many jumps.
 const JUMP: i32 = 500;
-const JUMPS: usize = 4;
+/// So much for every jump, and one less for every measurement. Above `NOISE`
+/// there is no battery, until it was quiet for a long time: a percentage that
+/// comes and goes helps nobody.
+const EVERY: u16 = 40;
+const NOISE: u16 = 130;
+const MOST_NOISE: u16 = 90 * RATE as u16;
 const LOW: i32 = 36_500;
 /// Under this the battery suffers and the board stops.
 const EMPTY: i32 = 33_000;
@@ -95,8 +100,9 @@ pub struct Gauge {
     before: Option<(i32, i32)>,
     /// The voltage has to settle for so many measurements.
     settling: usize,
-    /// Every bit is a measurement, set when it was a jump from the one before.
-    jumps: u32,
+    /// How much it jumps, and whether that is because there is no battery.
+    noise: u16,
+    absent: bool,
     cable: bool,
     /// How often in a row the light has to say something else before that is
     /// believed. A step says it more clearly.
@@ -136,7 +142,9 @@ impl Default for Gauge {
             radio: false,
             before: None,
             settling: 0,
-            jumps: 0,
+            // It has to be quiet for a moment first.
+            noise: 5 * RATE as u16,
+            absent: true,
             cable: false,
             sure: 1,
             rest: None,
@@ -166,7 +174,11 @@ impl Gauge {
             self.settling = SETTLE;
         }
         let jump = self.known > 0 && (voltage - self.past[PAST - 1]).abs() > JUMP;
-        self.jumps = self.jumps << 1 | u32::from(jump);
+        self.noise = self.noise.saturating_sub(1);
+        if jump {
+            self.noise = (self.noise + EVERY).min(MOST_NOISE);
+        }
+        self.absent = self.noise > NOISE || self.absent && self.noise > 0;
         self.past.rotate_left(1);
         self.past[PAST - 1] = voltage;
         self.known = (self.known + 1).min(PAST);
@@ -275,7 +287,7 @@ impl Gauge {
     }
 
     pub fn battery(&self) -> Option<Battery> {
-        let percent = self.shown.filter(|_| (self.jumps.count_ones() as usize) < JUMPS)?;
+        let percent = self.shown.filter(|_| !self.absent)?;
         let now = self.now();
         let charge = match now {
             _ if self.cable => Charge::Fine,

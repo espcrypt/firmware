@@ -383,9 +383,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 Ok(bytes) => {
                     let name = path.rsplit('/').next().unwrap_or_default();
                     // Text shows as text, also in the app; the rest is a file.
-                    let app = if matches!(plain(&bytes), Reply::Text(_)) { STATIC } else { "" };
+                    let (app, kind) = match plain(&bytes) {
+                        Reply::Text(_) => (STATIC, Kind::Static),
+                        _ => ("", Kind::File),
+                    };
                     let data = Zeroizing::new(STANDARD.encode(&*bytes));
-                    done(self.create_keyfile(Some(name), Some(app), Some(&data)).await)
+                    match done(self.create_keyfile(Some(name), Some(app), Some(&data)).await) {
+                        Reply::Done => Reply::Kept(kind),
+                        reply => reply,
+                    }
                 }
                 Err(problem) => Reply::Failed(problem),
             }

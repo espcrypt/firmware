@@ -48,6 +48,8 @@ pub enum Goal {
     Find,
     /// Something new in this group gets this name.
     Name(Group),
+    /// The same for a login that only has a code.
+    CodeName,
     /// Who signs in with the new login of this title.
     Username(String),
     Password(For),
@@ -55,10 +57,12 @@ pub enum Goal {
     /// Another name for what is on the page below.
     Rename(i64, Kind),
     Change(i64, Part),
-    WifiName,
-    WifiPassword(String),
+    /// With whether it is the network for when the first is not there.
+    WifiName(bool),
+    WifiPassword(String, bool),
     PairName,
-    VaultName(Vec<String>),
+    /// Where it can be, and what is chosen of that.
+    VaultName(Vec<Spot>, usize),
     /// The folder it comes in.
     Folder(String),
     /// The place of what gets another name, and whether its page is open.
@@ -111,7 +115,12 @@ struct Work {
     text: Option<Text>,
     page: u32,
     after: After,
+    /// Ticks since it began.
+    age: u32,
 }
+
+/// Work that takes longer than so many ticks says so.
+const SLOW: u32 = 4;
 
 /// What happens to the pages when that worked.
 #[derive(Default)]
@@ -120,6 +129,8 @@ enum After {
     Stay,
     /// So many of them close.
     Close(usize),
+    /// The same, and it says where things are now.
+    Say(usize, Text),
     /// What the page is about is called this now.
     Name(String),
     /// The same for a folder of the card.
@@ -151,7 +162,10 @@ pub struct Ui {
     next: Option<(Job, Work)>,
     /// Somebody wants that work to stop.
     halted: bool,
-    message: Option<(Text, u32)>,
+    /// What to say, whether that is something wrong, and for how long.
+    message: Option<(String, bool, u32)>,
+    /// What a computer did last, that somebody knows of by now.
+    told: u32,
     /// The question that is open and for how long.
     question: (u32, u32),
     answered: Option<u32>,
@@ -166,7 +180,7 @@ impl Ui {
     /// are set up again.
     pub fn new(settings: Option<Settings>, held: bool) -> Ui {
         let mut pages = Pages { all: Vec::new(), count: 0 };
-        pages.push(Page::Home);
+        pages.push(Page::Home(Place::default()));
         if settings.is_none() {
             pages.push(Page::Languages);
         }
@@ -192,6 +206,7 @@ impl Ui {
             next: None,
             halted: false,
             message: None,
+            told: 0,
             question: (0, 0),
             answered: None,
             told_low: false,
@@ -211,9 +226,13 @@ impl Ui {
             _ if self.covered() => self.settings.wide,
             // These find out how the panel is, before it is turned.
             Some(Page::Cross(..) | Page::Colours) => false,
-            Some(Page::Type(typing)) if !typing.digits => self.settings.wide || self.settings.wide_keys,
             _ => self.settings.wide,
         }
+    }
+
+    /// How many rows are on the screen of the list that is open.
+    fn fit(&self) -> usize {
+        self.pages.last().map_or(1, |page| page.fit(self.settings.wide))
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -230,7 +249,9 @@ impl Ui {
         // A screen that is off still remembers its picture.
         canvas.fill(rect(0, 0, size.0, size.1), if self.dark { Color(0) } else { BG.color(self.settings.day) });
         if !self.dark {
-            self.view(&mut View::draw(canvas, size, self.settings.language, self.settings.day, self.pressed));
+            let mut view = View::draw(canvas, size, self.settings.language, self.settings.day, self.pressed);
+            view.soon = self.work.as_ref().is_some_and(|work| work.age < SLOW);
+            self.view(&mut view);
         }
     }
 
@@ -257,8 +278,13 @@ impl Ui {
     fn can_stop(&self) -> bool {
         self.status.going == Going::No
             && !self.halted
-            && matches!(self.work, Some(Work { text: Some(Text::Copying | Text::Moving | Text::Deleting), .. }))
+            && matches!(self.work, Some(Work { text: Some(Text::Copying | Text::Moving | Text::Deleting | Text::Sealing | Text::Unsealing), .. }))
             && self.status.progress.is_some()
+    }
+
+    /// The board can put its photo on the screen: nothing lies over it.
+    pub fn shows_photo(&self) -> bool {
+        !self.covered() && self.message.is_none() && matches!(self.pages.last(), Some(Page::Photo(_)))
     }
 
     fn view(&self, v: &mut View) {
@@ -274,8 +300,8 @@ impl Ui {
         if let Some(page) = self.pages.last() {
             page.view(v, self);
         }
-        if let Some((text, _)) = self.message {
-            pages::message(v, text);
+        if let Some((text, wrong, _)) = &self.message {
+            pages::message(v, text, *wrong);
         }
     }
 
@@ -446,8 +472,58 @@ impl Ui {
             if relocked {
                 self.idle = 0;
                 self.relock();
+                if self.work.as_ref().is_some_and(|work| work.text.is_none()) {
+                    // Nobody sees the page that this was for.
+                    board.hurry();
+                }
             }
         }
+        self.hear(board);
+        self.tell_done();
+        self.question_tick(board);
+        self.finger_tick(board);
+        self.page_tick(board);
+        if let Some(work) = &mut self.work {
+            work.age += 1;
+            // Only now it says that this takes a moment.
+            self.changed |= work.age == SLOW;
+        }
+        if let Some((.., left)) = &mut self.message {
+            *left -= 1;
+            if *left == 0 {
+                self.message = None;
+                self.changed = true;
+            }
+        }
+        self.power(board);
+    }
+
+    /// Something that a computer worked on is done, or did not work. Somebody
+    /// who went to another page wants to know that as well.
+    fn tell_done(&mut self) {
+        let Some(doing) = self.status.doing.as_ref().filter(|doing| doing.id != self.told && !self.dark) else {
+            return;
+        };
+        let Some(end) = &doing.end else {
+            return;
+        };
+        self.told = doing.id;
+        let (text, wrong) = match (end, pages::worked(doing)) {
+            (Err(why), _) => {
+                // Without a reason it went away in the middle of it.
+                let gone = say(self.settings.language, Text::ComputerGone);
+                (format!("{}: {}", doing.name, if why.is_empty() { gone } else { why }), true)
+            }
+            (Ok(()), Some(text)) => (format!("{}: {}", doing.name, say(self.settings.language, text)), false),
+            (Ok(()), None) => return,
+        };
+        self.message = Some((text, wrong, if wrong { 8 } else { 4 } * TICKS));
+        self.changed = true;
+    }
+
+    /// Takes what the board found. This can be asked more often than `tick`,
+    /// so that a page is there at once.
+    pub fn hear(&mut self, board: &mut dyn Board) {
         while let Some(reply) = board.reply() {
             let work = self.work.take();
             self.halted = false;
@@ -465,17 +541,6 @@ impl Ui {
                 self.answer(reply, work, board);
             }
         }
-        self.question_tick(board);
-        self.finger_tick(board);
-        self.page_tick(board);
-        if let Some((_, left)) = &mut self.message {
-            *left -= 1;
-            if *left == 0 {
-                self.message = None;
-                self.changed = true;
-            }
-        }
-        self.power(board);
     }
 
     /// The vault was opened or locked: the pages of before are gone, and with
@@ -483,7 +548,8 @@ impl Ui {
     fn relock(&mut self) {
         if !self.setting_up() {
             self.pages.all.clear();
-            self.pages.push(Page::Home);
+            let open = self.status.lock == Lock::Open;
+            self.pages.push(Page::Home(Place::whole(if open { HOME.len() } else { 0 })));
             self.pressed = None;
             self.message = None;
             self.next = None;
@@ -540,6 +606,16 @@ impl Ui {
     }
 
     fn page_tick(&mut self, board: &mut dyn Board) {
+        let (visible, room) = (self.shows_photo(), self.size());
+        if let Some(Page::Photo(photo)) = self.pages.last_mut() {
+            photo.asked &= visible;
+            if visible && !photo.asked && self.work.is_none() {
+                photo.asked = true;
+                let job = Job::Photo { file: photo.file.clone(), step: core::mem::take(&mut photo.step), room };
+                self.load(job, board);
+            }
+            return;
+        }
         match self.pages.last_mut() {
             Some(Page::Type(typing)) => self.changed |= typing.tick(),
             Some(Page::Secret(shown)) => {
@@ -562,14 +638,20 @@ impl Ui {
                     }
                 }
             }
-            Some(Page::List(List { place, .. }) | Page::Card(CardPage { place, .. }))
-                if place.stale && self.next.is_none() =>
-            {
-                self.load_list(board);
+            Some(Page::List(list)) => {
+                list.age += 1;
+                if (list.place.stale || self.work.is_none() && list.old()) && self.next.is_none() {
+                    self.load_list(board);
+                }
             }
+            Some(Page::Card(CardPage { place, .. })) if place.stale && self.next.is_none() => self.load_list(board),
             // A computer may have done by now what was asked.
-            Some(Page::Remotes(_) | Page::Remote(_)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
+            Some(Page::Remotes(_) | Page::Remote(..) | Page::Computers(..) | Page::Computer(_)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
                 self.look(board);
+            }
+            // One that goes in or out is on the screen soon.
+            Some(Page::Card(card)) if self.idle.is_multiple_of(2 * TICKS) && self.work.is_none() => {
+                if card.wrong.is_some() { self.load_list(board) } else { self.load(Job::HasCard, board) }
             }
             // Keep the air readings fresh, and keep the radio listening.
             Some(Page::Tools(_)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
@@ -630,12 +712,12 @@ impl Ui {
     }
 
     fn tell(&mut self, text: Text) {
-        self.message = Some((text, 4 * TICKS));
+        self.message = Some((say(self.settings.language, text).into(), true, 4 * TICKS));
         self.changed = true;
     }
 
     fn run(&mut self, job: Job, text: Option<Text>, after: After, board: &mut dyn Board) {
-        let work = Work { text, page: self.pages.top(), after };
+        let work = Work { text, page: self.pages.top(), after, age: 0 };
         if self.work.is_none() {
             self.work = Some(work);
             board.start(job);
@@ -666,20 +748,15 @@ impl Ui {
         if self.covered() {
             return None;
         }
-        match self.pages.last_mut() {
-            Some(Page::List(List { place, .. }) | Page::Card(CardPage { place, .. })) => Some(place),
-            _ => None,
-        }
+        self.pages.last_mut()?.place()
     }
 
     fn scroll_to(&mut self, top: i32) {
+        let fit = self.fit();
         if let Some(place) = self.list() {
-            let top = (top.max(0) as usize).min(place.total.saturating_sub(FIT));
-            if top != place.top {
-                place.top = top;
-                place.stale = true;
-                self.changed = true;
-            }
+            let before = place.top;
+            place.go(top.max(0) as usize, fit);
+            self.changed |= place.top != before;
         }
     }
 
@@ -717,15 +794,26 @@ impl Ui {
             }
             return;
         }
+        if matches!(act, Act::Up | Act::Down)
+            && let Some(top) = self.list().map(|place| place.top as i32)
+        {
+            let by = self.fit() as i32 - 1;
+            return self.scroll_to(if act == Act::Up { top - by } else { top + by });
+        }
         let Some(page) = self.pages.last_mut() else {
             return;
         };
         match page {
             Page::Type(_) => self.type_act(act, board),
-            Page::Home => self.home_act(act, board),
+            Page::Home(_) => self.home_act(act, board),
             Page::List(_) => self.list_act(act, board),
             Page::Item(_) => self.item_act(act, board),
             Page::Card(_) => self.card_act(act, board),
+            Page::Photo(photo) => {
+                photo.step = if act == Act::More(0) { 1 } else { -1 };
+                photo.asked = false;
+                board.hurry();
+            }
             Page::File(..) => self.file_act(act, board),
             Page::Languages => {
                 if let Act::Pick(i) = act
@@ -767,12 +855,11 @@ impl Ui {
                 _ => {}
             },
             Page::Tools(_) => self.tools_act(act, board),
-            Page::Menu(top) => match act {
-                Act::Up => *top = top.saturating_sub(FIT),
-                Act::Down => *top += FIT,
-                Act::Say(text) => self.menu_act(text, board),
-                _ => {}
-            },
+            Page::Menu(_) => {
+                if let Act::Say(text) = act {
+                    self.menu_act(text, board);
+                }
+            }
             Page::Screen => self.screen_act(act, board),
             Page::Direction => {
                 if let Act::Pick(i) = act
@@ -794,38 +881,71 @@ impl Ui {
                 }
                 board.save(&self.settings);
             }
-            Page::Wireless => self.wireless_act(act, board),
-            Page::Networks(networks, top) => match act {
-                Act::Up => *top = top.saturating_sub(FIT),
-                Act::Down => *top += FIT,
+            Page::Wireless(..) => self.wireless_act(act, board),
+            Page::Networks(networks, place, spare) => match act {
                 Act::Pick(i) => {
-                    if let Some(network) = networks.as_ref().and_then(|n| n.get(*top + usize::from(i))).cloned() {
+                    let spare = *spare;
+                    let found = networks.as_ref().and_then(|n| n.get(place.top + usize::from(i))).cloned();
+                    if let Some(network) = found {
                         if network.open {
-                            self.sure_radio(Radio::Wifi, Some((network.name, Secret::default())));
+                            self.sure_network(network.name, Secret::default(), spare);
                         } else {
-                            self.type_wifi_password(network.name);
+                            self.type_wifi_password(network.name, spare);
                         }
                     }
                 }
-                Act::Say(Text::TypeName) => self.type_page(Typing::new(Goal::WifiName, Text::NetworkName, 1, 32)),
+                Act::Say(Text::TypeName) => {
+                    let goal = Goal::WifiName(*spare);
+                    self.type_page(Typing::new(goal, Text::NetworkName, 1, 32));
+                }
                 Act::Say(_) => {
-                    (*networks, *top) = (None, 0);
+                    (*networks, *place) = (None, Place::default());
                     self.load(Job::Networks, board);
                 }
                 _ => {}
             },
-            Page::Computers(computers, top) => match act {
-                Act::Up => *top = top.saturating_sub(FIT),
-                Act::Down => *top += FIT,
+            Page::Computers(computers, place) => match act {
                 Act::Pick(i) => {
-                    if let Some(computer) = computers.as_ref().and_then(|c| c.get(*top + usize::from(i))) {
-                        let sure = Sure { about: computer.label.clone(), then: Then::Unpair(computer.id) };
-                        self.open_page(Page::Sure(sure));
+                    if let Some(computer) = computers.as_ref().and_then(|c| c.get(place.top + usize::from(i))).cloned() {
+                        self.open_page(Page::Computer(computer));
                     }
                 }
                 Act::Say(_) => self.type_name(Goal::PairName, Text::ComputerName),
                 _ => {}
             },
+            Page::Computer(computer) => {
+                if let (Act::No, Some(id)) = (act, computer.id) {
+                    let sure = Sure { about: computer.label.clone(), then: Then::Unpair(id) };
+                    self.open_page(Page::Sure(sure));
+                }
+            }
+            Page::Filter(tags, place, _) => {
+                let Act::Pick(i) = act else {
+                    return;
+                };
+                let only = match place.top + usize::from(i) {
+                    0 => Only::All,
+                    1 => Only::Codes,
+                    n => match tags.as_ref().and_then(|tags| tags.get(n - 2)) {
+                        Some(tag) => Only::Tag(tag.clone()),
+                        None => return,
+                    },
+                };
+                self.pages.pop();
+                if let Some(Page::List(list)) = self.pages.last_mut() {
+                    list.only = only;
+                    list.again();
+                    self.load_list(board);
+                }
+            }
+            Page::KeySorts(name, ssh) => {
+                if let Act::Pick(i) = act
+                    && let Some((sort, _)) = KEY_SORTS.get(usize::from(i))
+                {
+                    let job = Job::AddKey { label: name.clone(), sort: *sort, ssh: *ssh };
+                    self.wait(job, Text::MakingKey, After::Close(1), board);
+                }
+            }
             Page::PairCode(_) => {
                 if act == Act::Yes {
                     self.pages.pop();
@@ -853,25 +973,43 @@ impl Ui {
                 }
             },
             Page::Remotes(page) => match act {
-                Act::Up => page.top = page.top.saturating_sub(FIT),
-                Act::Down => page.top += FIT,
                 Act::Pick(i) => {
-                    if let Some(remote) = page.rows.as_ref().and_then(|v| v.get(page.top + usize::from(i))).cloned() {
-                        self.open_page(Page::Remote(remote));
+                    if let Some(remote) = page.rows.as_ref().and_then(|v| v.get(page.place.top + usize::from(i))).cloned() {
+                        let able = page.able.clone();
+                        self.open_page(Page::Remote(remote, able));
                     }
                 }
                 Act::Say(Text::CloseThem) => self.wait(Job::CloseVaults, Text::Searching, After::Stay, board),
+                Act::Say(Text::Keyfiles) => {
+                    self.open_page(Page::List(List::new(Group::Files)));
+                    self.load_list(board);
+                }
+                Act::Say(Text::Find) => {
+                    let find = page.find.clone();
+                    self.type_find(&find);
+                }
                 Act::Say(_) => {
                     let able = page.able.clone();
-                    self.type_name(Goal::VaultName(able), Text::Name);
+                    self.type_name(Goal::VaultName(able, 0), Text::Name);
                 }
                 _ => {}
             },
-            Page::Remote(remote) => {
+            Page::Remote(remote, able) => {
                 let wish = match (act, remote.sort, remote.state) {
                     (Act::Yes, Sort::Server, _) => Wish::Check,
                     (Act::Yes, _, State::On) => Wish::Close,
                     (Act::Yes, ..) => Wish::Open,
+                    // The vaults that are on this server.
+                    (Act::Say(Text::Vaults), ..) => {
+                        let find = remote.name.clone();
+                        self.open_page(Page::Remotes(Remotes { find, ..remotes(Sort::Vault) }));
+                        return self.look(board);
+                    }
+                    (Act::Say(Text::New), ..) => {
+                        let on = |spot: &Spot| spot.server == remote.id && spot.computer == remote.computer;
+                        let (able, spot) = (able.clone(), able.iter().position(on).unwrap_or(0));
+                        return self.type_name(Goal::VaultName(able, spot), Text::Name);
+                    }
                     (Act::Say(_), ..) => {
                         let (about, remote) = (remote.name.clone(), remote.clone());
                         return self.open_page(Page::Sure(Sure { about, then: Then::DeleteRemote(remote) }));
@@ -884,12 +1022,12 @@ impl Ui {
             Page::NewVault(new) => match act {
                 Act::Less(0) => new.size = new.size.saturating_sub(1),
                 Act::More(0) => new.size = (new.size + 1).min(SIZES.len() - 1),
-                Act::Less(_) => new.computer = new.computer.saturating_sub(1),
-                Act::More(_) => new.computer = (new.computer + 1).min(new.computers.len() - 1),
+                Act::Less(_) => new.spot = new.spot.saturating_sub(1),
+                Act::More(_) => new.spot = (new.spot + 1).min(new.spots.len() - 1),
                 Act::Yes => {
-                    let (computer, name) = (new.computers[new.computer].clone(), new.name.clone());
+                    let (spot, name) = (new.spots[new.spot].clone(), new.name.clone());
                     let megabytes = SIZES[new.size];
-                    self.wait(Job::MakeVault { computer, name, megabytes }, Text::Searching, After::Close(1), board);
+                    self.wait(Job::MakeVault { spot, name, megabytes }, Text::Searching, After::Close(1), board);
                 }
                 _ => {}
             },
@@ -908,7 +1046,7 @@ impl Ui {
                 // The page of an item that leaves the vault goes too.
                 let below = self.pages.all.len().saturating_sub(2);
                 let item = matches!(self.pages.all.get(below), Some((_, Page::Item(_))));
-                let after = After::Close(if item && !keep { 2 } else { 1 });
+                let after = After::Say(if item && !keep { 2 } else { 1 }, Text::NowOnCard);
                 self.wait(Job::Export { items, keep }, if keep { Text::Copying } else { Text::Moving }, after, board);
             }
             Page::Actions(_) => {
@@ -926,7 +1064,16 @@ impl Ui {
     fn back_inside(&mut self, board: &mut dyn Board) -> bool {
         match self.pages.last_mut() {
             Some(Page::List(List { chosen, .. })) if chosen.is_some() => *chosen = None,
+            Some(Page::List(list)) if !list.find.is_empty() || list.only != Only::All => {
+                (list.find, list.only) = (String::new(), Only::All);
+                list.again();
+                self.load_list(board);
+            }
             Some(Page::Card(card)) if card.chosen.is_some() => card.chosen = None,
+            Some(Page::Card(card)) if !card.find.is_empty() => {
+                card.open(card.folder.clone());
+                self.load_list(board);
+            }
             Some(Page::Card(card)) if !card.folder.is_empty() => {
                 let up = above(&card.folder).into();
                 card.open(up);
@@ -949,37 +1096,61 @@ impl Ui {
         let Some(Page::Card(card)) = self.pages.last_mut() else {
             return;
         };
-        let top = card.place.top as i32;
         let folder = card.folder.clone();
-        let chosen = || -> Vec<String> {
-            card.chosen.iter().flatten().map(|name| format!("{}/{name}", card.folder)).collect()
-        };
+        let chosen = || card.chosen.clone().unwrap_or_default();
         let sure = |then| Page::Sure(Sure { about: String::new(), then });
         match act {
-            Act::Up => self.scroll_to(top - FIT as i32 + 1),
-            Act::Down => self.scroll_to(top + FIT as i32 - 1),
             Act::Pick(i) => {
-                let Some(file) = card.rows.get(usize::from(i)).filter(|_| !card.place.stale).cloned() else {
+                let Some(file) = card.place.at(&card.rows, usize::from(i)).cloned() else {
                     return;
                 };
                 if let Some(chosen) = &mut card.chosen {
-                    toggle(chosen, file.name);
+                    toggle(chosen, file.path());
                 } else if file.folder {
-                    card.open(format!("{}/{}", card.folder, file.name));
+                    card.open(file.path());
                     self.load_list(board);
                 } else if card.carry.is_none() {
-                    self.open_page(Page::File(folder, file));
+                    self.open_page(Page::File(file));
                 }
             }
             Act::Say(Text::Select) => card.chosen = Some(Vec::new()),
             Act::Say(Text::Actions) => {
                 let title = chosen_text(self.settings.language, card.chosen.as_ref().map_or(0, Vec::len));
-                let rows = Vec::from([Text::Copy, Text::Move, Text::Delete]);
-                self.open_page(Page::Actions(Actions { title, rows, space: None }));
+                let rows = Vec::from([Text::Copy, Text::Move, Text::Seal, Text::Delete]);
+                self.open_page(Page::Actions(Actions::new(title, rows)));
             }
             Act::Say(text @ (Text::Copy | Text::Move)) => {
+                let found = !card.find.is_empty();
                 card.carry = Some((chosen(), text == Text::Copy));
                 card.chosen = None;
+                if found {
+                    // Then somebody goes to the folder for it.
+                    card.open(folder);
+                    self.load_list(board);
+                }
+            }
+            Act::Say(Text::Seal) => {
+                let files = chosen();
+                let about = if let [one] = files.as_slice() { last(one).into() } else { chosen_text(self.settings.language, files.len()) };
+                self.open_page(Page::Sure(Sure { about, then: Then::Seal(files, 0) }));
+            }
+            Act::Say(Text::Find) => {
+                let find = card.find.clone();
+                self.type_find(&find);
+            }
+            Act::Say(Text::Sort) => {
+                let title = String::from(say(self.settings.language, Text::Sort));
+                let rows = Vec::from([Text::ByName, Text::ByDate, Text::BySize]);
+                self.open_page(Page::Actions(Actions::new(title, rows)));
+            }
+            Act::Say(text @ (Text::ByName | Text::ByDate | Text::BySize)) => {
+                card.order = match text {
+                    Text::ByDate => Order::New,
+                    Text::BySize => Order::Large,
+                    _ => Order::Name,
+                };
+                card.open(folder);
+                self.load_list(board);
             }
             Act::Say(Text::Delete) => {
                 let files = chosen();
@@ -995,9 +1166,9 @@ impl Ui {
             }
             Act::Say(Text::More) => {
                 let last = if folder.is_empty() { Text::Format } else { Text::RenameFolder };
-                let rows = Vec::from([Text::NewFolder, Text::Backup, last]);
+                let rows = Vec::from([Text::NewFolder, Text::Sort, Text::Backup, last]);
                 let title = String::from(say(self.settings.language, Text::Card));
-                self.open_page(Page::Actions(Actions { title, rows, space: None }));
+                self.open_page(Page::Actions(Actions::new(title, rows)));
                 self.load(Job::Space, board);
             }
             Act::Say(Text::NewFolder) => self.type_name(Goal::Folder(folder), Text::NewFolder),
@@ -1012,26 +1183,37 @@ impl Ui {
     }
 
     fn file_act(&mut self, act: Act, board: &mut dyn Board) {
-        let Some(Page::File(folder, file)) = self.pages.last() else {
+        let Some(Page::File(file)) = self.pages.last() else {
             return;
         };
-        let (path, name) = (format!("{folder}/{}", file.name), file.name.clone());
+        let (path, name) = (file.path(), file.name.clone());
         let Act::Say(text) = act else {
             return;
         };
         match text {
+            Text::Look if file.photo() => {
+                self.open_page(Page::Photo(PhotoPage { file: path, step: 0, asked: false }));
+            }
+            Text::Seal => self.open_page(Page::Sure(Sure { about: name, then: Then::Seal(Vec::from([path]), 1) })),
+            Text::Unseal => {
+                self.wait(Job::Unseal(path), Text::Unsealing, After::Say(1, Text::NowReadable), board);
+            }
             Text::Look => {
                 self.open_page(Page::Reading(name, None, 0));
                 self.load(Job::ReadFile(path), board);
             }
             Text::IntoVault => {
-                self.wait(Job::Import { file: path, passphrase: None }, Text::Copying, After::Close(1), board);
+                self.wait(Job::Import { file: path, passphrase: None }, Text::Copying, After::Say(1, Text::NowAll), board);
             }
             Text::Copy | Text::Move => {
                 // Then somebody picks the folder.
                 self.pages.pop();
                 if let Some(Page::Card(card)) = self.pages.last_mut() {
                     card.carry = Some((Vec::from([path]), text == Text::Copy));
+                    if !card.find.is_empty() {
+                        card.open(card.folder.clone());
+                        self.load_list(board);
+                    }
                 }
             }
             Text::Rename => self.type_page(Typing::name(Goal::FileName(path, true), Text::Name, &name)),
@@ -1047,20 +1229,22 @@ impl Ui {
         match act {
             Act::Yes if self.status.lock == Lock::New => self.new_passphrase(Goal::Setup, false),
             Act::Yes if !open => self.type_page(Typing::secret(Goal::Unlock, Text::Unlock)),
-            Act::Say(Text::Settings) => self.open_page(Page::Menu(0)),
+            Act::Say(Text::Settings) => {
+                self.open_page(Page::Menu(Place::whole(menu(open).count())));
+            }
             Act::Say(Text::TurnOff) => board.turn_off(),
+            Act::Say(Text::Wireless) if open => self.menu_act(Text::Wireless, board),
             Act::Say(text) if open => {
                 let page = match text {
                     Text::Logins => Page::List(List::new(Group::Logins)),
-                    Text::Codes => Page::List(List::new(Group::Codes)),
                     Text::Passkeys => Page::List(List::new(Group::Passkeys)),
-                    Text::Keys => Page::List(List::new(Group::Keys)),
                     Text::Static => Page::List(List::new(Group::Static)),
-                    Text::Vaults => remotes(Sort::Vault),
-                    Text::Machines => remotes(Sort::Machine),
-                    Text::Servers => remotes(Sort::Server),
+                    Text::SshKeys => Page::List(List::new(Group::Ssh)),
+                    Text::Keys => Page::List(List::new(Group::Keys)),
+                    Text::Vaults => Page::Remotes(remotes(Sort::Vault)),
+                    Text::Machines => Page::Remotes(remotes(Sort::Machine)),
+                    Text::Servers => Page::Remotes(remotes(Sort::Server)),
                     Text::Card => Page::Card(CardPage::new(String::new())),
-                    Text::LockAndPower => return self.open_page(Page::Power),
                     _ => return self.wait(Job::Lock, Text::Locking, After::Stay, board),
                 };
                 self.open_page(page);
@@ -1076,10 +1260,16 @@ impl Ui {
         self.wait(Job::Wish { sort, computer, id, wish }, Text::Searching, After::Stay, board);
     }
 
-    fn type_page(&mut self, mut typing: Typing<Goal>) {
-        typing.turns = !self.settings.wide;
+    fn type_page(&mut self, typing: Typing<Goal>) {
         self.open_page(Page::Type(typing));
     }
+
+    fn type_find(&mut self, now: &str) {
+        let mut typing = Typing::name(Goal::Find, Text::Find, now);
+        (typing.least, typing.shift) = (0, Shift::Off);
+        self.type_page(typing);
+    }
+
 
     /// `wrong` when the two that were typed are not the same.
     fn new_passphrase(&mut self, goal: Goal, wrong: bool) {
@@ -1120,8 +1310,8 @@ impl Ui {
         self.wait(job, Text::Saving, After::Close(pages), board);
     }
 
-    fn type_wifi_password(&mut self, name: String) {
-        let mut typing = Typing::new(Goal::WifiPassword(name), Text::NetworkPassword, 0, 64);
+    fn type_wifi_password(&mut self, name: String, spare: bool) {
+        let mut typing = Typing::new(Goal::WifiPassword(name, spare), Text::NetworkPassword, 0, 64);
         typing.secret = true;
         self.type_page(typing);
     }
@@ -1139,10 +1329,6 @@ impl Ui {
             return;
         };
         match act {
-            Act::Turn => {
-                self.settings.wide_keys = !self.settings.wide_keys;
-                board.save(&self.settings);
-            }
             Act::Enter if typing.enough() => {
                 if let Some(Page::Type(typing)) = self.pages.pop() {
                     self.typed(typing, board);
@@ -1170,11 +1356,22 @@ impl Ui {
             }
             Goal::NewAgain(old, _) => self.new_passphrase(Goal::New(old), true),
             Goal::Find => {
-                if let Some(Page::List(list)) = self.pages.last_mut() {
-                    list.find = name();
-                    list.place.top = 0;
-                    self.load_list(board);
+                match self.pages.last_mut() {
+                    Some(Page::List(list)) => {
+                        list.find = name();
+                        list.again();
+                    }
+                    Some(Page::Remotes(page)) => {
+                        (page.find, page.rows, page.place) = (name(), None, Place::default());
+                        return self.look(board);
+                    }
+                    Some(Page::Card(card)) => {
+                        card.open(card.folder.clone());
+                        card.find = name();
+                    }
+                    _ => {}
                 }
+                self.load_list(board);
             }
             Goal::Name(Group::Logins) => {
                 let mut typing = Typing::new(Goal::Username(name()), Text::Username, 0, 128);
@@ -1184,27 +1381,30 @@ impl Ui {
             Goal::Username(title) => self.open_page(Page::New(For::Login { title, username: name() })),
             Goal::Name(Group::Static) => self.open_page(Page::New(For::Static(name()))),
             Goal::Password(what) => self.keep(what, text, board),
-            Goal::Name(Group::Codes) => {
+            Goal::CodeName => {
                 let mut typing = Typing::new(Goal::Code(name()), Text::CodeSecret, 8, 128);
                 typing.hint = Some(Text::CodeRule);
                 (typing.secret, typing.show) = (true, true);
                 self.type_page(typing);
             }
             Goal::Code(label) => self.wait(Job::AddCode { label, secret: text }, Text::Saving, After::Stay, board),
-            Goal::Name(_) => self.wait(Job::AddSsh { label: name() }, Text::MakingKey, After::Stay, board),
+            Goal::Name(Group::Files) => {
+                self.wait(Job::AddKeyfile { label: name() }, Text::MakingKey, After::Stay, board);
+            }
+            Goal::Name(group) => self.open_page(Page::KeySorts(name(), group == Group::Ssh)),
             Goal::Rename(id, kind) => {
                 self.wait(Job::Rename { id, kind, label: name() }, Text::Saving, After::Name(name()), board);
             }
             Goal::Change(id, part) => {
                 let after = if part == Part::Title { After::Name(name()) } else { After::Stay };
-                let text = if part == Part::Notes { text } else { Secret::new(name()) };
+                let text = if matches!(part, Part::Notes | Part::Code) { text } else { Secret::new(name()) };
                 self.wait(Job::SetLogin { id, part, text }, Text::Saving, after, board);
             }
-            Goal::WifiName => self.type_wifi_password(String::from(text.as_str())),
-            Goal::WifiPassword(name) => self.sure_radio(Radio::Wifi, Some((name, text))),
+            Goal::WifiName(spare) => self.type_wifi_password(String::from(text.as_str()), spare),
+            Goal::WifiPassword(name, spare) => self.sure_network(name, text, spare),
             Goal::PairName => self.wait(Job::Pair { label: name() }, Text::Saving, After::Stay, board),
-            Goal::VaultName(computers) => {
-                self.open_page(Page::NewVault(NewVault { name: name(), computers, computer: 0, size: 2 }));
+            Goal::VaultName(spots, spot) => {
+                self.open_page(Page::NewVault(NewVault { name: name(), spots, spot, size: 2 }));
             }
             Goal::Folder(folder) => {
                 self.wait(Job::MakeFolder(format!("{folder}/{}", name())), Text::Saving, After::Stay, board);
@@ -1216,7 +1416,7 @@ impl Ui {
             }
             Goal::FilePassphrase(file) => {
                 let job = Job::Import { file, passphrase: Some(text) };
-                self.wait(job, Text::Copying, After::Close(1), board);
+                self.wait(job, Text::Copying, After::Say(1, Text::NowAll), board);
             }
             Goal::Date => match time::date(&text) {
                 Some(days) => self.type_number(Goal::Clock(days), false),
@@ -1234,14 +1434,17 @@ impl Ui {
     }
 
     fn load_list(&mut self, board: &mut dyn Board) {
+        let fit = self.fit();
         let job = match self.pages.last_mut() {
             Some(Page::List(list)) => {
                 list.place.stale = false;
-                Job::List { group: list.group, find: list.find.clone(), first: list.place.top, count: FIT }
+                let (group, only, find) = (list.group, list.only.clone(), list.find.clone());
+                Job::List { group, only, find, first: list.place.first(fit), count: PART }
             }
             Some(Page::Card(card)) => {
                 card.place.stale = false;
-                Job::Files { folder: card.folder.clone(), first: card.place.top, count: FIT }
+                let (folder, find, order) = (card.folder.clone(), card.find.clone(), card.order);
+                Job::Files { folder, find, order, first: card.place.first(fit), count: PART }
             }
             _ => return,
         };
@@ -1252,7 +1455,8 @@ impl Ui {
     fn look(&mut self, board: &mut dyn Board) {
         let sort = match self.pages.last() {
             Some(Page::Remotes(page)) => page.sort,
-            Some(Page::Remote(remote)) => remote.sort,
+            Some(Page::Remote(remote, _)) => remote.sort,
+            Some(Page::Computers(..) | Page::Computer(_)) => return self.load(Job::Computers, board),
             _ => return,
         };
         self.load(Job::Look(sort), board);
@@ -1263,8 +1467,8 @@ impl Ui {
         match self.pages.last() {
             Some(Page::List(_) | Page::Card(_)) => self.load_list(board),
             Some(Page::Item(page)) if tells(page.item.kind) => self.open_item(board),
-            Some(Page::Computers(..)) => self.load(Job::Computers, board),
-            Some(Page::Remotes(_) | Page::Remote(_)) => self.look(board),
+            Some(Page::Remotes(_) | Page::Remote(..) | Page::Computers(..) | Page::Computer(_)) => self.look(board),
+            Some(Page::Wireless(..)) => self.load(Job::Known, board),
             Some(Page::Tools(_)) => self.relisten(board),
             _ => {}
         }
@@ -1274,12 +1478,10 @@ impl Ui {
         let Some(Page::List(list)) = self.pages.last_mut() else {
             return;
         };
-        let (top, group) = (list.place.top as i32, list.group);
+        let group = list.group;
         match act {
-            Act::Up => self.scroll_to(top - FIT as i32 + 1),
-            Act::Down => self.scroll_to(top + FIT as i32 - 1),
             Act::Pick(i) => {
-                if let Some(item) = list.rows.get(usize::from(i)).filter(|_| !list.place.stale).cloned() {
+                if let Some(item) = list.place.at(&list.rows, usize::from(i)).cloned() {
                     if let Some(chosen) = &mut list.chosen {
                         return toggle(chosen, (item.id, item.kind));
                     }
@@ -1288,22 +1490,23 @@ impl Ui {
                 }
             }
             Act::Say(Text::Find) => {
-                let mut typing = Typing::name(Goal::Find, Text::Find, &list.find);
-                (typing.least, typing.shift) = (0, Shift::Off);
-                self.type_page(typing);
+                let find = list.find.clone();
+                self.type_find(&find);
+            }
+            Act::Say(Text::Filter) => {
+                let only = list.only.clone();
+                self.open_page(Page::Filter(None, Place::whole(2), only));
+                self.load(Job::Tags, board);
             }
             Act::Say(Text::New) => {
-                let title = match group {
-                    Group::Keys => Text::SshKey,
-                    _ => Text::Name,
-                };
-                self.type_name(Goal::Name(group), title);
+                let goal = if list.only == Only::Codes { Goal::CodeName } else { Goal::Name(group) };
+                self.type_name(goal, Text::Name);
             }
             Act::Say(Text::Select) => list.chosen = Some(Vec::new()),
             Act::Say(Text::Actions) => {
                 let title = chosen_text(self.settings.language, list.chosen.as_ref().map_or(0, Vec::len));
                 let rows = Vec::from([Text::ToCard, Text::Delete]);
-                self.open_page(Page::Actions(Actions { title, rows, space: None }));
+                self.open_page(Page::Actions(Actions::new(title, rows)));
             }
             Act::Say(Text::ToCard) => {
                 let chosen = list.chosen.clone().unwrap_or_default();
@@ -1335,71 +1538,99 @@ impl Ui {
             Act::Up => return page.top = page.top.saturating_sub(1),
             Act::Down => return page.top += 1,
             Act::Show => {
-                let text = login.map(|login| login.password.clone());
-                let load = text.is_none();
-                self.open_page(Page::Secret(Shown { title: label, text, age: 0, top: 0 }));
-                if load {
-                    self.load(Job::Open { id, kind }, board);
-                }
-                return;
+                self.open_page(Page::Secret(Shown { title: label, text: None, age: 0, top: 0 }));
+                return self.load(Job::Open { id, kind }, board);
+            }
+            Act::Pick(i) => {
+                let Some(login) = login else {
+                    return;
+                };
+                let rows = login.rows(self.settings.language);
+                let secret = |title: &str, text: &Secret| {
+                    Page::Secret(Shown { title: title.into(), text: Some(text.clone()), age: 0, top: 0 })
+                };
+                let open = match rows.get(page.place.top + usize::from(i)) {
+                    Some((Field::Change(part), ..)) => {
+                        let typing = change(id, *part, Some(login), &label);
+                        return self.type_page(typing);
+                    }
+                    Some((Field::Secret, ..)) => secret(&label, &login.password),
+                    Some((Field::Own(which), name, _)) => match login.fields.get(*which) {
+                        Some((_, text)) => secret(name, text),
+                        None => return,
+                    },
+                    Some((Field::Notes, ..)) => Page::Reading(label, Some(login.notes.clone()), 0),
+                    _ => return,
+                };
+                return self.open_page(open);
             }
             Act::Say(text) => text,
             _ => return,
         };
-        match text {
-            Text::Notes => {
-                let notes = login.map(|login| login.notes.clone());
-                self.open_page(Page::Reading(label, notes, 0));
-            }
-            Text::SetTime => self.open_page(Page::Time),
+        let part = match text {
+            Text::SetTime => return self.open_page(Page::Time),
             Text::More => {
                 let rows: &[Text] = match kind {
-                    Kind::Login => &[Text::ChangeName, Text::ChangeUsername, Text::ChangePassword, Text::Delete],
+                    Kind::Login => &[
+                        Text::Name,
+                        Text::Username,
+                        Text::Email,
+                        Text::Password,
+                        Text::Website,
+                        Text::CodeSecret,
+                        Text::Tag,
+                        Text::Notes,
+                        Text::Delete,
+                    ],
                     Kind::Passkey => &[Text::ChangeName, Text::Delete],
                     Kind::Static => &[Text::ChangeName, Text::ToLogins, Text::ToCard, Text::Delete],
                     _ => &[Text::ChangeName, Text::ToCard, Text::Delete],
                 };
-                self.open_page(Page::Actions(Actions { title: label, rows: rows.into(), space: None }));
-            }
-            Text::ChangeName if kind == Kind::Login => {
-                self.type_page(Typing::name(Goal::Change(id, Part::Title), Text::Name, &label));
+                return self.open_page(Page::Actions(Actions::new(label, rows.into())));
             }
             Text::ChangeName => {
                 // A passkey has the name of its website; the other one is who.
                 let now = if kind == Kind::Passkey { page.item.detail.clone() } else { label };
-                self.type_page(Typing::name(Goal::Rename(id, kind), Text::Name, &now));
+                return self.type_page(Typing::name(Goal::Rename(id, kind), Text::Name, &now));
             }
-            Text::ChangeUsername => {
-                let now = login.map(|login| login.username.clone()).unwrap_or_default();
-                let mut typing = Typing::name(Goal::Change(id, Part::Username), Text::Username, &now);
-                (typing.least, typing.most, typing.shift) = (0, 128, Shift::Off);
-                self.type_page(typing);
-            }
-            Text::ChangePassword => self.open_page(Page::New(For::Change(id))),
-            Text::ToLogins => self.wait(Job::ToLogins(id), Text::Saving, After::Close(1), board),
-            Text::ToCard => self.open_page(Page::ToCard(Vec::from([(id, kind)]))),
+            Text::Password => return self.open_page(Page::New(For::Change(id))),
+            Text::ToLogins => return self.wait(Job::ToLogins(id), Text::Saving, After::Close(1), board),
+            Text::ToCard => return self.open_page(Page::ToCard(Vec::from([(id, kind)]))),
             Text::Delete => {
-                self.open_page(Page::Sure(Sure { about: label, then: Then::Delete(Vec::from([(id, kind)]), 1) }));
+                let then = Then::Delete(Vec::from([(id, kind)]), 1);
+                return self.open_page(Page::Sure(Sure { about: label, then }));
             }
-            _ => {}
-        }
+            Text::Name => Part::Title,
+            Text::Username => Part::Username,
+            Text::Email => Part::Email,
+            Text::Website => Part::Site,
+            Text::CodeSecret => Part::Code,
+            Text::Tag => Part::Tag,
+            Text::Notes => Part::Notes,
+            _ => return,
+        };
+        let typing = change(id, part, login, &label);
+        self.type_page(typing);
     }
 
     fn menu_act(&mut self, text: Text, board: &mut dyn Board) {
         match text {
             Text::Screen => self.open_page(Page::Screen),
-            Text::LockAndPower => self.open_page(Page::Power),
-            Text::Wireless => self.open_page(Page::Wireless),
+            Text::LockAndPower | Text::LockAfter => self.open_page(Page::Power),
+            Text::Wireless => {
+                self.open_page(Page::Wireless(None, Place::whole(5)));
+                self.load(Job::Known, board);
+            }
             Text::Inside => {
                 self.settings.ask_inside = !self.settings.ask_inside;
                 board.save(&self.settings);
             }
             Text::Tools => {
-                self.open_page(Page::Tools(Tools { band: Band::Wifi, devices: None, attacks: 0, listening: true, top: 0 }));
+                self.open_page(Page::Tools(Tools { band: Band::Wifi, devices: None, attacks: 0, listening: true, place: Place::default() }));
                 self.relisten(board);
             }
             Text::Computers => {
-                self.open_page(Page::Computers(None, 0));
+                self.open_page(Page::Computers(None, Place::default()));
                 self.load(Job::Computers, board);
             }
             Text::Language => self.open_page(Page::Languages),
@@ -1430,20 +1661,12 @@ impl Ui {
     fn tools_act(&mut self, act: Act, board: &mut dyn Board) {
         let Some(Page::Tools(page)) = self.pages.last_mut() else { return };
         let band = match act {
-            Act::Up => {
-                page.top = page.top.saturating_sub(FIT);
-                return;
-            }
-            Act::Down => {
-                page.top += FIT;
-                return;
-            }
             Act::Say(Text::Wifi) => Band::Wifi,
             Act::Say(Text::Mesh) => Band::Mesh,
             _ => return,
         };
         if page.band != band {
-            (page.band, page.devices, page.attacks, page.top) = (band, None, 0, 0);
+            (page.band, page.devices, page.attacks, page.place) = (band, None, 0, Place::default());
             self.run(Job::Listen(band), None, After::Stay, board);
         }
     }
@@ -1468,21 +1691,45 @@ impl Ui {
 
     fn wireless_act(&mut self, act: Act, board: &mut dyn Board) {
         let now = self.status.radio;
-        match act {
-            Act::Pick(0) if now != Radio::Off => self.sure_radio(Radio::Off, None),
-            Act::Pick(1) if now != Radio::Wifi && self.status.network => self.sure_radio(Radio::Wifi, None),
-            Act::Pick(2) if now != Radio::Bluetooth => self.sure_radio(Radio::Bluetooth, None),
-            Act::Pick(1) | Act::Say(_) => {
-                self.open_page(Page::Networks(None, 0));
-                self.load(Job::Networks, board);
+        let (which, spare) = match (act, self.pages.last()) {
+            (Act::Pick(i), Some(Page::Wireless(known, place))) => {
+                (place.top + usize::from(i), known.as_ref().map(|known| known.1.clone()).unwrap_or_default())
             }
-            _ => {}
+            // About the second network: another one, or none.
+            (Act::Say(Text::ChooseNetwork), _) => return self.find_networks(true, board),
+            (Act::Say(Text::Remove), _) => {
+                return self.open_page(Page::Sure(Sure { about: String::new(), then: Then::Spare(None) }));
+            }
+            _ => return,
+        };
+        match which {
+            0 if now != Radio::Off => self.sure_radio(Radio::Off, None),
+            1 if now != Radio::Wifi && self.status.network => self.sure_radio(Radio::Wifi, None),
+            2 if now != Radio::Bluetooth => self.sure_radio(Radio::Bluetooth, None),
+            0 | 2 => {}
+            4 if !spare.is_empty() => {
+                self.open_page(Page::Actions(Actions::new(spare, Vec::from([Text::ChooseNetwork, Text::Remove]))));
+            }
+            which => self.find_networks(which == 4, board),
         }
+    }
+
+    fn find_networks(&mut self, spare: bool, board: &mut dyn Board) {
+        self.open_page(Page::Networks(None, Place::default(), spare));
+        self.load(Job::Networks, board);
     }
 
     fn sure_radio(&mut self, radio: Radio, network: Option<(String, Secret)>) {
         let about = network.as_ref().map(|n| n.0.clone()).unwrap_or_default();
         self.open_page(Page::Sure(Sure { about, then: Then::Radio(radio, network) }));
+    }
+
+    fn sure_network(&mut self, name: String, password: Secret, spare: bool) {
+        if spare {
+            let about = name.clone();
+            return self.open_page(Page::Sure(Sure { about, then: Then::Spare(Some((name, password))) }));
+        }
+        self.sure_radio(Radio::Wifi, Some((name, password)));
     }
 
     fn sure(&mut self, then: Then, board: &mut dyn Board) {
@@ -1494,10 +1741,18 @@ impl Ui {
             Then::DeleteFiles(files, pages) => {
                 self.wait(Job::DeleteFiles(files), Text::Deleting, After::Close(pages), board);
             }
+            Then::Seal(files, pages) => {
+                self.wait(Job::Seal(files), Text::Sealing, After::Say(pages, Text::NowSealed), board);
+            }
+            Then::Spare(network) => {
+                // Back to the page about wireless, from the one with networks.
+                let after = After::Close(usize::from(network.is_some()));
+                self.wait(Job::Spare(network), Text::Saving, after, board);
+            }
             Then::DeleteRemote(remote) => self.wish(remote, Wish::Delete, board),
             Then::Backup => {
                 let job = Job::Export { items: Vec::new(), keep: true };
-                self.wait(job, Text::Copying, After::Stay, board);
+                self.wait(job, Text::Copying, After::Say(0, Text::NowOnCard), board);
             }
             Then::Format => self.wait(Job::Format, Text::Formatting, After::Stay, board),
             Then::Unpair(id) => self.wait(Job::Unpair(id), Text::Restarting, After::Stay, board),
@@ -1510,33 +1765,40 @@ impl Ui {
 
     /// What the board says about the work it did for the page that is open.
     fn answer(&mut self, reply: Reply, work: Work, board: &mut dyn Board) {
+        let wide = self.settings.wide;
+        let fit = self.fit();
         match (self.pages.last_mut(), reply) {
-            (Some(Page::List(list)), Reply::Items { rows, total }) => {
-                list.rows = rows;
-                list.place.found(total);
+            (Some(Page::List(list)), Reply::Items { rows, total, first }) => {
+                list.place.found(total, first, rows.len(), fit);
+                (list.rows, list.age) = (rows, 0);
             }
-            (Some(Page::Card(card)), Reply::Files { rows, total }) => {
-                card.rows = rows;
-                card.place.found(total);
+            (Some(Page::Card(card)), Reply::Files { rows, total, first }) => {
+                card.place.found(total, first, rows.len(), fit);
+                (card.rows, card.wrong) = (rows, None);
             }
+            (Some(Page::Filter(tags, place, _)), Reply::Tags(found)) => {
+                *place = Place::whole(2 + found.len());
+                *tags = Some(found);
+            }
+            (Some(Page::Wireless(known, _)), Reply::Known { first, spare }) => *known = Some((first, spare)),
+            (Some(Page::Photo(page)), Reply::Photo(file)) => page.file = file,
             (Some(Page::Actions(page)), Reply::Space { free, total }) => page.space = Some((free, total)),
             (Some(Page::Reading(_, shown, _)), Reply::Text(text)) => *shown = Some(text),
             (Some(Page::Secret(shown)), Reply::Text(text)) => (shown.text, shown.age) = (Some(text), 0),
-            (Some(Page::Tools(page)), Reply::Heard { devices, attacks, listening }) => {
-                // A reply that was in flight when the band was switched belongs to
-                // the other band; it is left for the next poll to replace.
-                let wrong_band = !devices.is_empty()
-                    && devices.iter().all(|d| d.mesh) != (page.band == Band::Mesh);
-                if !wrong_band {
-                    page.top = page.top.min(devices.len().saturating_sub(1) / FIT * FIT);
-                    (page.devices, page.attacks, page.listening) = (Some(devices), attacks, listening);
-                }
+            // One that was asked before the switch to the other band is of no use.
+            (Some(Page::Tools(page)), Reply::Heard { band, devices, attacks, listening }) if band == page.band => {
+                let count = devices.len();
+                (page.devices, page.attacks, page.listening) = (Some(devices), attacks, listening);
+                page.place.all(count, page.fit(wide));
             }
-            (Some(Page::Remotes(page)), Reply::Remotes { rows, able, heard }) => {
-                page.top = page.top.min(rows.len().saturating_sub(1) / FIT * FIT);
+            (Some(Page::Remotes(page)), Reply::Remotes { mut rows, able, heard }) => {
+                let find = page.find.to_lowercase();
+                rows.retain(|row| [&row.name, &row.at, &row.computer].iter().any(|text| text.to_lowercase().contains(&find)));
+                page.place.all(rows.len(), fit);
                 (page.rows, page.able, page.heard) = (Some(rows), able, heard);
             }
-            (Some(Page::Remote(remote)), Reply::Remotes { rows, .. }) => {
+            (Some(Page::Remote(remote, spots)), Reply::Remotes { rows, able, .. }) => {
+                *spots = able;
                 match rows.into_iter().find(|v| v.id == remote.id && v.computer == remote.computer) {
                     Some(now) => *remote = now,
                     // Its computer is gone, or the vault is.
@@ -1549,11 +1811,36 @@ impl Ui {
             (
                 Some(Page::Item(page)),
                 open @ (Reply::Login(_) | Reply::Public(_) | Reply::Code { .. } | Reply::Failed(Problem::NoTime)),
-            ) => (page.age, page.open) = (0, Some(open)),
-            (Some(Page::Networks(networks, _)), Reply::Networks(found)) => *networks = Some(found),
-            (Some(Page::Computers(computers, _)), Reply::Computers(found)) => *computers = Some(found),
+            ) => {
+                if let Reply::Login(login) = &open {
+                    let count = login.rows(self.settings.language).len();
+                    page.place.all(count, if count <= 5 { 5 } else { crate::kit::fit(wide) });
+                }
+                (page.age, page.open) = (0, Some(open));
+            }
+            (Some(Page::Secret(shown)), Reply::Login(login)) => (shown.text, shown.age) = (Some(login.password), 0),
+            (Some(Page::Networks(networks, place, _)), Reply::Networks(found)) => {
+                *place = Place::whole(found.len());
+                *networks = Some(found);
+            }
+            (Some(Page::Computers(computers, place)), Reply::Computers(found)) => {
+                place.all(found.len(), if found.len() <= 5 { 5 } else { crate::kit::fit(wide) });
+                *computers = Some(found);
+            }
+            (Some(Page::Computer(computer)), Reply::Computers(found)) => {
+                match found.into_iter().find(|c| c.id == computer.id && c.label == computer.label) {
+                    Some(now) => *computer = now,
+                    None => computer.here = false,
+                }
+            }
             (Some(Page::Computers(..)), Reply::PairCode(code)) => self.open_page(Page::PairCode(code)),
             (Some(Page::About(about)), Reply::About(found)) => *about = Some(found),
+            (_, Reply::Kept(kind)) => {
+                let text = if kind == Kind::Static { Text::NowStatic } else { Text::NowFile };
+                self.worked(After::Say(1, text), board);
+            }
+            // A page is not filled with that: the card is still in.
+            (_, Reply::Done) if work.text.is_none() => {}
             (_, Reply::Done) => self.worked(work.after, board),
             (_, Reply::Stopped) => {
                 self.stop_choosing();
@@ -1567,6 +1854,10 @@ impl Ui {
     fn worked(&mut self, after: After, board: &mut dyn Board) {
         match (after, self.pages.last_mut()) {
             (After::Close(count), _) => self.pages.close(count),
+            (After::Say(count, text), _) => {
+                self.pages.close(count);
+                self.message = Some((say(self.settings.language, text).into(), false, 4 * TICKS));
+            }
             (After::Name(name), Some(Page::Item(page))) if page.item.kind == Kind::Passkey => page.item.detail = name,
             (After::Name(name), Some(Page::Item(page))) => page.item.label = name,
             (After::Folder(folder), Some(Page::Card(card))) => card.open(folder),
@@ -1586,14 +1877,25 @@ impl Ui {
         }
         // The file is of another board, or of before the PIN changed.
         if matches!(problem, Problem::WrongPassphrase | Problem::OtherPassphrase)
-            && let Some(Page::File(folder, file)) = self.pages.last()
+            && let Some(Page::File(file)) = self.pages.last()
         {
-            let path = format!("{folder}/{}", file.name);
+            let path = file.path();
             let mut typing = Typing::new(Goal::FilePassphrase(path), Text::BackupPassphrase, 4, 64);
             (typing.secret, typing.show) = (true, true);
             typing.wrong = problem == Problem::WrongPassphrase;
             typing.hint = Some(if typing.wrong { Text::Wrong } else { Text::BackupPassphraseRule });
             return self.type_page(typing);
+        }
+        // The page of the card says it, also when it went out while somebody
+        // was on a page over that.
+        if matches!(problem, Problem::NoCard | Problem::OtherCard)
+            && let Some(over) = self.pages.all.iter().rev().position(|(_, page)| matches!(page, Page::Card(_)))
+        {
+            self.pages.close(over);
+            if let Some(Page::Card(card)) = self.pages.last_mut() {
+                (*card, card.wrong) = (CardPage { order: card.order, ..CardPage::new(String::new()) }, Some(problem));
+            }
+            return;
         }
         let text = match problem {
             Problem::WrongPassphrase | Problem::OtherPassphrase => Text::Wrong,
@@ -1608,24 +1910,21 @@ impl Ui {
             Problem::OtherCard => Text::OtherCard,
             Problem::Exists => Text::Exists,
             Problem::TooLarge => Text::TooLarge,
+            Problem::BadFile => Text::BadFile,
+            Problem::OtherKey => Text::OtherVault,
+            Problem::NotPhoto => Text::NotPhoto,
             Problem::Other => Text::Failed,
         };
         self.tell(text);
         match self.pages.last_mut() {
-            Some(Page::Reading(..) | Page::Secret(_)) => {
+            Some(Page::Reading(..) | Page::Secret(_) | Page::Photo(_)) => {
                 self.pages.pop();
-            }
-            // Without a card there is nothing to load again, but it can be
-            // formatted.
-            Some(Page::Card(card)) if matches!(problem, Problem::NoCard | Problem::OtherCard) => {
-                *card = CardPage::new(String::new());
-                card.place.ready = problem == Problem::OtherCard;
-                return;
             }
             Some(Page::Item(page)) if page.open.is_none() && tells(page.item.kind) => {
                 self.pages.pop();
             }
-            Some(Page::Networks(networks, _)) => *networks = Some(Vec::new()),
+            Some(Page::Networks(networks, ..)) => *networks = Some(Vec::new()),
+            Some(Page::Filter(tags, ..)) => *tags = Some(Vec::new()),
             // It is not asked over and over again.
             Some(Page::List(List { place, .. }) | Page::Card(CardPage { place, .. })) if !asked => place.ready = true,
             Some(Page::About(_) | Page::Computers(None, _)) => {
@@ -1643,8 +1942,31 @@ fn chosen_text(language: Language, count: usize) -> String {
     format!("{count} {}", say(language, Text::Chosen))
 }
 
-fn remotes(sort: Sort) -> Page {
-    Page::Remotes(Remotes { sort, rows: None, top: 0, able: Vec::new(), heard: true })
+fn remotes(sort: Sort) -> Remotes {
+    Remotes { sort, rows: None, place: Place::default(), find: String::new(), able: Vec::new(), heard: true }
+}
+
+/// The page to type another text on for a login.
+fn change(id: i64, part: Part, login: Option<&Login>, label: &str) -> Typing<Goal> {
+    let now = |text: fn(&Login) -> &str| login.map(text).unwrap_or_default();
+    let (title, now, most) = match part {
+        Part::Title => (Text::Name, label, 64),
+        Part::Username => (Text::Username, now(|login| &login.username), 128),
+        Part::Email => (Text::Email, now(|login| &login.email), 128),
+        Part::Password => (Text::Password, "", 512),
+        Part::Site => (Text::Website, now(|login| login.sites.first().map_or("", String::as_str)), 256),
+        Part::Tag => (Text::Tag, now(|login| &login.tag), 64),
+        Part::Notes => (Text::Notes, now(|login| &login.notes), 1024),
+        // What it was is not on the screen for everybody.
+        Part::Code => (Text::CodeSecret, "", 256),
+    };
+    let mut typing = Typing::new(Goal::Change(id, part), title, usize::from(part == Part::Title), most.max(now.len()));
+    typing.text.push_str(now);
+    if part == Part::Code {
+        typing.hint = Some(Text::CodeRule);
+        (typing.secret, typing.show) = (true, true);
+    }
+    typing
 }
 
 /// Whether the page of such an item asks the board what is in it. A static
