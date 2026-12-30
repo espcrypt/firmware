@@ -166,7 +166,8 @@ pub async fn serve<R: Read, W: Write>(
 ) {
     let mut handler = SessionHandler::new(shared, way.via).await;
     let mut request: Vec<u8> = Vec::new();
-    let mut input = [0u8; 128];
+    // Each read tells the computer that there is room again.
+    let mut input = [0u8; if cfg!(feature = "chip-esp32") { 512 } else { 128 }];
     'session: loop {
         let limit = if handler.ready() { IDLE } else { UNKNOWN };
         let since = embassy_time::Instant::now();

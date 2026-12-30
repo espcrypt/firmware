@@ -72,8 +72,9 @@ def main() -> None:
         if chip in ("esp32", "esp32c6"):
             extra += ["--config", "profile.release.package.sha2.opt-level=3"]
         # The tasks of the radio take turns this often. With the usual 100 every
-        # question over Wi-Fi waits some 20 ms for its turn.
-        radio = {"ESP_WIFI_CONFIG_TICK_RATE_HZ": "500"} if chip == "esp32" else {}
+        # question over Wi-Fi waits some 20 ms for its turn. And a computer may
+        # send two packets before it hears back, for which wifi.rs has the room.
+        radio = {"ESP_WIFI_CONFIG_TICK_RATE_HZ": "500", "ESP_WIFI_CONFIG_MAX_BURST_SIZE": "2"} if chip == "esp32" else {}
         packed = recovery.with_suffix(".pack")
         packed.write_bytes(pack(recovery.read_bytes()))
         elf = cargo("espcrypt", target, features, *extra, ESPCRYPT_RECOVERY=str(packed), **radio)
