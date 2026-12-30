@@ -32,6 +32,16 @@ const NOT_RUNNING: &str = "no firmware update is running";
 const NO_MEMORY: &str = "not enough free memory; try again";
 const NO_ROOM: &str = "not enough free storage for an update without a cable: connect the board with a cable";
 
+/// To check an update takes a page, a sector, and what it takes to unpack it,
+/// and all else on the board still needs some. Without that the board would
+/// start again, with the old firmware.
+fn room_to_check() -> bool {
+    const PARTS: [usize; 4] = [2 * SECTOR, SECTOR, SECTOR, SECTOR];
+    const OTHERS: usize = 8 * 1024;
+    let mut held: [Vec<u8>; 4] = Default::default();
+    held.iter_mut().zip(PARTS).all(|(part, size)| part.try_reserve_exact(size).is_ok()) && esp_alloc::HEAP.free() >= OTHERS
+}
+
 /// Whether it is signed firmware for this board, and with `newer` also newer
 /// than what runs. This goes over all of it, which takes seconds when it is
 /// packed, so others get their turn.
@@ -79,7 +89,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         let mut id = [0; 4];
         self.rng.fill_random(&mut id);
-        self.coming = Some(Coming { id: u32::from_le_bytes(id), size, whole, tail, ..Default::default() });
+        let mut places = Vec::new();
+        if places.try_reserve_exact(staged::pages(size)).is_err() {
+            return (false, Some(NO_MEMORY), Value::Null);
+        }
+        self.coming = Some(Coming { id: u32::from_le_bytes(id), size, whole, tail, places, ..Default::default() });
         crate::screen::receives(Some(0));
         (true, None, Value::Null)
     }
@@ -143,9 +157,14 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     pub(super) async fn update_end(&mut self, newer: bool) -> (bool, Option<&'static str>, Value) {
-        let Some(coming) = self.coming.as_ref() else {
+        let Some(coming) = self.coming.as_mut() else {
             return (false, Some(NOT_RUNNING), Value::Null);
         };
+        coming.page = Vec::new();
+        // All of it is there, so this can be asked again.
+        if !room_to_check() {
+            return (false, Some(NO_MEMORY), Value::Null);
+        }
         let update = staged::Update { id: coming.id, length: coming.size, whole: coming.whole };
         let complete = coming.received == coming.size;
         let mut chip = Chip(esp_storage::FlashStorage::new());

@@ -26,7 +26,40 @@ pub struct File<'a, T: ReadWriteSeek + 'a> {
     fs: &'a FileSystem<T>,
 }
 
+/// Where a file was left, to go on with it without looking for it again. The
+/// file system has to be the same, and nothing else may have changed the file.
+#[derive(Clone, Debug)]
+pub struct Place {
+    first_cluster: Option<u32>,
+    current_cluster: Option<u32>,
+    offset: u32,
+    entry: Option<DirEntryEditor>,
+}
+
+impl Place {
+    /// How far in the file this is.
+    pub fn offset(&self) -> u32 {
+        self.offset
+    }
+}
+
 impl<'a, T: ReadWriteSeek> File<'a, T> {
+    /// Leaves the file here. What was not flushed before is flushed now.
+    pub fn place(mut self) -> Place {
+        let _ = self.flush();
+        Place {
+            first_cluster: self.first_cluster,
+            current_cluster: self.current_cluster,
+            offset: self.offset,
+            entry: self.entry.take(),
+        }
+    }
+
+    pub(crate) fn at(place: Place, fs: &'a FileSystem<T>) -> Self {
+        let Place { first_cluster, current_cluster, offset, entry } = place;
+        File { first_cluster, current_cluster, offset, entry, fs }
+    }
+
     pub(crate) fn new(first_cluster: Option<u32>, entry: Option<DirEntryEditor>, fs: &'a FileSystem<T>) -> Self {
         File {
             first_cluster,

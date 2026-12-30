@@ -17,7 +17,7 @@ use boot_sector::{format_boot_sector, BiosParameterBlock, BootSector};
 use dir::{Dir, DirRawStream};
 use dir_entry::{DirFileEntryData, FileAttributes};
 use file::File;
-use table::{alloc_cluster, count_free_clusters, format_fat, read_fat_flags, ClusterIterator, RESERVED_FAT_ENTRIES};
+use table::{alloc_cluster, count_free_clusters, format_fat, link_cluster, read_fat_flags, ClusterIterator, RESERVED_FAT_ENTRIES};
 use time::{TimeProvider, DEFAULT_TIME_PROVIDER};
 
 // FAT implementation based on:
@@ -495,12 +495,20 @@ impl<T: ReadWriteSeek> FileSystem<T> {
         let hint = self.fs_info.borrow().next_free_cluster;
         let cluster = {
             let mut fat = self.fat_slice();
+            // One that has to be empty is only linked once it is.
+            let prev_cluster = prev_cluster.filter(|_| !zero);
             alloc_cluster(&mut fat, self.fat_type, prev_cluster, hint, self.total_clusters)?
         };
         if zero {
-            let mut disk = self.disk.borrow_mut();
-            disk.seek(SeekFrom::Start(self.offset_from_cluster(cluster)))?;
-            write_zeros(&mut *disk, self.cluster_size() as u64)?;
+            {
+                let mut disk = self.disk.borrow_mut();
+                disk.seek(SeekFrom::Start(self.offset_from_cluster(cluster)))?;
+                write_zeros(&mut *disk, self.cluster_size() as u64)?;
+                disk.flush()?;
+            }
+            if let Some(n) = prev_cluster {
+                link_cluster(&mut self.fat_slice(), self.fat_type, n, cluster)?;
+            }
         }
         let mut fs_info = self.fs_info.borrow_mut();
         fs_info.set_next_free_cluster(cluster + 1);
@@ -537,6 +545,17 @@ impl<T: ReadWriteSeek> FileSystem<T> {
         let free_cluster_count = count_free_clusters(&mut fat, self.fat_type, self.total_clusters)?;
         self.fs_info.borrow_mut().set_free_cluster_count(free_cluster_count);
         Ok(free_cluster_count)
+    }
+
+    /// What this file system is on. Reading and writing files does not work for
+    /// as long as this is held.
+    pub fn disk(&self) -> core::cell::RefMut<'_, T> {
+        self.disk.borrow_mut()
+    }
+
+    /// Goes on with a file of this file system where it was left.
+    pub fn file_at(&self, place: ::file::Place) -> File<'_, T> {
+        File::at(place, self)
     }
 
     /// Unmounts the filesystem.
@@ -732,7 +751,7 @@ impl<'a, T> Seek for DiskSlice<T> {
 /// Provides a custom implementation for a short name encoding/decoding.
 /// Default implementation changes all non-ASCII characters to the replacement character (U+FFFD).
 /// `OemCpConverter` is specified by the `oem_cp_converter` property in `FsOptions` struct.
-pub trait OemCpConverter: Debug {
+pub trait OemCpConverter: Debug + Sync {
     fn decode(&self, oem_char: u8) -> char;
     fn encode(&self, uni_char: char) -> Option<u8>;
 }

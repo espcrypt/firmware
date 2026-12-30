@@ -280,8 +280,11 @@ pub async fn serve<R: Read, W: Write>(
                 b'\n' => {
                     let reply = Box::pin(handler.handle_line(&mut request)).await;
                     request.zeroize();
-                    // A long one does not keep its memory.
-                    request.shrink_to(HELLO_CAP);
+                    // A long one does not keep its memory. To make it smaller
+                    // would need new memory, which may not be there.
+                    if request.capacity() > HELLO_CAP {
+                        request = Vec::new();
+                    }
                     reply
                 }
                 _ if request.len() >= if handler.ready() { REQUEST_CAP } else { HELLO_CAP } => {

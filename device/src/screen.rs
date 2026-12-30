@@ -299,6 +299,7 @@ pub async fn work(shared: &'static Shared) {
                 }
                 commands.before_sleep();
                 drop(commands);
+                crate::card::settle().await;
                 READY.signal(());
             }
         }

@@ -12,6 +12,7 @@ use embassy_sync::{
     channel::Channel,
     mutex::{Mutex, MutexGuard},
 };
+use embassy_time::{Duration, Instant};
 use embedded_sdmmc::{Block, BlockDevice, BlockIdx, SdCard};
 use esp_hal::{
     Blocking,
@@ -105,18 +106,61 @@ impl embedded_hal::spi::SpiDevice for Bus {
 
 type Card = SdCard<Bus, Delay>;
 
-static CARD: Mutex<CriticalSectionRawMutex, Option<Card>> = Mutex::new(None);
+struct Slot {
+    card: Option<Card>,
+    adding: Option<Adding>,
+}
+
+static CARD: Mutex<CriticalSectionRawMutex, Slot> = Mutex::new(Slot { card: None, adding: None });
 
 /// The card, for one job at a time.
-struct Held(MutexGuard<'static, CriticalSectionRawMutex, Option<Card>>);
+struct Held(MutexGuard<'static, CriticalSectionRawMutex, Slot>);
 
 impl Held {
     fn read(&self, blocks: &mut [Block], at: u32) -> core_io::Result<()> {
-        self.0.as_ref().and_then(|card| card.read(blocks, BlockIdx(at)).ok()).ok_or(LOST_CARD)
+        self.0.card.as_ref().and_then(|card| card.read(blocks, BlockIdx(at)).ok()).ok_or(LOST_CARD)
     }
 
     fn write(&self, blocks: &[Block], at: u32) -> core_io::Result<()> {
-        self.0.as_ref().and_then(|card| card.write(blocks, BlockIdx(at)).ok()).ok_or(LOST_CARD)
+        self.0.card.as_ref().and_then(|card| card.write(blocks, BlockIdx(at)).ok()).ok_or(LOST_CARD)
+    }
+}
+
+/// A file that gets longer piece by piece, as the last piece left it. To open
+/// the card and look for the end of the file takes longer than a piece does, so
+/// that happens once. All of the file is on the card by then; only how much is
+/// free is not. In between others can have the card, and who opens it ends this
+/// first.
+struct Adding {
+    path: String,
+    place: fatfs::Place,
+    files: Files,
+    since: Instant,
+}
+
+impl Adding {
+    fn end(self, card: Held) {
+        self.files.disk().card = Some(card);
+        // Without the card there is nothing to do about it.
+        let _ = self.files.unmount();
+    }
+}
+
+/// Is asked every second: ends a file that got no more for a while.
+pub fn tidy() {
+    const WAITS: Duration = Duration::from_secs(1);
+    if let Ok(mut card) = CARD.try_lock().map(Held)
+        && let Some(adding) = card.0.adding.take_if(|adding| adding.since.elapsed() >= WAITS)
+    {
+        adding.end(card);
+    }
+}
+
+/// Everything is on the card after this, for when the power goes.
+pub async fn settle() {
+    let mut card = Held(CARD.lock().await);
+    if let Some(adding) = card.0.adding.take() {
+        adding.end(card);
     }
 }
 
@@ -130,7 +174,7 @@ pub fn install(parts: Parts) {
     let spi = spi.with_sck(parts.clock).with_mosi(parts.out).with_miso(parts.input);
     let select = Output::new(parts.select, Level::High, OutputConfig::default());
     if let Ok(mut place) = CARD.try_lock() {
-        *place = Some(SdCard::new(Bus { spi, select }, Delay::new()));
+        *place = Slot { card: Some(SdCard::new(Bus { spi, select }, Delay::new())), adding: None };
     }
 }
 
@@ -148,7 +192,8 @@ struct Sector {
 /// The sectors that were used last stay here, because it asks for a few bytes
 /// at a time.
 pub struct Disk {
-    card: Held,
+    /// Not while this waits for more of a file.
+    card: Option<Held>,
     first: u32,
     sectors: u32,
     place: u64,
@@ -161,7 +206,7 @@ impl Disk {
     fn save(&mut self, index: usize) -> core_io::Result<()> {
         let sector = &mut self.kept[index];
         if sector.changed {
-            self.card.write(core::slice::from_ref(&sector.block), self.first + sector.at)?;
+            self.card.as_ref().ok_or(LOST_CARD)?.write(core::slice::from_ref(&sector.block), self.first + sector.at)?;
             sector.changed = false;
         }
         Ok(())
@@ -182,7 +227,7 @@ impl Disk {
                 self.save(index)?;
                 let sector = &mut self.kept[index];
                 sector.at = u32::MAX;
-                self.card.read(core::slice::from_mut(&mut sector.block), self.first + at)?;
+                self.card.as_ref().ok_or(LOST_CARD)?.read(core::slice::from_mut(&mut sector.block), self.first + at)?;
                 sector.at = at;
                 index
             }
@@ -215,7 +260,7 @@ impl Read for Disk {
                     self.save(index)?;
                 }
             }
-            self.card.read(&mut self.run[..count], self.first + at)?;
+            self.card.as_ref().ok_or(LOST_CARD)?.read(&mut self.run[..count], self.first + at)?;
             for (part, block) in out.chunks_exact_mut(SECTOR).zip(&self.run[..count]) {
                 part.copy_from_slice(&block.contents);
             }
@@ -238,7 +283,7 @@ impl Write for Disk {
             for (part, block) in bytes.chunks_exact(SECTOR).zip(&mut self.run[..count]) {
                 block.contents.copy_from_slice(part);
             }
-            self.card.write(&self.run[..count], self.first + at)?;
+            self.card.as_ref().ok_or(LOST_CARD)?.write(&self.run[..count], self.first + at)?;
             count * SECTOR
         } else {
             let (at, from) = self.room()?;
@@ -369,7 +414,7 @@ fn order(bus: &mut Bus, bytes: [u8; 6]) -> u8 {
 async fn is_in() -> bool {
     const STATUS: [u8; 6] = [0x4d, 0, 0, 0, 0, 0x0d];
     let held = Held(CARD.lock().await);
-    held.0.as_ref().is_some_and(|card| card.spi(|bus| order(bus, STATUS) != 0xff || order(bus, STATUS) != 0xff))
+    held.0.card.as_ref().is_some_and(|card| card.spi(|bus| order(bus, STATUS) != 0xff || order(bus, STATUS) != 0xff))
 }
 
 /// Without a card the driver tries for more than half a second, with all else
@@ -390,10 +435,11 @@ static WOKEN: AtomicU32 = AtomicU32::new(0);
 
 /// Wakes the card that is in now. Gives how many sectors it has.
 async fn begin() -> Result<(Held, u32)> {
+    settle().await;
     let held = Held(CARD.lock().await);
     // Only whoever has the card counts, so that it knows its own number.
     WOKEN.fetch_add(1, Ordering::Relaxed);
-    let card = held.0.as_ref().ok_or(Problem::NoCard)?;
+    let card = held.0.card.as_ref().ok_or(Problem::NoCard)?;
     card.mark_card_uninit();
     card.spi(|bus| {
         let _ = bus.spi.apply_config(&speed(400));
@@ -445,7 +491,7 @@ fn open_with(card: Held, first: u32, sectors: u32) -> Result<Files> {
     static CLOCK: Clock = Clock;
     let mut kept = Vec::new();
     kept.try_reserve_exact(KEPT).map_err(|_| Problem::Memory)?;
-    let disk = Disk { card, first, sectors, place: 0, kept, turn: 0, run: some()? };
+    let disk = Disk { card: Some(card), first, sectors, place: 0, kept, turn: 0, run: some()? };
     FileSystem::new(disk, FsOptions::new().time_provider(&CLOCK)).map_err(|error| match wrong(error) {
         Problem::NoCard => Problem::NoCard,
         _ => Problem::OtherCard,
@@ -1460,13 +1506,38 @@ pub async fn read_part(path: &str, at: u32, most: usize) -> Result<(Vec<u8>, u32
 
 /// Puts a piece at the end of a file, which has to be there: at 0 it is a new
 /// one.
+///
+/// After this the piece is on the card, also when more of the file follows.
 pub async fn add_part(path: &str, at: u32, bytes: &[u8]) -> Result<()> {
-    let files = open().await?;
-    let mut file = last_of(&files, path, at)?;
+    let run = room_for(bytes.len())?;
+    let mut card = Held(CARD.lock().await);
+    let next = |adding: &mut Adding| at > 0 && adding.place.offset() == at && adding.path == path;
+    let (path, place, files) = if let Some(Adding { path, place, files, .. }) = card.0.adding.take_if(next) {
+        let mut disk = files.disk();
+        (disk.card, disk.run) = (Some(card), run);
+        drop(disk);
+        (path, place, files)
+    } else {
+        drop((card, run));
+        let files = open().await?;
+        let place = last_of(&files, path, at)?.place();
+        (path.into(), place, files)
+    };
+    let mut file = files.file_at(place);
     file.write_all(bytes).map_err(wrong)?;
     file.flush().map_err(wrong)?;
-    drop(file);
-    close(files)
+    let place = file.place();
+    if bytes.is_empty() {
+        return close(files);
+    }
+    let mut disk = files.disk();
+    disk.run = Vec::new();
+    let card = disk.card.take();
+    drop(disk);
+    if let Some(mut card) = card {
+        card.0.adding = Some(Adding { path, place, files, since: Instant::now() });
+    }
+    Ok(())
 }
 
 /// Makes a file longer with zeros, for about a second. Gives how long it is.

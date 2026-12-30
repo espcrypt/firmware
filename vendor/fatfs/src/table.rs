@@ -92,10 +92,21 @@ pub(crate) fn alloc_cluster<T: ReadWriteSeek>(
     };
     write_fat(fat, fat_type, new_cluster, FatValue::EndOfChain)?;
     if let Some(n) = prev_cluster {
-        write_fat(fat, fat_type, n, FatValue::Data(new_cluster))?;
+        link_cluster(fat, fat_type, n, new_cluster)?;
     }
     trace!("allocated cluster {}", new_cluster);
     Ok(new_cluster)
+}
+
+/// Puts a cluster that is in use behind the last one of a chain. The disk knows
+/// first that it is in use: when the power goes in between, a chain would lead
+/// to a cluster that is still free, and that another file gets as well.
+pub(crate) fn link_cluster<T: ReadWriteSeek>(fat: &mut T, fat_type: FatType, last: u32, new_cluster: u32) -> io::Result<()> {
+    const IN_A_SECTOR: u32 = 128;
+    if fat_type == FatType::Fat12 || last / IN_A_SECTOR != new_cluster / IN_A_SECTOR {
+        fat.flush()?;
+    }
+    write_fat(fat, fat_type, last, FatValue::Data(new_cluster))
 }
 
 pub(crate) fn read_fat_flags<T: ReadSeek>(fat: &mut T, fat_type: FatType) -> io::Result<FsStatusFlags> {

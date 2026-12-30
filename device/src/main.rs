@@ -277,6 +277,8 @@ async fn watchdog_task(
     loop {
         embassy_time::Timer::after_secs(1).await;
         note_heap(esp_alloc::HEAP.free());
+        #[cfg(feature = "chip-esp32")]
+        card::tidy();
         if shared_commands.try_lock().is_ok() {
             locked_seconds = 0;
         } else {
