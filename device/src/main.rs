@@ -64,6 +64,8 @@ mod firmware;
 #[cfg(feature = "chip-esp32")]
 mod dial;
 #[cfg(feature = "chip-esp32")]
+mod nettime;
+#[cfg(feature = "chip-esp32")]
 mod tls;
 #[cfg(feature = "chip-esp32")]
 mod web;

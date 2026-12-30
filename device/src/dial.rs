@@ -72,7 +72,7 @@ fn answer(asked: &[u8], packet: &[u8]) -> Option<[u8; 4]> {
     }
 }
 
-async fn find(net: Net, host: &str) -> Result<IpAddress, Problem> {
+pub async fn find(net: Net, host: &str) -> Result<IpAddress, Problem> {
     let servers = net.config_v4().ok_or(Problem::NoWifi)?.dns_servers;
     let (mut from_about, mut to_about) = ([PacketMetadata::EMPTY; 2], [PacketMetadata::EMPTY; 1]);
     let (mut from, mut to) = (alloc::vec![0; 512], [0; 96]);

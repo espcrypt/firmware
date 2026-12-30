@@ -2908,7 +2908,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "stackFree": crate::stack::free(),
             "kdf": kdf_name(),
             "uptime": embassy_time::Instant::now().as_secs(),
-            "clockSet": crate::usage::now().is_some() || cfg!(all(
+            "clockSet": crate::usage::is_sure() || cfg!(all(
                 feature = "passkey-store",
                 any(feature = "chip-s2", feature = "chip-s3", feature = "chip-esp32")
             )) && {

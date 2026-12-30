@@ -392,7 +392,7 @@ pub fn recall_time(power: chip::LPWR<'static>) -> Rtc<'static> {
     let kept = u64::from(chip::LPWR::regs().store0().read().bits());
     let now = clock.current_time_us() / 1_000_000;
     if kept > YEAR_2020 && now >= kept && now - kept < TRUSTED {
-        crate::usage::set_time(now);
+        crate::usage::guess_time(now);
     }
     clock
 }

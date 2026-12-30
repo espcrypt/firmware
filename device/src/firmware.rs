@@ -616,14 +616,21 @@ pub async fn task(net: Option<Net>, shared: &'static Shared) {
     change(|state| (state.own, state.newest) = (own, notes.newest));
     let mut work = Work { net, shared, notes, installs: None };
     let mut tried = None;
+    let mut clock = crate::nettime::Clock::new();
     loop {
-        let (update, asked) = match select(WANTED.wait(), Timer::after_secs(60)).await {
+        let pause = if clock.wants() { 5 } else { 60 };
+        let (update, asked) = match select(WANTED.wait(), Timer::after_secs(pause)).await {
             Either::First(update) => (update, true),
             Either::Second(()) if work.is_due(tried) => {
                 step(Step::Looks);
                 (Update::Look, false)
             }
-            Either::Second(()) => continue,
+            Either::Second(()) => {
+                if let Some(net) = net {
+                    alloc::boxed::Box::pin(clock.set(net)).await;
+                }
+                continue;
+            }
         };
         if matches!(update, Update::Look) {
             tried = Some(Instant::now());
