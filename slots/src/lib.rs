@@ -205,7 +205,7 @@ pub fn selected(flash: &mut impl Flash) -> Slot {
 /// Has the bootloader start `slot`. The entry in force stays until the new
 /// one is written, so a power cut leaves one of the two choices, never none.
 pub fn select(flash: &mut impl Flash, slot: Slot) -> Result<(), ()> {
-    if selected(flash) == slot && (entry_sequence(flash, 0).is_some() || entry_sequence(flash, 1).is_some()) {
+    if selected(flash) == slot && chosen(flash) {
         return Ok(());
     }
     let (first, second) = (entry_sequence(flash, 0), entry_sequence(flash, 1));
@@ -301,13 +301,20 @@ pub fn large_storage(flash: &mut impl Flash) -> bool {
     marked(flash, LAYOUT, &LAYOUT_MAGIC)
 }
 
-/// Whether no page of the first part of the storage was ever used since it
-/// was erased. The storage fills that part first and never empties it whole.
+/// Whether nothing is in the first part of the storage. That alone does not
+/// say that the storage is empty: it takes its pages in turn, so all that is
+/// kept can be in the other parts.
 fn storage_blank(flash: &mut impl Flash) -> bool {
     (STORAGE..STORAGE + STORAGE_SIZE).step_by(SECTOR).all(|page| {
         let mut head = [0u8; 32];
         flash.read(page, &mut head).is_ok() && head == [0xff; 32]
     })
+}
+
+/// Whether a slot was chosen since the last install over USB, which always
+/// writes the first part of the flash and leaves no choice in it.
+fn chosen(flash: &mut impl Flash) -> bool {
+    entry_sequence(flash, 0).is_some() || entry_sequence(flash, 1).is_some()
 }
 
 /// What to do before the firmware goes on starting.
@@ -328,14 +335,22 @@ pub fn settle(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32]) -> 
     // Before this layout the second slot is as large as the first.
     let mut large = large_storage(flash);
     if large && storage_blank(flash) {
-        // A factory install erased the first part only. What is in the other
-        // parts belongs to nobody any more.
-        if flash.erase_sector(LAYOUT).is_err() {
-            return Next::Go;
+        if chosen(flash) {
+            // All of it is further on. Something that is no page of the storage
+            // tells an install over USB that keeps what is here.
+            let _ = flash.write_sector(STORAGE, &[0; 32]);
+        } else {
+            // A factory install erased the first part only. What is in the
+            // other parts belongs to nobody any more.
+            if flash.erase_sector(LAYOUT).is_err() {
+                return Next::Go;
+            }
+            large = false;
         }
-        large = false;
     }
     if large && selected(flash) == Slot::Main && recovery.matches(flash) {
+        // From now on an empty first part is no reason to erase the others.
+        let _ = select(flash, Slot::Main);
         return Next::Go;
     }
     if !large
@@ -375,6 +390,8 @@ pub fn settle(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32]) -> 
         }
         let _ = flash.write_sector(LAYOUT, &LAYOUT_MAGIC);
     }
+    // Last: without it the next start does all of this again.
+    let _ = select(flash, Slot::Main);
     let _ = clear_request(flash);
     Next::Go
 }
