@@ -6,7 +6,7 @@ use alloc::{borrow::Cow, boxed::Box, format, string::ToString};
 use embassy_time::{Duration, Instant};
 use espcrypt_touch::board::{
     About, Answer, Ask, From as Who, Going, Group, Item, Job, KeySort, Kind, Login, Network, Only, Part, Problem, Radio,
-    Remote, Reply, Secret, Settings, Sort, State,
+    Remote, Reply, Secret, Settings, Sort, State, Why,
 };
 use espcrypt_vault_core::logins::{self, Change};
 use hkdf::Hkdf;
@@ -54,8 +54,10 @@ pub(super) struct Kept {
     found: Option<Found>,
     /// The servers in this vault, as it was then.
     servers: Option<(u32, Vec<Remote>)>,
-    /// It was locked on this screen: an app that keeps it open stays away.
-    by_hand: bool,
+    /// Why the screen locks it now.
+    why: Option<Why>,
+    /// The file on the card that a computer uses as a disk.
+    pub(super) blocks: Option<crate::card::Blocks>,
 }
 
 fn key(name: &str) -> esp_nvs::Key {
@@ -256,16 +258,20 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             } else {
                 (false, Some(NOT_CONFIRMED), Value::Null)
             }),
+            Command::Card if open => Some(Box::pin(self.on_card(request)).await),
+            Command::Card => refused("the vault is locked"),
             Command::RemoteState => {
                 let told = request.data.as_deref().and_then(|data| serde_json::from_str(data).ok());
                 // Also locked: the app shows at once what somebody does here.
                 let answer = if open {
-                    self.kept.by_hand = false;
                     let name = self.paired_as(&self.who.clone());
                     desks::report(self.who, name, told.unwrap_or_default())
                 } else {
                     let again = if screen::is_lit() { 1 } else { 4 };
-                    serde_json::json!({ "actions": [], "again": again, "open": false, "byHand": self.kept.by_hand })
+                    // An app that keeps it open stays away from what was
+                    // locked here.
+                    let by_hand = matches!(screen::why(), Why::Here | Why::Quiet(_));
+                    serde_json::json!({ "actions": [], "again": again, "open": false, "byHand": by_hand })
                 };
                 Some((true, None, answer))
             }
@@ -322,6 +328,18 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
         }
         found
+    }
+
+    /// Who did what locked the vault just now.
+    pub(super) fn who_locked(&mut self) -> Why {
+        match (self.kept.why.take(), self.via) {
+            (Some(why), _) => why,
+            (None, usage::VIA_SCREEN) => Why::Here,
+            _ => {
+                let name = self.paired_as(&self.who.clone()).or_else(|| desks::name(self.who));
+                Why::Computer(name.unwrap_or_default())
+            }
+        }
     }
 
     /// Nothing of an open vault stays behind when it locks.
@@ -390,8 +408,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 let (old, new) = (Cow::Owned(old.to_string()), Cow::Owned(new.to_string()));
                 done(self.ask_self("change_pin", |r| (r.pin, r.new_pin) = (Some(old), Some(new))).await)
             }
-            Job::Lock => {
-                self.kept.by_hand = true;
+            // Somebody used it while this waited for that.
+            Job::Lock(Why::Quiet(_)) if screen::in_use() => Reply::Done,
+            Job::Lock(why) => {
+                self.kept.why = Some(why);
                 done(self.ask_self("lock", |_| {}).await)
             }
             Job::List { group, only, find, first, count } => {
@@ -987,33 +1007,6 @@ async fn networks() -> Reply {
     Reply::Networks(rows)
 }
 
-/// The devices the listening tools heard. When wireless is on it cannot
-/// listen; the page then says to turn it off first.
-fn heard() -> Reply {
-    use espcrypt_touch::board::Device;
-    let listening = !crate::wifi::active() && !crate::ble::active();
-    let (seen, attacks) = crate::sniff::rows();
-    let devices = seen
-        .into_iter()
-        .map(|d| Device {
-            mac: d.mac,
-            access: d.kind == crate::sniff::Kind::Access,
-            mesh: d.kind == crate::sniff::Kind::Mesh,
-            rssi: d.rssi,
-            // -90 dBm or weaker is empty, -30 or stronger is full.
-            bar: ((d.level as i32 + 90).clamp(0, 60) * 100 / 60) as u8,
-            channel: d.channel,
-            packets: d.packets,
-            attacks: d.attacks,
-        })
-        .collect();
-    let band = match crate::sniff::band() {
-        crate::sniff::Band::Wifi => espcrypt_touch::board::Band::Wifi,
-        crate::sniff::Band::Mesh => espcrypt_touch::board::Band::Mesh,
-    };
-    Reply::Heard { band, devices, attacks, listening }
-}
-
 fn asked(there: bool) -> Reply {
     if there { Reply::Done } else { Reply::Failed(Problem::Other) }
 }
@@ -1022,15 +1015,11 @@ fn asked(there: bool) -> Reply {
 pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
     match job {
         Job::Networks => networks().await,
-        Job::Listen(band) => {
-            crate::sniff::begin(match band {
-                espcrypt_touch::board::Band::Wifi => crate::sniff::Band::Wifi,
-                espcrypt_touch::board::Band::Mesh => crate::sniff::Band::Mesh,
-            });
+        Job::Listen(band, look) => {
+            let reply = crate::sniff::listen(band, look);
             crate::wifi::SNIFF.signal(());
-            heard()
+            reply
         }
-        Job::Heard => heard(),
         Job::Hush => {
             crate::sniff::end();
             Reply::Done

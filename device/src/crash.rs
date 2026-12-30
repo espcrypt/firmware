@@ -75,6 +75,13 @@ fn previous_stage() -> &'static str {
     step.or(STAGE_NAMES.get(code)).copied().unwrap_or("")
 }
 
+/// What was kept over a restart. A byte at a time: read as one array, the
+/// compiler writes out every byte, which took 80 KB of the firmware.
+#[inline(never)]
+fn kept(from: *const u8, length: usize) -> alloc::vec::Vec<u8> {
+    (0..length).map(|at| unsafe { from.add(at).read_volatile() }).collect()
+}
+
 static LAST: spin::Once<String> = spin::Once::new();
 
 struct Recorder {
@@ -138,8 +145,8 @@ pub fn collect() {
         if core::ptr::addr_of!(CRASH_MAGIC).read_volatile() == MAGIC {
             core::ptr::addr_of_mut!(CRASH_MAGIC).write_volatile(0);
             let len = (core::ptr::addr_of!(CRASH_LEN).read_volatile() as usize).min(CAPACITY);
-            let text = core::ptr::addr_of!(CRASH_TEXT).read_volatile();
-            return alloc::format!("{} (during {stage})", String::from_utf8_lossy(&text[..len]));
+            let text = kept(core::ptr::addr_of!(CRASH_TEXT).cast(), len);
+            return alloc::format!("{} (during {stage})", String::from_utf8_lossy(&text));
         }
         let reason = reset_reason();
         if reason.contains("Wdt") && !stage.is_empty() && stage != "stable" {
@@ -152,6 +159,36 @@ pub fn collect() {
 
 pub fn last() -> &'static str {
     LAST.get().map(String::as_str).unwrap_or("")
+}
+
+/// The version that leaves for an update. Alone in this memory, so that other
+/// firmware finds it in the same place.
+#[cfg(feature = "chip-esp32")]
+#[unsafe(link_section = ".rtc_slow.persistent")]
+static mut LEFT: [u32; 2] = [0; 2];
+
+#[cfg(feature = "chip-esp32")]
+fn version() -> u32 {
+    crate::ESP_APP_DESC.version().bytes().fold(7, |sum: u32, byte| sum.wrapping_mul(31).wrapping_add(byte.into()))
+}
+
+#[cfg(feature = "chip-esp32")]
+pub fn expect_other_firmware() {
+    unsafe { core::ptr::addr_of_mut!(LEFT).write_volatile([MAGIC, version()]) }
+}
+
+/// Why the board starts, for the page of the lock. Once: it forgets that.
+#[cfg(feature = "chip-esp32")]
+pub fn why_locked() -> espcrypt_touch::board::Why {
+    use espcrypt_touch::board::Why;
+    let [magic, before] = unsafe { core::ptr::addr_of_mut!(LEFT).read_volatile() };
+    unsafe { core::ptr::addr_of_mut!(LEFT).write_volatile([0; 2]) };
+    match reset_reason() {
+        "ChipPowerOn" | "CoreDeepSleep" => Why::On,
+        reason if !last().is_empty() || ["Wdt", "Brown", "Glitch"].iter().any(|part| reason.contains(part)) => Why::Crashed,
+        _ if magic == MAGIC && before != version() => Why::Updated,
+        _ => Why::Again,
+    }
 }
 
 #[panic_handler]
@@ -211,10 +248,8 @@ pub fn collect_log() {
             return String::new();
         }
         let pos = core::ptr::addr_of!(LOG_POS).read_volatile() as usize % LOG_CAPACITY;
-        let buf = core::ptr::addr_of!(LOG_BUF).read_volatile();
-        let mut out = alloc::vec::Vec::with_capacity(LOG_CAPACITY);
-        out.extend_from_slice(&buf[pos..]);
-        out.extend_from_slice(&buf[..pos]);
+        let mut out = kept(core::ptr::addr_of!(LOG_BUF).cast(), LOG_CAPACITY);
+        out.rotate_left(pos);
         out.retain(|&b| b != 0);
         core::ptr::addr_of_mut!(LOG_MAGIC_WORD).write_volatile(0);
         core::ptr::addr_of_mut!(LOG_POS).write_volatile(0);

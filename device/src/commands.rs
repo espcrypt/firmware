@@ -80,8 +80,22 @@ impl RandomSource for DeviceRng {
     }
 }
 
+#[cfg(not(feature = "chip-esp32"))]
+fn radio_log() -> Value {
+    crate::crash::last_log().into()
+}
+
+/// With how long the screen took, for somebody who looks why it is slow.
+#[cfg(feature = "chip-esp32")]
+fn radio_log() -> Value {
+    let [picture, work] = crate::screen::times();
+    alloc::format!("{}\npicture {picture:?} ms, work {work:?} ms", crate::crash::last_log()).into()
+}
+
 #[cfg(feature = "chip-esp32")]
 mod card;
+#[cfg(feature = "chip-esp32")]
+mod files;
 #[cfg(feature = "chip-esp32")]
 mod screen;
 #[cfg(feature = "chip-esp32")]
@@ -342,6 +356,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         {
             use espcrypt_touch::board::Lock;
             if state != crate::led::UNLOCKED {
+                if crate::screen::is_open() {
+                    crate::screen::set_why(self.who_locked());
+                }
                 self.forget_open();
             }
             crate::screen::set_lock(match state {
@@ -1017,7 +1034,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         match command {
             // A board with a screen has answered these.
-            Command::Ask | Command::RemoteState => (false, Some("unknown command"), Value::Null),
+            Command::Ask | Command::RemoteState | Command::Card => (false, Some("unknown command"), Value::Null),
             Command::Status => (true, None, self.status_result(request.log == Some(true))),
             Command::InitStorage => {
                 if self.store.is_some() {
@@ -1185,7 +1202,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                     .await
             }
             Command::PwRead => self.pw_read(request.offset, request.label.as_deref() == Some("wrap")),
-            Command::PwWriteBegin => self.pw_write_begin(request.size),
+            Command::PwWriteBegin => self.pw_write_begin(request.size, request.rev),
             Command::PwWrite => self.pw_write(request.offset, request.data.as_deref(), request.label.as_deref() == Some("wrap")),
             Command::PwWriteEnd => self.pw_write_end(),
             Command::BackupExport => self.backup_export(request.offset),
@@ -2911,7 +2928,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "trigger": trigger,
             "resetReason": crate::crash::reset_reason(),
             "lastCrash": crate::crash::last(),
-            "radioLog": if with_log { Value::from(crate::crash::last_log()) } else { Value::Null },
+            "radioLog": if with_log { radio_log() } else { Value::Null },
             "passkey": passkey_enabled,
             "ssh": cfg!(feature = "ssh"),
             "rsaKeys": true,
@@ -3918,7 +3935,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
     }
 
-    fn pw_write_begin(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
+    /// `read` is the revision that the computer made its changes in: somebody
+    /// may have changed one here or on another computer since.
+    fn pw_write_begin(&mut self, size: Option<f64>, read: Option<u32>) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
         }
@@ -3930,6 +3949,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let Some(store) = self.store.as_mut() else {
             return (false, Some("storage is not ready"), Value::Null);
         };
+        if read.is_some_and(|read| read != crate::pwstore::revision(store)) {
+            return (false, Some("the passwords were changed in the meantime"), Value::Null);
+        }
         self.pw_target = 1 - crate::pwstore::parity(store);
         crate::pwstore::begin(store, self.pw_target);
         // They are written next to the old ones first.
@@ -4513,8 +4535,7 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
             .flatten();
         #[cfg(feature = "chip-esp32")]
         {
-            let used = request.command().is_some_and(|command| !crate::presence::by_itself(command, request.peek == Some(true)));
-            crate::screen::heard(used);
+            crate::screen::heard();
             if self.via == crate::usage::VIA_USB {
                 crate::screen::on_cable();
             }
@@ -4531,6 +4552,12 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for DeviceCommands
         let (ok, error, result) = self.dispatch(request).await;
         if let (true, Some(command)) = (ok, command) {
             self.note_usage(command, object_id, passkey);
+            // Signing asks on the screen, and what it does not ask for is
+            // what an app does by itself.
+            #[cfg(feature = "chip-esp32")]
+            if !crate::presence::by_itself(command, false) && !matches!(command, Command::SshSign | Command::RsaSign | Command::Leave) {
+                crate::screen::used();
+            }
         }
         if let Some(store) = self.store.as_mut() {
             self.usage.flush(store, false);

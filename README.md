@@ -10,12 +10,12 @@ installs and updates it for you.
 | --- | --- | --- |
 | `espcrypt` | Vault, passkeys, SSH keys and security features | ESP32-S3 |
 | `espcrypt lite` | Vault and SSH keys | ESP32-C3 and ESP32-C6 |
-| `espcrypt cyd` | Vault, passkeys and SSH keys, all on a touch screen | Freenove FNK0114B: ESP32 with a 2.8 inch screen |
+| `espcrypt CYD` | Vault, passkeys and SSH keys, all on a touch screen | Freenove FNK0114B: ESP32 with a 2.8 inch screen |
 
 ## Updates and storage
 
 The app updates a board over USB, only with firmware signed by espcrypt, and
-everything on the board stays. `espcrypt cyd` also takes an update over Wi-Fi or
+everything on the board stays. `espcrypt CYD` also takes an update over Wi-Fi or
 Bluetooth, after a yes on its screen: it first keeps and checks all of it. While an update runs, a small recovery takes
 over; when the update breaks off, the board waits there until the app puts the
 firmware back. From version 0.1.70 this recovery replaces the second copy of the
@@ -27,13 +27,13 @@ over by themselves at that update.
 | `device` | The firmware |
 | `recovery` | The recovery that writes the firmware |
 | `slots` | Where everything is in flash, and the signature check |
-| `touch` | The pages of `espcrypt cyd` |
+| `touch` | The pages of `espcrypt CYD` |
 | `protocol`, `vault-core` | The commands of the app, and the encrypted storage |
 | `bootloader`, `config`, `vendor` | Bootloader, settings, and libraries with changes |
 
 ## The board with a touch screen
 
-`espcrypt cyd` needs no computer: everything in the vault can be made, seen and
+`espcrypt CYD` needs no computer: everything in the vault can be made, seen and
 removed on its screen, and it needs no button. The passphrase is a PIN of 4 to 64
 digits there, because it is typed on the screen. A computer that wants to
 sign in, sign, fill in a password or open a vault gets its answer on the screen:

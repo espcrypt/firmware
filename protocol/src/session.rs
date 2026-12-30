@@ -1,7 +1,7 @@
 use alloc::{string::String, vec::Vec};
 
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm, Nonce, Tag,
     aead::{AeadInPlace, KeyInit},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -202,23 +202,23 @@ impl VaultSession {
         serde_json::to_vec(&HsReply { hs: "ready" }).map_err(|_| SessionError::Encode)
     }
 
-    pub fn decrypt(&mut self, line: &[u8]) -> Result<Vec<u8>, SessionError> {
+    /// What is in a line. It comes in the place of that: a long one does not
+    /// fit in the memory of every board twice.
+    pub fn decrypt<'a>(&mut self, line: &'a mut [u8]) -> Result<&'a mut [u8], SessionError> {
         if !self.ready || self.dead {
             return Err(SessionError::NotReady);
         }
-        let input: EncryptedInput<'_> = match serde_json::from_slice(line) {
-            Ok(v) => v,
+        let place = match serde_json::from_slice::<EncryptedInput<'_>>(line) {
+            Ok(input) => input.e.map(|e| (e.as_ptr() as usize - line.as_ptr() as usize, e.len())),
             Err(_) => return self.kill(SessionError::BadJson),
         };
-        let Some(encoded) = input.e else {
+        let Some(count) = place.and_then(|(from, length)| decode_in_place(line, from, length)).filter(|count| *count > TAG_BYTES) else {
             return self.kill(SessionError::BadFrame);
         };
-        let mut text = match STANDARD.decode(encoded) {
-            Ok(v) if v.len() > TAG_BYTES => v,
-            _ => return self.kill(SessionError::BadFrame),
-        };
+        let (text, tag) = line[..count].split_at_mut(count - TAG_BYTES);
         let nonce = make_nonce(b"C2D\0", self.recv_seq);
-        if self.recv.decrypt_in_place(Nonce::from_slice(&nonce), b"", &mut text).is_err() {
+        let nonce = Nonce::from_slice(&nonce);
+        if self.recv.decrypt_in_place_detached(nonce, b"", text, Tag::from_slice(tag)).is_err() {
             return self.kill(SessionError::Authentication);
         }
         self.recv_seq = self.recv_seq.wrapping_add(1);
@@ -280,6 +280,27 @@ impl VaultSession {
         self.confirm_key.zeroize();
         Err(error)
     }
+}
+
+/// Puts what the letters from there on stand for at the start of the line, and
+/// gives how much that is.
+fn decode_in_place(line: &mut [u8], from: usize, length: usize) -> Option<usize> {
+    const LETTERS: usize = 64;
+    let mut count = 0;
+    let mut at = from;
+    while at < from + length {
+        let mut letters = [0u8; LETTERS];
+        let piece = LETTERS.min(from + length - at);
+        letters[..piece].copy_from_slice(&line[at..at + piece]);
+        at += piece;
+        // Never past what was read: three bytes come out of four letters.
+        let made = STANDARD.decode_slice_unchecked(&letters[..piece], &mut line[count..at]).ok()?;
+        if made < piece / 4 * 3 && at < from + length {
+            return None;
+        }
+        count += made;
+    }
+    Some(count)
 }
 
 fn decode_b64<const N: usize>(s: &str) -> Result<[u8; N], SessionError> {

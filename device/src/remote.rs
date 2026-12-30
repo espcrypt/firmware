@@ -53,6 +53,16 @@ fn error_vec(reason: &'static str) -> Result<Vec<u8>, ()> {
     VaultSession::error_line(reason).map_err(|_| ())
 }
 
+/// Lets a request grow in a few large steps: each time the old and the new one
+/// are there together. Tells whether there is memory for it.
+fn room_for_one(request: &mut Vec<u8>) -> bool {
+    let length = request.len();
+    length < request.capacity() || {
+        let next = [HELLO_CAP, 4096, 12_288, REQUEST_CAP].into_iter().find(|step| *step > length).unwrap_or(length + 1);
+        request.try_reserve_exact(next - length).is_ok()
+    }
+}
+
 /// Instead of an answer that there is no memory for, to the same question.
 fn no_room(answer: &[u8]) -> Vec<u8> {
     let id = answer.iter().position(|byte| *byte == b',').unwrap_or(0);
@@ -61,7 +71,7 @@ fn no_room(answer: &[u8]) -> Vec<u8> {
 
 impl SessionHandler {
     /// One request, answered with a reply on the heap.
-    async fn handle_line(&mut self, request: &[u8]) -> Result<Vec<u8>, ()> {
+    async fn handle_line(&mut self, request: &mut [u8]) -> Result<Vec<u8>, ()> {
         match core::mem::replace(&mut self.phase, Phase::Closed) {
             Phase::Hello => {
                 let kid = match VaultSession::client_id(request) {
@@ -93,11 +103,11 @@ impl SessionHandler {
                 Err(error) => error_vec(VaultSession::wire_error(error).unwrap_or("authentication failed")),
             },
             Phase::Ready(mut session) => {
-                let Ok(mut plain) = session.decrypt(request) else {
+                let Ok(plain) = session.decrypt(request) else {
                     return error_vec("authentication failed");
                 };
                 crate::harden::remote_request_started();
-                let response = self.inner.handle(&plain).await;
+                let response = self.inner.handle(plain).await;
                 crate::harden::remote_request_finished();
                 plain.zeroize();
                 let Ok(mut response) = response;
@@ -181,7 +191,7 @@ pub async fn serve<R: Read, W: Write>(
                 b'\r' => continue,
                 b'\n' if request.is_empty() => continue,
                 b'\n' => {
-                    let reply = Box::pin(handler.handle_line(&request)).await;
+                    let reply = Box::pin(handler.handle_line(&mut request)).await;
                     request.zeroize();
                     // A long one does not keep its memory.
                     request.shrink_to(HELLO_CAP);
@@ -191,6 +201,11 @@ pub async fn serve<R: Read, W: Write>(
                     request.zeroize();
                     handler.close();
                     error_vec("message too large")
+                }
+                _ if !room_for_one(&mut request) => {
+                    // The computer connects again, and the board goes on.
+                    request.zeroize();
+                    break 'session;
                 }
                 _ => {
                     request.push(byte);

@@ -149,6 +149,9 @@ pub enum Command {
     /// What vaults the computer has, answered with what somebody at a board
     /// with a screen wants with them.
     RemoteState,
+    /// Files on the memory card of a board with a screen; `label` says what to
+    /// do with them.
+    Card,
 }
 
 impl Command {
@@ -232,6 +235,7 @@ impl Command {
             "pw_write_end" => Self::PwWriteEnd,
             "ask" => Self::Ask,
             "remote_state" => Self::RemoteState,
+            "card" => Self::Card,
             _ => return None,
         })
     }

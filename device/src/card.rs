@@ -4,7 +4,7 @@
 //! ends when somebody wants that.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use embassy_futures::yield_now;
 use embassy_sync::{
@@ -134,6 +134,9 @@ pub fn install(parts: Parts) {
     }
 }
 
+/// The sector that was used last.
+static LAST: AtomicU32 = AtomicU32::new(0);
+
 struct Sector {
     at: u32,
     changed: bool,
@@ -165,6 +168,7 @@ impl Disk {
     }
 
     fn sector(&mut self, at: u32) -> core_io::Result<&mut Sector> {
+        LAST.store(at, Ordering::Relaxed);
         self.turn += 1;
         let index = match self.kept.iter().position(|sector| sector.at == at) {
             Some(index) => index,
@@ -374,9 +378,14 @@ async fn wakes(card: &Card) -> bool {
     false
 }
 
+/// How often a card was woken: it can be another one since, or have changed.
+static WOKEN: AtomicU32 = AtomicU32::new(0);
+
 /// Wakes the card that is in now. Gives how many sectors it has.
 async fn begin() -> Result<(Held, u32)> {
     let held = Held(CARD.lock().await);
+    // Only whoever has the card counts, so that it knows its own number.
+    WOKEN.fetch_add(1, Ordering::Relaxed);
     let card = held.0.as_ref().ok_or(Problem::NoCard)?;
     card.mark_card_uninit();
     card.spi(|bus| {
@@ -1143,34 +1152,57 @@ pub async fn job(job: Job, keys: Keys) -> Reply {
     }
 }
 
+/// How the FAT on the card is laid out, in sectors.
+struct Layout {
+    cluster: u32,
+    /// Where the table is, and what the clusters begin with.
+    table: u32,
+    data: u32,
+    clusters: u32,
+    /// Bytes for a cluster in the table, and 0 for the smallest kind of FAT.
+    wide: usize,
+    /// Where a wide one says how much is free.
+    note: u32,
+    all: u32,
+}
+
+fn layout(card: &Held, first: u32) -> Result<Layout> {
+    let mut start = [Block::new()];
+    card.read(&mut start, first).map_err(wrong)?;
+    let b = &start[0].contents;
+    let two = |at: usize| u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
+    let either = |short: u32, long: u32| if short > 0 { short } else { long };
+    let (cluster, table, fats) = (u32::from(b[13]), two(14), u32::from(b[16]));
+    let (all, fat) = (either(two(19), number(&b[32..])), either(two(22), number(&b[36..])));
+    if two(11) as usize != SECTOR || cluster == 0 {
+        return Err(Problem::OtherCard);
+    }
+    let taken = u64::from(table) + u64::from(fats) * u64::from(fat) + u64::from(two(17) / 16);
+    let clusters = (u64::from(all).checked_sub(taken).ok_or(Problem::OtherCard)? / u64::from(cluster)) as u32;
+    let wide = match clusters {
+        ..4085 => 0,
+        4085..65_525 => 2,
+        _ => 4,
+    };
+    Ok(Layout { cluster, table, data: taken as u32, clusters, wide, note: two(48), all })
+}
+
 /// How much is free. The FAT code can tell as well, but takes a minute for a
 /// large card, in which nothing else goes on.
 async fn space() -> Result<Reply> {
     let (card, sectors) = begin().await?;
     let (first, _) = find(&card, sectors)?;
     let read = |at: u32, blocks: &mut [Block]| card.read(blocks, first + at).map_err(wrong);
-    let mut start = [Block::new()];
-    read(0, &mut start)?;
-    let b = &start[0].contents;
-    let two = |at: usize| u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
-    let either = |short: u32, long: u32| if short > 0 { short } else { long };
-    let (cluster, reserved, fats) = (u32::from(b[13]), two(14), u32::from(b[16]));
-    let (all, fat) = (either(two(19), number(&b[32..])), either(two(22), number(&b[36..])));
-    if two(11) as usize != SECTOR || cluster == 0 {
-        return Err(Problem::OtherCard);
-    }
-    let taken = u64::from(reserved) + u64::from(fats) * u64::from(fat) + u64::from(two(17) / 16);
-    let clusters = (u64::from(all).checked_sub(taken).ok_or(Problem::OtherCard)? / u64::from(cluster)) as u32;
+    let Layout { cluster, table: reserved, clusters, wide, note, all, .. } = layout(&card, first)?;
     let megabytes = |count: u32| (u64::from(count) * u64::from(cluster) >> 11) as u32;
     let total = megabytes(clusters);
-    if clusters < 4085 {
+    if wide == 0 {
         let space = open_with(card, first, all)?.stats().map_err(wrong)?;
         return Ok(Reply::Space { free: megabytes(space.free_clusters()), total });
     }
-    let wide = clusters >= 65_525;
-    if wide {
+    if wide == 4 {
         // What was written there last.
-        let note = two(48);
+        let mut start = [Block::new()];
         read(note, &mut start)?;
         let free = number(&start[0].contents[488..]);
         if start[0].contents[484..488] == *b"rrAa" && free <= clusters {
@@ -1178,7 +1210,7 @@ async fn space() -> Result<Reply> {
         }
     }
     let mut run = alloc::vec![Block::new(); RUN];
-    let size = if wide { 4 } else { 2 };
+    let size = wide;
     let (mut at, mut left, mut free) = (reserved, clusters + 2, 0);
     while left > 0 {
         read(at, &mut run)?;
@@ -1195,6 +1227,229 @@ async fn space() -> Result<Reply> {
         }
     }
     Ok(Reply::Space { free: megabytes(free), total })
+}
+
+/// A file on the card that a computer uses as a disk: its sectors are read and
+/// written one by one, without the FAT code. That is only safe while nothing
+/// else used the card, so after that the file is looked up again.
+pub struct Blocks {
+    path: String,
+    pub bytes: u32,
+    /// Where its parts are on the card, and how many sectors each has.
+    parts: Vec<(u32, u32)>,
+    woken: u32,
+}
+
+impl Blocks {
+    pub async fn open(path: &str) -> Result<Blocks> {
+        let files = open().await?;
+        let mut file = files.root_dir().open_file(inside(path)).map_err(wrong)?;
+        let bytes = file.seek(SeekFrom::End(0)).map_err(wrong)? as u32;
+        if bytes == 0 || bytes as usize % SECTOR != 0 {
+            return Err(Problem::NotUsable);
+        }
+        file.seek(SeekFrom::Start(0)).map_err(wrong)?;
+        file.read_exact(&mut [0]).map_err(wrong)?;
+        let start = LAST.load(Ordering::Relaxed);
+        drop(file);
+        close(files)?;
+        let (card, sectors) = begin().await?;
+        let (first, _) = find(&card, sectors)?;
+        let layout = layout(&card, first)?;
+        if layout.wide == 0 || start < layout.data {
+            return Err(Problem::NotUsable);
+        }
+        let mut cluster = (start - layout.data) / layout.cluster + 2;
+        let mut left = bytes.div_ceil(SECTOR as u32);
+        let mut parts: Vec<(u32, u32)> = Vec::new();
+        let (mut table, mut held) = ([Block::new()], u32::MAX);
+        while left > 0 {
+            if !(2..layout.clusters + 2).contains(&cluster) {
+                return Err(Problem::Damaged);
+            }
+            let at = first + layout.data + (cluster - 2) * layout.cluster;
+            let count = left.min(layout.cluster);
+            match parts.last_mut() {
+                Some((from, length)) if *from + *length == at => *length += count,
+                _ => {
+                    parts.try_reserve(1).map_err(|_| Problem::Memory)?;
+                    parts.push((at, count));
+                }
+            }
+            left -= count;
+            let place = cluster as usize * layout.wide;
+            let sector = (place / SECTOR) as u32;
+            if sector != held {
+                card.read(&mut table, first + layout.table + sector).map_err(wrong)?;
+                held = sector;
+                yield_now().await;
+            }
+            let entry = &table[0].contents[place % SECTOR..];
+            cluster = if layout.wide == 4 { number(entry) & 0x0fff_ffff } else { u32::from(entry[0]) | u32::from(entry[1]) << 8 };
+        }
+        Ok(Blocks { path: path.into(), bytes, parts, woken: WOKEN.load(Ordering::Relaxed) })
+    }
+
+    pub fn is(&self, path: &str) -> bool {
+        self.path == path
+    }
+
+    /// The card, when all is still where it was.
+    async fn card(&mut self) -> Result<Held> {
+        if self.woken != WOKEN.load(Ordering::Relaxed) {
+            let now = Blocks::open(&self.path).await?;
+            if now.bytes != self.bytes {
+                return Err(Problem::Damaged);
+            }
+            *self = now;
+        }
+        let card = Held(CARD.lock().await);
+        // Somebody had it while this waited.
+        if self.woken == WOKEN.load(Ordering::Relaxed) { Ok(card) } else { Err(Problem::Other) }
+    }
+
+    /// Gives `each` the sectors from there on, some at a time: where they are
+    /// on the card, and which part of the bytes that is.
+    fn each(&self, at: u32, bytes: usize, mut each: impl FnMut(u32, core::ops::Range<usize>) -> Result<()>) -> Result<()> {
+        let whole = at as usize % SECTOR == 0 && bytes % SECTOR == 0;
+        if !whole || u64::from(at) + bytes as u64 > u64::from(self.bytes) {
+            return Err(Problem::NotUsable);
+        }
+        let (mut skip, mut done, all) = (at / SECTOR as u32, 0, (bytes / SECTOR) as u32);
+        for &(from, length) in &self.parts {
+            if skip >= length {
+                skip -= length;
+                continue;
+            }
+            let (mut from, mut length) = (from + skip, length - skip);
+            skip = 0;
+            while length > 0 && done < all {
+                let count = length.min(all - done).min(RUN as u32);
+                each(from, done as usize * SECTOR..(done + count) as usize * SECTOR)?;
+                (from, length, done) = (from + count, length - count, done + count);
+            }
+            if done == all {
+                return Ok(());
+            }
+        }
+        if done == all { Ok(()) } else { Err(Problem::Damaged) }
+    }
+
+    pub async fn read(&mut self, at: u32, out: &mut [u8]) -> Result<()> {
+        let card = self.card().await?;
+        let mut run = room_for(out.len())?;
+        self.each(at, out.len(), |from, range| {
+            let blocks = &mut run[..range.len() / SECTOR];
+            card.read(blocks, from).map_err(wrong)?;
+            for (part, block) in out[range].chunks_exact_mut(SECTOR).zip(blocks) {
+                part.copy_from_slice(&block.contents);
+            }
+            Ok(())
+        })
+    }
+
+    pub async fn write(&mut self, at: u32, bytes: &[u8]) -> Result<()> {
+        let card = self.card().await?;
+        let mut run = room_for(bytes.len())?;
+        self.each(at, bytes.len(), |from, range| {
+            let blocks = &mut run[..range.len() / SECTOR];
+            for (part, block) in bytes[range].chunks_exact(SECTOR).zip(&mut *blocks) {
+                block.contents.copy_from_slice(part);
+            }
+            card.write(blocks, from).map_err(wrong)
+        })
+    }
+}
+
+fn room_for(bytes: usize) -> Result<Vec<Block>> {
+    let count = (bytes / SECTOR).min(RUN);
+    let mut run = Vec::new();
+    run.try_reserve_exact(count).map_err(|_| Problem::Memory)?;
+    run.resize(count, Block::new());
+    Ok(run)
+}
+
+/// What a computer sees of a folder: some rows from `first` on, by name.
+pub async fn show_folder(folder: &str, first: usize, count: usize) -> Result<(Vec<Row>, usize)> {
+    let files = open().await?;
+    let reply = list(&files, folder, Order::Name, first, count)?;
+    close(files)?;
+    match reply {
+        Reply::Files { rows, total, .. } => Ok((rows, total)),
+        _ => Err(Problem::Other),
+    }
+}
+
+/// A part of a file, and how large all of it is.
+pub async fn read_part(path: &str, at: u32, most: usize) -> Result<(Vec<u8>, u32)> {
+    let files = open().await?;
+    let mut file = files.root_dir().open_file(inside(path)).map_err(wrong)?;
+    let size = file.seek(SeekFrom::End(0)).map_err(wrong)? as u32;
+    let mut part = buffer(most.min(size.saturating_sub(at) as usize))?;
+    file.seek(SeekFrom::Start(at.min(size).into())).map_err(wrong)?;
+    file.read_exact(&mut part).map_err(wrong)?;
+    drop(file);
+    close(files)?;
+    Ok((part, size))
+}
+
+/// Puts a piece at the end of a file, which has to be there: at 0 it is a new
+/// one.
+pub async fn add_part(path: &str, at: u32, bytes: &[u8]) -> Result<()> {
+    let files = open().await?;
+    let mut file = last_of(&files, path, at)?;
+    file.write_all(bytes).map_err(wrong)?;
+    file.flush().map_err(wrong)?;
+    drop(file);
+    close(files)
+}
+
+/// Makes a file longer with zeros, for about a second. Gives how long it is.
+pub async fn grow(path: &str, at: u32, bytes: u32) -> Result<u32> {
+    const LONGEST: embassy_time::Duration = embassy_time::Duration::from_millis(900);
+    let since = embassy_time::Instant::now();
+    let files = open().await?;
+    let mut file = last_of(&files, path, at)?;
+    let zeros = buffer(PIECE)?;
+    let mut now = at;
+    while now < bytes && since.elapsed() < LONGEST {
+        let count = (bytes - now).min(PIECE as u32);
+        file.write_all(&zeros[..count as usize]).map_err(wrong)?;
+        now += count;
+        yield_now().await;
+    }
+    file.flush().map_err(wrong)?;
+    drop(file);
+    close(files)?;
+    Ok(now)
+}
+
+fn last_of<'a>(files: &'a Files, path: &str, at: u32) -> Result<File<'a>> {
+    let root = files.root_dir();
+    if at == 0 {
+        if look(files, path)?.is_some_and(|row| row.folder || row.bytes > 0) {
+            return Err(Problem::Exists);
+        }
+        return root.create_file(inside(path)).map_err(wrong);
+    }
+    let mut file = root.open_file(inside(path)).map_err(wrong)?;
+    if file.seek(SeekFrom::End(0)).map_err(wrong)? != u64::from(at) {
+        return Err(Problem::BadFile);
+    }
+    Ok(file)
+}
+
+/// The time of a file as everybody has it.
+pub fn when(row: &Row) -> i64 {
+    unix(row.changed)
+}
+
+/// The free space and all of it, in megabytes.
+pub async fn room() -> Result<(u32, u32)> {
+    match space().await? {
+        Reply::Space { free, total } => Ok((free, total)),
+        _ => Err(Problem::Other),
+    }
 }
 
 /// Makes the card empty, with FAT32 in one partition: every computer and

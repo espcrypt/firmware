@@ -612,9 +612,13 @@ pub use around::{LOOK, look_around, look_with};
 static RADIO: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, ()> = embassy_sync::mutex::Mutex::new(());
 
 /// Wakes the listening task when a tool wants the radio. What to watch is set
-/// with crate::sniff::begin first.
+/// with crate::sniff::listen first.
 #[cfg(feature = "chip-esp32")]
 pub static SNIFF: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// So much memory has to be free for the radio to start.
+#[cfg(feature = "chip-esp32")]
+const ENOUGH: usize = 48 * 1024;
 
 /// Runs the listening tools (see crate::sniff) on a radio that does nothing
 /// else. It takes the radio only while wireless is off, so it never gets in
@@ -626,18 +630,27 @@ pub async fn sniff_task() {
     loop {
         SNIFF.wait().await;
         // Somebody can leave the page and come back while it stops.
-        while crate::sniff::wanted() {
+        while let Some(bluetooth) = crate::sniff::wanted() {
             if active() || crate::ble::active() {
                 crate::sniff::end();
                 break;
             }
             let _radio = RADIO.lock().await;
+            // Without enough of it the radio does not come back with an error.
+            if esp_wifi_free_internal_heap() < ENOUGH {
+                crate::sniff::fail();
+                break;
+            }
             // Safe: with wireless off nothing else uses these.
             let timer = unsafe { esp_hal::peripherals::TIMG1::steal() };
             let rng = Rng::new(unsafe { esp_hal::peripherals::RNG::steal() });
-            match esp_wifi::init(esp_hal::timer::timg::TimerGroup::new(timer).timer0, rng) {
-                Ok(controller) if sniff_on(&controller).await => {}
-                _ => crate::sniff::end(),
+            let heard = match esp_wifi::init(esp_hal::timer::timg::TimerGroup::new(timer).timer0, rng) {
+                Ok(controller) if bluetooth => crate::scan::run(&controller).await,
+                Ok(controller) => sniff_on(&controller).await,
+                Err(_) => false,
+            };
+            if !heard {
+                crate::sniff::fail();
             }
         }
     }
@@ -801,7 +814,10 @@ async fn server_task(stack: Stack<'static>, shared: &'static Shared) {
 }
 
 async fn serve_computers(stack: Stack<'static>, shared: &'static Shared) {
-    let mut rx = [0u8; 2048];
+    // The computer sends no more than fits in here before it hears something
+    // back: files for the memory card come in over a board with a screen, so
+    // there it is two whole packets.
+    let mut rx = [0u8; if cfg!(feature = "chip-esp32") { 2920 } else { 2048 }];
     let mut tx = [0u8; 3072];
     loop {
         config_up(stack).await;
@@ -841,14 +857,21 @@ async fn serve_computers(stack: Stack<'static>, shared: &'static Shared) {
     }
 }
 
+/// With wireless off: memory that only the radio uses, for the listening
+/// tools. It lies between the fixed places that Bluetooth has.
+#[cfg(feature = "chip-esp32")]
+pub static BETWEEN: esp_alloc::EspHeap = esp_alloc::EspHeap::empty();
+
 #[unsafe(no_mangle)]
 pub extern "C" fn esp_wifi_allocate_from_internal_ram(size: usize) -> *mut u8 {
     let total = size + 4;
     unsafe {
-        let pointer = esp_alloc::HEAP.alloc_caps(
-            esp_alloc::MemoryCapability::Internal.into(),
-            core::alloc::Layout::from_size_align_unchecked(total, 4),
-        );
+        let layout = core::alloc::Layout::from_size_align_unchecked(total, 4);
+        let take = |heap: &esp_alloc::EspHeap| heap.alloc_caps(esp_alloc::MemoryCapability::Internal.into(), layout);
+        #[cfg(feature = "chip-esp32")]
+        let pointer = Some(take(&BETWEEN)).filter(|pointer| !pointer.is_null()).unwrap_or_else(|| take(&esp_alloc::HEAP));
+        #[cfg(not(feature = "chip-esp32"))]
+        let pointer = take(&esp_alloc::HEAP);
         if pointer.is_null() {
             return pointer;
         }
@@ -863,11 +886,18 @@ pub extern "C" fn esp_wifi_deallocate_internal_ram(pointer: *mut u8) {
     unsafe {
         let base = pointer.sub(4);
         let total = *(base as *const usize);
-        esp_alloc::HEAP.dealloc(base, core::alloc::Layout::from_size_align_unchecked(total, 4));
+        let layout = core::alloc::Layout::from_size_align_unchecked(total, 4);
+        // Each of the two only takes back what is its own.
+        #[cfg(feature = "chip-esp32")]
+        BETWEEN.dealloc(base, layout);
+        esp_alloc::HEAP.dealloc(base, layout);
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn esp_wifi_free_internal_heap() -> usize {
-    esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+    let free = esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
+    #[cfg(feature = "chip-esp32")]
+    let free = free + BETWEEN.free();
+    free
 }

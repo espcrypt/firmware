@@ -253,14 +253,28 @@ pub struct Remotes {
     pub heard: bool,
 }
 
-/// The listening tools: the devices in the air, by their strength.
+/// The listening tools: the networks and devices in the air, by their strength.
 pub struct Tools {
     pub band: Band,
     pub devices: Option<Vec<Device>>,
     pub attacks: u32,
+    pub busy: [u16; 13],
     /// False when wireless is on and the radio cannot listen.
     pub listening: bool,
     pub place: Place,
+    /// What somebody looks at, and on top of that a device of that network.
+    /// `CHANNELS` is how busy they are.
+    pub open: Vec<([u8; 6], Place)>,
+}
+
+/// No device has this address.
+pub const CHANNELS: [u8; 6] = [0; 6];
+
+/// What is on a row of the listening tools.
+enum Air {
+    Fact(Text),
+    /// The number of a network or a device.
+    Seen(usize),
 }
 
 /// A vault that a computer will make.
@@ -529,8 +543,8 @@ impl Page {
             | Page::Computers(_, place)
             | Page::Filter(_, place, _)
             | Page::Actions(Actions { place, .. })
-            | Page::Remotes(Remotes { place, .. })
-            | Page::Tools(Tools { place, .. }) => Some(place),
+            | Page::Remotes(Remotes { place, .. }) => Some(place),
+            Page::Tools(tools) => Some(tools.open.last_mut().map_or(&mut tools.place, |(_, place)| place)),
             Page::Item(ItemPage { place, open: Some(Reply::Login(_)), .. }) => Some(place),
             _ => None,
         }
@@ -631,7 +645,7 @@ impl Page {
             Page::About(about) => about_page(v, about.as_ref()),
             Page::Sure(sure) => sure.view(v, ui),
             Page::Remotes(page) => page.view(v),
-            Page::Tools(page) => page.view(v),
+            Page::Tools(page) => page.view(v, ui),
             Page::Remote(remote, able) => remote_page(v, remote, able),
             Page::NewVault(new) => new.view(v),
             Page::Card(page) => page.view(v),
@@ -869,52 +883,247 @@ impl Remotes {
     }
 }
 
-/// A readable address: the last three bytes, which are of the maker, in the
-/// way people know them.
-fn mac_tail(mac: &[u8; 6]) -> String {
-    format!("{:02X}:{:02X}:{:02X}", mac[3], mac[4], mac[5])
+fn address(mac: &[u8; 6]) -> String {
+    let [a, b, c, d, e, f] = mac;
+    format!("{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X}")
+}
+
+impl Device {
+    /// Its own name: what a device on Wi-Fi looks for is not that.
+    fn own_name(&self) -> &str {
+        if self.network || self.channel == 0 { self.name.text() } else { "" }
+    }
+
+    /// What to call it.
+    fn title(&self, language: Language) -> String {
+        match self.own_name() {
+            "" if self.network => say(language, Text::HiddenName).into(),
+            "" if self.label.is_empty() => {
+                address(&self.mac)
+            }
+            "" => self.label.into(),
+            name => name.into(),
+        }
+    }
+
+    /// What it is, or else who made it; or how a network is closed.
+    fn sort(&self, language: Language) -> &'static str {
+        self.kind.map_or(self.label, |kind| say(language, kind))
+    }
+
+    /// From 0 to 60: -90 dBm or weaker is nothing, -30 or stronger is all.
+    fn strength(&self) -> i32 {
+        (i32::from(self.rssi) + 90).clamp(0, 60)
+    }
+
+    fn level(&self) -> String {
+        if self.rssi == FAR { "–".into() } else { format!("{} dBm", self.rssi) }
+    }
+
+    fn on_channel(&self, language: Language) -> String {
+        if self.channel == 0 { String::new() } else { format!("{} {}", say(language, Text::Channel), self.channel) }
+    }
+}
+
+/// Two texts with a dot between them, when there are two.
+fn both(first: String, second: &str) -> String {
+    if first.is_empty() || second.is_empty() { first + second } else { format!("{first} · {second}") }
 }
 
 impl Tools {
-    fn view(&self, v: &mut View) {
-        v.head(v.say(Text::Tools), None);
-        let wifi = self.band == Band::Wifi;
-        let tools = [
-            (Text::Wifi, if wifi { Look::Main } else { Look::Plain }),
-            (Text::Mesh, if wifi { Look::Plain } else { Look::Main }),
-        ];
-        let all = self.devices.as_deref().unwrap_or_default();
-        let fit = self.fit(v.wide());
-        let mut y = HEAD;
-        if self.attacks > 0 {
-            let at = rect(EDGE, y, v.w - 2 * EDGE, 30);
-            v.round(at, 9, BAD_SOFT);
-            let text = format!("{} ({})", v.say(Text::UnderAttack), self.attacks);
-            v.line(at.smaller(8), &SMALL, BAD_INK, &text);
-            y += 36;
-        }
-        v.list(y, self.place.fits(fit));
-        for (i, d) in self.place.shown(all, fit) {
-            let icon = Some(if d.mesh { Icon::Chip } else if d.access { Icon::Wifi } else { Icon::Machine });
-            let title = mac_tail(&d.mac);
-            let detail = format!("{} {} · {}", v.say(Text::Channel), d.channel, d.packets);
-            let value = format!("{} dBm", d.rssi);
-            let strong = d.bar >= 50;
-            let row = Row { icon, dim: !strong, title: &title, detail: &detail, value: &value, lit: strong, danger: d.attacks > 0, ..Row::default() };
-            v.row(i, Act::Pick(i as u16), row);
-        }
-        if !self.listening {
-            nothing(v, Some(Icon::Wifi), Text::WirelessOffFirst);
-        } else if self.devices.is_none() || all.is_empty() {
-            nothing(v, Some(Icon::Wifi), if self.devices.is_none() { Text::Listening } else { Text::NoDevices });
-        }
-        v.tools(&tools, self.place.scroll(fit));
+    pub fn new(band: Band) -> Self {
+        Self { band, devices: None, attacks: 0, busy: [0; 13], listening: true, place: Place::default(), open: Vec::new() }
     }
 
-    /// The warning of an attack takes the place of a row.
-    pub fn fit(&self, wide: bool) -> usize {
-        fit(wide) - usize::from(self.attacks > 0)
+    fn at(&self, mac: [u8; 6]) -> Option<&Device> {
+        self.devices.as_deref().unwrap_or_default().iter().find(|d| d.mac == mac)
     }
+
+    /// What somebody looks at, or zeros.
+    pub fn look(&self) -> [u8; 6] {
+        self.open.last().map_or(CHANNELS, |(mac, _)| *mac)
+    }
+
+    /// The rows of the page that is open now.
+    fn rows(&self) -> Vec<Air> {
+        const FACTS: [Text; 11] = [
+            Text::Name,
+            Text::Signal,
+            Text::Closed,
+            Text::Maker,
+            Text::WhatKind,
+            Text::Network,
+            Text::LooksFor,
+            Text::Address,
+            Text::RandomAddress,
+            Text::Attacks,
+            Text::FirstLast,
+        ];
+        let open = self.at(self.look());
+        let mut rows = Vec::new();
+        if let Some(d) = open {
+            rows.extend(FACTS.into_iter().filter(|fact| !self.fact(d, *fact, Language::English).is_empty()).map(Air::Fact));
+        }
+        for (i, d) in self.devices.as_deref().unwrap_or_default().iter().enumerate() {
+            // What talks to a network is on the page of that one.
+            let of = self.at(d.of).filter(|of| of.network && !d.network).map(|of| of.mac);
+            if if self.open.is_empty() { of.is_none() } else { of.is_some() && of == open.map(|d| d.mac) } {
+                rows.push(Air::Seen(i));
+            }
+        }
+        rows
+    }
+
+    /// What is known of it, or nothing.
+    fn fact(&self, d: &Device, what: Text, language: Language) -> String {
+        match what {
+            // Too long for the top of the page.
+            Text::Name if d.own_name().len() > 24 => d.own_name().into(),
+            Text::Signal => both(d.level(), &d.on_channel(language)),
+            Text::Closed if d.network => d.sort(language).into(),
+            Text::Maker if !d.network => d.label.into(),
+            Text::WhatKind if !d.network && d.kind.is_some() => d.sort(language).into(),
+            Text::Network => self.at(d.of).map(|of| of.title(language)).unwrap_or_default(),
+            Text::LooksFor if d.own_name().is_empty() => d.name.text().into(),
+            Text::Address | Text::RandomAddress if (d.random && !d.network) == (what == Text::RandomAddress) => address(&d.mac),
+            Text::Attacks if d.attacks > 0 => format!("{}", d.attacks),
+            Text::FirstLast => {
+                let (before, after) = say(language, Text::Ago).split_once('#').unwrap_or_default();
+                format!("{before}{}, {}{after}", brief(d.first), brief(d.last))
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// How many rows there are; the page has another place for each that is
+    /// open.
+    pub fn count(&self) -> usize {
+        self.rows().len()
+    }
+
+    /// Opens what is on a row.
+    pub fn pick(&mut self, i: u16) {
+        if let Some(d) = self.devices.as_deref().unwrap_or_default().get(usize::from(i)) {
+            self.open.push((d.mac, Place::default()));
+            let place = Place::whole(self.count());
+            if let Some((_, now)) = self.open.last_mut() {
+                *now = place;
+            }
+        }
+    }
+
+    fn view(&self, v: &mut View, ui: &Ui) {
+        let look = self.open.last().map(|(mac, _)| *mac);
+        if look == Some(CHANNELS) {
+            return self.channels(v);
+        }
+        let place = self.open.last().map_or(&self.place, |(_, place)| place);
+        let (rows, fit, high) = (self.rows(), self.fit(v.wide()), v.row_high());
+        let mut y = HEAD;
+        if !self.listening {
+            v.head(v.say(Text::Tools), None);
+            nothing(v, Some(Icon::Wifi), Text::WirelessOffFirst);
+            if ui.status.lock == Lock::Open {
+                v.button(low(v), Act::Say(Text::Wireless), Look::Main, Text::Wireless);
+            }
+            return;
+        }
+        if let Some(mac) = look {
+            v.head(&self.at(mac).map(|d| d.title(v.language)).unwrap_or_default(), None);
+        } else {
+            v.head(v.say(Text::Tools), None);
+            // The longest word gets more of it.
+            let wide = (v.w - 2 * EDGE - 2 * GAP - 28) / 3;
+            let mut x = EDGE;
+            for (band, text, more) in [(Band::Wifi, Text::Wifi, 0), (Band::Bluetooth, Text::Bluetooth, 28), (Band::Mesh, Text::Mesh, 0)] {
+                let look = if band == self.band { Look::Main } else { Look::Plain };
+                v.button(rect(x, y - 2, wide + more, 32), Act::Say(text), look, text);
+                x += wide + more + GAP;
+            }
+            y += 36;
+            if self.attacks >= ATTACK {
+                let at = rect(EDGE, y - 2, v.w - 2 * EDGE, 30);
+                v.round(at, 9, BAD_SOFT);
+                let text = format!("{} ({})", v.say(Text::UnderAttack), self.attacks);
+                v.line(at.smaller(8), &SMALL, BAD_INK, &text);
+                y += 32;
+            }
+        }
+        v.list(y, place.fits(fit));
+        for (i, row) in place.shown(&rows, fit) {
+            let top = y + i as i32 * high;
+            let d = match row {
+                Air::Fact(_) => look.and_then(|mac| self.at(mac)),
+                Air::Seen(number) => self.devices.as_deref().unwrap_or_default().get(*number),
+            };
+            let Some(d) = d else { continue };
+            match row {
+                Air::Fact(what) => v.pair(rect(PAD, top, v.w - 2 * PAD, high), v.say(*what), &self.fact(d, *what, v.language), None),
+                Air::Seen(number) => self.row(v, i, *number as u16, d),
+            }
+            if !matches!(row, Air::Fact(what) if *what != Text::Signal) {
+                v.fill(rect(0, top + high - 1, v.w * d.strength() / 60, 2), ACCENT);
+            }
+        }
+        if rows.is_empty() {
+            v.center(y + 40, &BODY, MUTE, v.say(if self.devices.is_none() { Text::Listening } else { Text::NoDevices }));
+        }
+        if look.is_none() && self.band == Band::Wifi {
+            let at = v.tool(0);
+            let down = v.touch(at, Act::More(0));
+            v.edged(at, 8, if down { PRESSED } else { RAISED }, LINE);
+            for (i, tall) in [8, 16, 5, 12].into_iter().enumerate() {
+                v.fill(rect(at.x + 10 + 5 * i as i32, at.y + 27 - tall, 3, tall), INK);
+            }
+        }
+        v.arrows(TOOL, place.scroll(fit));
+    }
+
+    fn row(&self, v: &mut View, place: usize, i: u16, d: &Device) {
+        let title = d.title(v.language);
+        let sort = d.sort(v.language);
+        let detail = both(d.on_channel(v.language), if sort == title { "" } else { sort });
+        let all = self.devices.as_deref().unwrap_or_default();
+        let below = match all.iter().filter(|of| !of.network && of.of == d.mac).count() {
+            // How strong it is tells that it is there now.
+            0 if d.last > 2 => brief(d.last),
+            0 => String::new(),
+            count => format!("{count} {}", v.say(Text::Clients)),
+        };
+        let icon = match d {
+            Device { network: true, .. } => Icon::Wifi,
+            Device { mesh: true, .. } => Icon::Chip,
+            Device { channel: 0, .. } => Icon::Bluetooth,
+            _ => Icon::Machine,
+        };
+        let (strong, weak) = (d.strength() >= 30, d.strength() < 15);
+        let row = Row { icon: Some(icon), dim: weak, title: &title, detail: &detail, value: &d.level(), below: &below, lit: strong, ..Row::default() };
+        v.row(place, Act::Pick(i), Row { danger: d.attacks >= ATTACK, ..row });
+    }
+
+    /// How busy every channel is.
+    fn channels(&self, v: &mut View) {
+        v.head(v.say(Text::ChannelUse), None);
+        let (wide, foot) = ((v.w - 2 * EDGE) / 13, v.h - 32);
+        let most = self.busy.iter().copied().max().unwrap_or(0).max(20);
+        for (i, busy) in (1..).zip(self.busy) {
+            let x = EDGE + (i - 1) * wide;
+            let tall = (foot - HEAD - 10) * i32::from(busy) / i32::from(most);
+            v.fill(rect(x + 2, foot - tall, wide - 4, tall + 1), ACCENT);
+            v.middle(rect(x, foot + 4, wide, 16), &SMALL, TEXT, &format!("{i}"));
+        }
+    }
+
+    /// The choice at the top takes the place of a row, and so does the warning
+    /// of an attack.
+    pub fn fit(&self, wide: bool) -> usize {
+        fit(wide) - if self.open.is_empty() { 1 + usize::from(self.attacks >= ATTACK) } else { 0 }
+    }
+}
+
+/// "12 s", or "3 min".
+fn brief(seconds: u32) -> String {
+    if seconds < 60 { format!("{seconds} s") } else { format!("{} min", seconds / 60) }
 }
 
 /// Something with its icon and how it is, in the middle of the page. Gives
@@ -1238,10 +1447,14 @@ fn home(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
     }
     v.state(status, HEAD);
     let new = status.lock == Lock::New;
-    let (logo, name) = if v.wide() { (14, 78) } else { (58, 130) };
+    let (logo, name) = if v.wide() { (4, 66) } else { (54, 126) };
     v.logo(logo);
     v.center(name, &TITLE, INK, "espcrypt");
-    v.center(name + 26, &BODY, MUTE, v.say(if new { Text::Welcome } else { Text::Locked }));
+    let y = v.center(name + 24, &BODY, MUTE, v.say(if new { Text::Welcome } else { Text::Locked }));
+    if !new {
+        let why = locked_why(v, &status.why);
+        v.middle(rect(EDGE, y + 2, v.w - 2 * EDGE, SMALL.line()), &SMALL, FAINT, &why);
+    }
     let (left, right) = halves(v);
     let main = rect(EDGE, left.y - GAP - 48, v.w - 2 * EDGE, 48);
     v.button(main, Act::Yes, Look::Main, if new { Text::Start } else { Text::Unlock });
@@ -1251,6 +1464,20 @@ fn home(v: &mut View, ui: &Ui, place: &Place, fit: usize) {
     }
     v.button(left, Act::Say(Text::Settings), Look::Plain, Text::Settings);
     v.button(right, Act::Say(Text::TurnOff), Look::Plain, Text::TurnOff);
+}
+
+fn locked_why(v: &View, why: &Why) -> String {
+    let (text, what) = match why {
+        Why::On => (Text::WhyOn, ""),
+        Why::Quiet(minutes) => (Text::WhyQuiet, &*format!("{minutes}")),
+        Why::Here => (Text::WhyHere, ""),
+        Why::Computer(name) if name.is_empty() => (Text::WhyCable, ""),
+        Why::Computer(name) => (Text::WhyComputer, name.as_str()),
+        Why::Updated => (Text::WhyUpdated, ""),
+        Why::Crashed => (Text::WhyCrashed, ""),
+        Why::Again => (Text::WhyAgain, ""),
+    };
+    v.say(text).replace('#', what)
 }
 
 /// These leave the board only in a backup of everything.

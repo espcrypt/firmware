@@ -92,10 +92,12 @@ pub struct Screen {
 impl Screen {
     /// None when the memory for it is not usable, which is a mistake in the
     /// firmware and not in the board.
-    pub async fn new(parts: Parts) -> Option<Screen> {
+    pub async fn new(parts: Parts, slow: bool) -> Option<Screen> {
         let (_, _, strip, strip_list) = esp_hal::dma_buffers!(0, STRIP_BYTES);
         let (_, _, order, order_list) = esp_hal::dma_buffers!(0, 16);
-        let config = Config::default().with_frequency(Rate::from_mhz(40)).with_mode(Mode::_0);
+        // As fast as the maker of the board sends to it.
+        let speed = Rate::from_mhz(if slow { 40 } else { 80 });
+        let config = Config::default().with_frequency(speed).with_mode(Mode::_0);
         let bus = Spi::new(parts.spi, config).ok()?.with_sck(parts.clock).with_mosi(parts.out).with_dma(parts.dma);
         let mut screen = Screen {
             bus: Some(bus.into_async()),

@@ -4,6 +4,7 @@
 //! what is under a finger, so the two are always the same.
 
 use alloc::string::String;
+use core::ops::Range;
 
 use crate::{
     board::{Battery, Charge, Language, Lock, Radio, Status},
@@ -133,6 +134,8 @@ pub struct Row<'t> {
     pub detail: &'t str,
     /// At the end, such as the value of a setting.
     pub value: &'t str,
+    /// Under that value.
+    pub below: &'t str,
     /// That value stands out.
     pub lit: bool,
     /// Whether it is chosen, where more of them can be.
@@ -148,6 +151,9 @@ const REACH: i32 = 16;
 
 pub struct View<'a> {
     canvas: Option<&'a mut dyn Canvas>,
+    /// The lines that are drawn now, none while it looks for a finger. A page
+    /// is laid out for every strip, and most of that is measuring text.
+    lines: Range<i32>,
     finger: (i32, i32),
     found: Option<Act>,
     /// How far the finger is from that, and whether it is a row of a list.
@@ -173,16 +179,23 @@ impl<'a> View<'a> {
         light: bool,
         pressed: Option<Act>,
     ) -> Self {
-        Self { canvas: Some(canvas), light, pressed, ..View::search((0, 0), size, language) }
+        Self { lines: canvas.lines(), canvas: Some(canvas), light, pressed, ..View::search((0, 0), size, language) }
     }
 
     /// To find what is under a finger.
     pub fn search(finger: (i32, i32), (w, h): (i32, i32), language: Language) -> Self {
-        Self { canvas: None, finger, found: None, away: REACH, on_row: false, pressed: None, language, light: false, w, h, first: HEAD, high: if w > h { 38 } else { 46 }, soon: false }
+        Self { canvas: None, lines: 0..0, finger, found: None, away: REACH, on_row: false, pressed: None, language, light: false, w, h, first: HEAD, high: if w > h { 38 } else { 46 }, soon: false }
     }
 
     pub fn found(&self) -> Option<Act> {
         self.found
+    }
+
+    /// Whether something of this place is drawn now. Letters can be a little
+    /// higher than their place.
+    fn sees(&self, at: Rect) -> bool {
+        const MORE: i32 = 8;
+        at.y - MORE < self.lines.end && at.bottom() + MORE > self.lines.start
     }
 
     pub fn on_row(&self) -> bool {
@@ -268,6 +281,9 @@ impl<'a> View<'a> {
 
     /// A line of text that is cut off when it is too long.
     pub fn line(&mut self, at: Rect, font: &Font, tone: Tone, text: &str) {
+        if !self.sees(at) {
+            return;
+        }
         let y = at.y + (at.h - font.line()) / 2;
         if font.fit(text, at.w) == text.len() {
             return self.text(at.x, y, font, tone, text);
@@ -279,6 +295,9 @@ impl<'a> View<'a> {
 
     /// In the middle, in a smaller letter when it does not fit.
     pub fn middle(&mut self, at: Rect, font: &'static Font, tone: Tone, text: &str) {
+        if !self.sees(at) {
+            return;
+        }
         let font = [font, &BODY, &SMALL].into_iter().find(|font| font.width(text) <= at.w).unwrap_or(&TINY);
         let wide = font.width(text).min(at.w);
         self.line(rect(at.x + (at.w - wide) / 2, at.y, wide, at.h), font, tone, text);
@@ -298,7 +317,9 @@ impl<'a> View<'a> {
         let (left, w) = (EDGE + 4, self.w - 2 * EDGE - 8);
         let mut y = y;
         for line in lines(text, font, w) {
-            self.text(left + (w - font.width(line)) / 2, y, font, tone, line);
+            if self.sees(rect(left, y, w, font.line())) {
+                self.text(left + (w - font.width(line)) / 2, y, font, tone, line);
+            }
             y += font.line();
         }
         y
@@ -341,6 +362,9 @@ impl<'a> View<'a> {
 
     /// One text in the middle of a place, on two lines when it needs them.
     fn words(&mut self, at: Rect, tone: Tone, text: &str) {
+        if !self.sees(at) {
+            return;
+        }
         if SMALL.width(text) <= at.w || !text.contains(' ') || at.h < 2 * SMALL.line() {
             return self.middle(at, &BODY, tone, text);
         }
@@ -460,6 +484,9 @@ impl<'a> View<'a> {
     /// The title takes the room until `end`.
     pub fn title(&mut self, title: &str, end: i32) {
         let down = self.touch(rect(0, 0, 64, HEAD), Act::Back);
+        if !self.sees(rect(0, 0, self.w, HEAD)) {
+            return;
+        }
         self.icon(rect(6, 0, 24, HEAD), Icon::Back, if down { ACCENT } else { TEXT });
         let w = end - 36;
         let font = [&TITLE, &BODY].into_iter().find(|font| font.width(title) <= w).unwrap_or(&SMALL);
@@ -492,6 +519,9 @@ impl<'a> View<'a> {
 
     /// Wireless and the battery, at the end of the top.
     pub fn state(&mut self, status: &Status, high: i32) {
+        if self.canvas.is_some() && !self.sees(rect(0, 0, self.w, high)) {
+            return;
+        }
         let mut x = self.w - EDGE;
         if let Some(battery) = status.battery {
             let mut text = String::new();
@@ -534,6 +564,9 @@ impl<'a> View<'a> {
             self.fill(rect(0, at.y + 1, at.w, high - 1), RAISED);
         }
         self.on_row |= self.found != before;
+        if !self.sees(at) {
+            return;
+        }
         let mut left = at.x + PAD;
         let mut end = at.right() - PAD;
         if let Some(on) = row.mark {
@@ -559,9 +592,14 @@ impl<'a> View<'a> {
             // needs that.
             let most = ((end - left) / 2).max(end - left - 8 - BODY.width(row.title).max(SMALL.width(row.detail)));
             let wide = SMALL.width(row.value).min(most);
-            let line = rect(end - wide, at.y, wide, high);
+            let mut line = rect(end - wide, at.y, wide, high);
+            let under = SMALL.width(row.below).min(most);
+            if under > 0 {
+                self.line(rect(end - under, at.y + high / 2 + 2, under, 16), &SMALL, MUTE, row.below);
+                line = rect(line.x, at.y + high / 2 - 18, wide, 20);
+            }
             self.line(line, &SMALL, if row.lit { ACCENT } else { MUTE }, row.value);
-            end -= wide + 8;
+            end -= wide.max(under) + 8;
         }
         let w = end - left;
         let ink = if row.danger { BAD_INK } else { INK };
@@ -612,6 +650,9 @@ impl<'a> View<'a> {
             self.icon(place, icon, if down { ACCENT } else { MUTE });
             w -= 34;
         }
+        if !self.sees(at) {
+            return;
+        }
         let top = at.y + (at.h - 36) / 2;
         self.line(rect(at.x, top, w, 16), &SMALL, MUTE, name);
         let font = if BODY.width(value) <= w { &BODY } else { &SMALL };
@@ -622,6 +663,9 @@ impl<'a> View<'a> {
     /// below the screen. Words without enough room are only an icon.
     pub fn tools(&mut self, words: &[(Text, Look)], scroll: (bool, bool)) {
         let y = self.h - TOOL - 5;
+        if self.canvas.is_some() && !self.sees(rect(0, y, self.w, TOOL)) {
+            return;
+        }
         let mut room = self.w - 2 * EDGE;
         let count = words.len() as i32;
         if scroll.0 || scroll.1 {

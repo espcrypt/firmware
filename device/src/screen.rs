@@ -3,10 +3,17 @@
 //! shows the question that the command asks.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::{
+    cell::RefCell,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+};
 
 use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal};
+use embassy_sync::{
+    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
+    channel::Channel,
+    signal::Signal,
+};
 use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use esp_hal::{
     Blocking,
@@ -18,7 +25,7 @@ use esp_hal::{
 };
 use espcrypt_touch::{
     Ui,
-    board::{Answer, Battery, Board, Going, Job, Lock, Radio, Reply, Settings, Status},
+    board::{Answer, Battery, Board, Going, Job, Lock, Radio, Reply, Settings, Status, Why, panel},
     gauge::Gauge,
 };
 
@@ -38,6 +45,8 @@ static TURN_OFF: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 static LOCK: AtomicU8 = AtomicU8::new(Lock::Closed as u8);
+/// Since the last time that it was open.
+static WHY: Mutex<CriticalSectionRawMutex, RefCell<Why>> = Mutex::new(RefCell::new(Why::On));
 static NETWORK: AtomicBool = AtomicBool::new(false);
 /// In seconds since the start, and 0 for never.
 static TALKED: AtomicU32 = AtomicU32::new(0);
@@ -55,6 +64,34 @@ static COPIED: AtomicU8 = AtomicU8::new(0);
 /// The same for new firmware that a computer sends, and when the last of it came.
 static UPDATE: AtomicU8 = AtomicU8::new(0);
 static UPDATE_AT: AtomicU32 = AtomicU32::new(0);
+/// Somebody who used the vault less than so many seconds ago uses it now.
+const USES: u32 = 2;
+/// A new page waits this long for what is on it, and is drawn without it after.
+const FILLS: Duration = Duration::from_millis(60);
+
+/// How long something took the last time and at most, in milliseconds.
+struct Took(AtomicU32, AtomicU32);
+
+impl Took {
+    fn add(&self, since: Instant) {
+        let time = since.elapsed().as_millis() as u32;
+        self.0.store(time, Ordering::Relaxed);
+        self.1.fetch_max(time, Ordering::Relaxed);
+    }
+
+    fn told(&self) -> [u32; 2] {
+        [self.0.load(Ordering::Relaxed), self.1.load(Ordering::Relaxed)]
+    }
+}
+
+static PICTURE: Took = Took(AtomicU32::new(0), AtomicU32::new(0));
+static WORK: Took = Took(AtomicU32::new(0), AtomicU32::new(0));
+
+/// For somebody who looks why the screen is slow: a picture, and work for it.
+pub fn times() -> [[u32; 2]; 2] {
+    [PICTURE.told(), WORK.told()]
+}
+
 /// A computer that is quiet for this many seconds is not sending any more.
 const SENDS: u32 = 20;
 /// How many passphrases the work makes a key of, for the progress of it.
@@ -64,9 +101,9 @@ fn seconds() -> u32 {
     Instant::now().as_secs() as u32
 }
 
-fn lately(moment: &AtomicU32) -> bool {
+fn lately(moment: &AtomicU32, span: u32) -> bool {
     let moment = moment.load(Ordering::Relaxed);
-    moment > 0 && seconds() - moment < 60
+    moment > 0 && seconds().saturating_sub(moment) < span
 }
 
 pub fn set_lock(lock: Lock) {
@@ -76,16 +113,34 @@ pub fn set_lock(lock: Lock) {
     }
 }
 
+pub fn is_open() -> bool {
+    LOCK.load(Ordering::Relaxed) == Lock::Open as u8
+}
+
+pub fn set_why(why: Why) {
+    WHY.lock(|kept| kept.replace(why));
+}
+
+pub fn why() -> Why {
+    WHY.lock(|kept| kept.borrow().clone())
+}
+
 pub fn set_network(known: bool) {
     NETWORK.store(known, Ordering::Relaxed);
 }
 
-/// A computer sent a command; `used` when somebody there works with the vault.
-pub fn heard(used: bool) {
+/// A computer sent a command.
+pub fn heard() {
     TALKED.store(seconds().max(1), Ordering::Relaxed);
-    if used {
-        WORKED.store(seconds().max(1), Ordering::Relaxed);
-    }
+}
+
+/// Somebody there did something with the vault.
+pub fn used() {
+    WORKED.store(seconds().max(1), Ordering::Relaxed);
+}
+
+pub fn in_use() -> bool {
+    lately(&WORKED, USES)
 }
 
 pub fn on_cable() {
@@ -99,6 +154,9 @@ pub fn waits(wait: u64) {
 
 /// The pages say so before the board restarts.
 pub fn leaves(going: Going) {
+    if going == Going::Update {
+        crate::crash::expect_other_firmware();
+    }
     GOING.fetch_max(going as u8, Ordering::Relaxed);
 }
 
@@ -160,6 +218,7 @@ impl Board for Device {
         };
         Status {
             lock,
+            why: if lock == Lock::Closed { why() } else { Why::On },
             progress: progress(),
             wait: WAIT_UNTIL.load(Ordering::Relaxed).saturating_sub(seconds()) as u8,
             battery: self.battery,
@@ -167,8 +226,8 @@ impl Board for Device {
             linked: crate::wifi::connected() || crate::ble::connected(),
             time: crate::usage::now(),
             network: NETWORK.load(Ordering::Relaxed),
-            talking: lately(&TALKED),
-            working: lately(&WORKED),
+            talking: lately(&TALKED, 60),
+            working: in_use(),
             question: crate::ask::question(),
             going: match GOING.load(Ordering::Relaxed) {
                 going if going == Going::Restart as u8 => Going::Restart,
@@ -219,7 +278,9 @@ pub async fn work(shared: &'static Shared) {
     loop {
         match select3(JOBS.receive(), SAVE.wait(), TURN_OFF.wait()).await {
             Either3::First(job) => {
+                let since = Instant::now();
                 let reply = alloc::boxed::Box::pin(crate::commands::do_job(shared, job)).await;
+                WORK.add(since);
                 copied(None);
                 counts(1);
                 REPLIES.send(reply).await;
@@ -355,11 +416,15 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
     let mut waking = touch.is_down();
     let held = waking && crate::crash::reset_reason() == "ChipPowerOn";
     let mut light = Light::new(hardware.ledc, hardware.light);
-    let Some(mut screen) = Screen::new(hardware.picture).await else {
+    let mut ui = Ui::new(saved, held);
+    if held {
+        ui.settings.panel |= panel::SLOW;
+    }
+    let slow = ui.settings.panel & panel::SLOW != 0;
+    let Some(mut screen) = Screen::new(hardware.picture, slow).await else {
         return;
     };
     let mut board = Device { battery: None, off: false };
-    let mut ui = Ui::new(saved, held);
     let mut early = Early::new();
     if ui.changed() {
         screen.show(&ui, &mut touch, &mut early).await;
@@ -397,10 +462,16 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
         if ui.light() == 0 {
             light.set(0);
         }
+        if ui.fills() {
+            let _ = with_timeout(FILLS, REPLIES.ready_to_receive()).await;
+            ui.hear(&mut board);
+        }
         photo &= ui.shows_photo();
         if ui.changed() && !photo {
             early.clear();
+            let since = Instant::now();
             screen.show(&ui, &mut touch, &mut early).await;
+            PICTURE.add(since);
             for raw in &early {
                 ui.touch(raw.filter(|_| !waking || held), &mut board);
             }
@@ -411,7 +482,8 @@ pub async fn task(hardware: Hardware, saved: Option<Settings>) {
         if board.off {
             break;
         }
-        while let Either::Second(band) = select(ticker.next(), BANDS.receive()).await {
+        // A page gets what it waits for as soon as that is there.
+        while let Either::Second(band) = select(select(ticker.next(), REPLIES.ready_to_receive()), BANDS.receive()).await {
             if ui.shows_photo() {
                 photo = true;
                 screen.paint(&band).await;

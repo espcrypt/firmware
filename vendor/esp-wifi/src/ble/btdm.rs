@@ -72,6 +72,14 @@ extern "C" fn notify_host_recv(data: *mut u8, len: u16) -> i32 {
 
     let data = unsafe { core::slice::from_raw_parts(data, len as usize) };
 
+    // A scan hears hundreds of advertisements each second, and whoever reads
+    // them can be busy for seconds: those that do not fit are lost, not the memory.
+    if matches!(data, [4, 0x3e, _, 2, ..])
+        && critical_section::with(|cs| super::BT_RECEIVE_QUEUE.borrow_ref(cs).len()) >= 64
+    {
+        return 0;
+    }
+
     let packet = ReceivedPacket {
         data: Box::from(data),
     };

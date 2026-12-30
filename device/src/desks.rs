@@ -577,6 +577,11 @@ pub fn make(spot: &Spot, name: &str, megabytes: u32) -> bool {
     })
 }
 
+/// What a computer calls itself.
+pub fn name(who: [u8; 8]) -> Option<String> {
+    with(|all| all.desks.iter().find(|desk| desk.who == who).map(|desk| desk.name.clone()))
+}
+
 /// The vault of the board is locked: what computers have is not to be seen.
 pub fn forget() {
     with(|all| {

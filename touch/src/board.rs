@@ -4,7 +4,7 @@
 use alloc::{string::String, vec::Vec};
 use zeroize::Zeroizing;
 
-use crate::pen::Calibration;
+use crate::{pen::Calibration, text::Text};
 
 /// Text that leaves no copy behind in memory.
 pub type Secret = Zeroizing<String>;
@@ -33,6 +33,25 @@ pub enum Lock {
     Open,
 }
 
+/// Why the board is locked, for the page that says so.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Why {
+    /// It was turned on.
+    #[default]
+    On,
+    /// Nobody used it for so many minutes.
+    Quiet(u16),
+    /// Somebody did that on its screen.
+    Here,
+    /// A computer, or nothing for the one on the cable without a name.
+    Computer(String),
+    /// It started again: with other firmware, after a crash, or because a
+    /// setting needs that.
+    Updated,
+    Crashed,
+    Again,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Radio {
     #[default]
@@ -44,6 +63,7 @@ pub enum Radio {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Status {
     pub lock: Lock,
+    pub why: Why,
     /// How far the work on the passphrase is, of 100.
     pub progress: Option<u8>,
     /// Seconds to wait after a wrong passphrase, before the next is tried.
@@ -59,7 +79,7 @@ pub struct Status {
     pub network: bool,
     /// A computer asked something in the last minute: the board stays on.
     pub talking: bool,
-    /// A computer used the vault in the last minute: it stays open.
+    /// Somebody at a computer used the vault just now, which counts as a touch.
     pub working: bool,
     pub question: Option<Question>,
     pub going: Going,
@@ -278,7 +298,7 @@ pub enum Job {
     Setup(Secret),
     Unlock(Secret),
     Change { old: Secret, new: Secret },
-    Lock,
+    Lock(Why),
     /// The items of a group with this in their name, `count` from `first` on.
     List { group: Group, only: Only, find: String, first: usize, count: usize },
     /// The tags that logins have.
@@ -343,10 +363,9 @@ pub enum Job {
     /// How much there is on the card.
     Space,
     Format,
-    /// Start or change the listening tools (see crate sniff).
-    Listen(Band),
-    /// The devices heard now.
-    Heard,
+    /// Listen to the air, or keep on with it. With the device that somebody
+    /// looks at, or zeros.
+    Listen(Band, [u8; 6]),
     /// Stop listening.
     Hush,
 }
@@ -379,10 +398,11 @@ pub enum Reply {
     Photo(String),
     /// In megabytes.
     Space { free: u32, total: u32 },
-    /// What the listening tools heard of what `band` says: the devices, how many attack frames in
-    /// all, and whether the radio is actually listening (it needs wireless
-    /// off).
-    Heard { band: Band, devices: Vec<Device>, attacks: u32, listening: bool },
+    /// What the listening tools heard, in a calm order with the strongest
+    /// first; how many frames in a row tried to kick a device off a network;
+    /// how busy every channel of Wi-Fi is; and whether the board listens at
+    /// all, which it only can with wireless off.
+    Heard { band: Band, devices: Vec<Device>, attacks: u32, busy: [u16; 13], listening: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -455,27 +475,73 @@ pub enum Sort {
 /// What the listening tools watch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Band {
-    /// Every Wi-Fi device in the air.
+    /// The networks and what talks to them.
     Wifi,
+    Bluetooth,
     /// Only ESP-NOW and other mesh-style frames.
     Mesh,
 }
 
-/// What a device looks like on the air, for the listening tools.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// A name from the air: at most 32 bytes, and always text that can be shown.
+#[derive(Clone, Copy, Default)]
+pub struct Name {
+    long: u8,
+    text: [u8; 32],
+}
+
+impl Name {
+    pub fn new(raw: &[u8]) -> Self {
+        let mut name = Self::default();
+        let raw = &raw[..raw.len().min(name.text.len())];
+        // Nothing but zeros is how some networks hide theirs.
+        if raw.iter().any(|byte| *byte > 0) {
+            let whole = core::str::from_utf8(raw).is_ok();
+            for (to, byte) in name.text.iter_mut().zip(raw) {
+                *to = if byte.is_ascii_control() || !byte.is_ascii() && !whole { b'?' } else { *byte };
+            }
+            name.long = raw.len() as u8;
+        }
+        name
+    }
+
+    pub fn text(&self) -> &str {
+        core::str::from_utf8(&self.text[..usize::from(self.long)]).unwrap_or_default()
+    }
+}
+
+/// Something in the air, for the listening tools.
+#[derive(Clone, Copy)]
 pub struct Device {
     pub mac: [u8; 6],
-    /// True for an access point, false for something that talks to one.
-    pub access: bool,
+    /// It is a network, and not something that talks to one.
+    pub network: bool,
     pub mesh: bool,
-    /// How strong it came in last, in dBm.
-    pub rssi: i8,
-    /// Smoothed, from 0 (weak) to 100 (very close), for a bar.
-    pub bar: u8,
+    /// The address is not of the maker: it made one up, and mostly changes it.
+    pub random: bool,
     pub channel: u8,
-    pub packets: u32,
+    /// How strong it comes in, in dBm. `FAR` when only the network was heard
+    /// that sends to it.
+    pub rssi: i8,
+    /// Its own, or for something without one the network it looks for.
+    pub name: Name,
+    /// The network it talks to, or zeros.
+    pub of: [u8; 6],
+    /// Who made it; for a network how it is closed, such as WPA2.
+    pub label: &'static str,
+    /// What it is, or that a network is open.
+    pub kind: Option<Text>,
+    /// Frames that kick a device off this network.
     pub attacks: u32,
+    /// So many seconds ago.
+    pub first: u32,
+    pub last: u32,
 }
+
+/// The strength of something that was not heard itself.
+pub const FAR: i8 = i8::MIN;
+/// One such frame is normal when a device leaves. This many right after each
+/// other are not.
+pub const ATTACK: u32 = 5;
 
 /// Something on a computer that uses this board.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -631,6 +697,9 @@ pub mod panel {
     pub const MIRROR: u8 = 4;
     /// Upside down.
     pub const TURNED: u8 = 8;
+    /// It gets its picture at half the speed: for one that cannot keep up,
+    /// after a start with a finger on it.
+    pub const SLOW: u8 = 16;
 }
 
 impl Default for Settings {
@@ -692,7 +761,7 @@ impl Settings {
             dark_after: two(2),
             lock_after: two(4),
             off_after: two(6),
-            panel: s[8] & 15,
+            panel: s[8] & 31,
             wide: s[9] & 2 != 0,
             day: s[9] & 4 != 0,
             ask_inside: s[9] & 8 != 0,

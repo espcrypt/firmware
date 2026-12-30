@@ -9,7 +9,7 @@ use espcrypt_touch::board::{Kind, Problem, Reply, Secret};
 use espcrypt_vault_core::{HEADER_BYTES, NONCE_BYTES, SALT_BYTES, Splitter, Stream, TAG_BYTES, same};
 
 use super::{
-    screen::{done, problem},
+    screen::problem,
     *,
 };
 use crate::{
@@ -465,7 +465,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         // Every part but the last has the same length, with a comma between.
         const PART: u64 = ((NONCE_BYTES + PW_CHUNK + TAG_BYTES).div_ceil(3) * 4) as u64;
         let ok = |outcome: (bool, Option<&'static str>, Value)| if outcome.0 { Ok(()) } else { Err(problem(outcome.1)) };
-        ok(self.pw_write_begin(Some(found.password_bytes as f64)))?;
+        ok(self.pw_write_begin(Some(found.password_bytes as f64), None))?;
         for (index, offset) in (0..found.password_bytes).step_by(PW_CHUNK).enumerate() {
             let from = index as u64 * (PART + 1);
             let len = found.passwords.len.saturating_sub(from).min(PART);

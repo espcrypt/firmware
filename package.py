@@ -76,9 +76,12 @@ def main() -> None:
         sign(chip, elf, recovery, RECOVERY_SIZE)
         if chip in ("esp32", "esp32c6"):
             extra += ["--config", "profile.release.package.sha2.opt-level=3"]
+        # The tasks of the radio take turns this often. With the usual 100 every
+        # question over Wi-Fi waits some 20 ms for its turn.
+        radio = {"ESP_WIFI_CONFIG_TICK_RATE_HZ": "500"} if chip == "esp32" else {}
         packed = recovery.with_suffix(".pack")
         packed.write_bytes(pack(recovery.read_bytes()))
-        elf = cargo("espcrypt", target, features, *extra, ESPCRYPT_RECOVERY=str(packed))
+        elf = cargo("espcrypt", target, features, *extra, ESPCRYPT_RECOVERY=str(packed), **radio)
         symbols = {}
         for line in subprocess.run(["nm", str(elf)], capture_output=True, text=True, check=True).stdout.splitlines():
             fields = line.split()

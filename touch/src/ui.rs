@@ -171,6 +171,8 @@ pub struct Ui {
     seen: u32,
     far: u32,
     idle: u32,
+    /// Ticks since somebody used the vault, here or at a computer.
+    unused: u32,
     /// How long there is no power on the cable.
     loose: u32,
     dark: bool,
@@ -221,6 +223,7 @@ impl Ui {
             seen: 0,
             far: 0,
             idle: 0,
+            unused: 0,
             loose: 0,
             dark: false,
             work: None,
@@ -263,6 +266,12 @@ impl Ui {
     /// Whether there is something new to draw, once.
     pub fn changed(&mut self) -> bool {
         core::mem::take(&mut self.changed)
+    }
+
+    /// The page that is new needs something that the board just began with.
+    /// That is mostly there at once, and then one picture is enough.
+    pub fn fills(&self) -> bool {
+        self.changed && self.work.as_ref().is_some_and(|work| work.text.is_none() && work.age == 0)
     }
 
     pub fn draw(&self, canvas: &mut dyn Canvas) {
@@ -342,7 +351,7 @@ impl Ui {
     pub fn touch(&mut self, raw: Option<Raw>, board: &mut dyn Board) {
         let there = raw.is_some();
         if let Some(raw) = self.pen.feed(raw) {
-            self.idle = 0;
+            (self.idle, self.unused) = (0, 0);
             if self.dark {
                 // The first touch only wakes the screen.
                 self.dark = false;
@@ -533,7 +542,7 @@ impl Ui {
                 self.tell(Text::UpdateStopped);
             }
             if relocked {
-                self.idle = 0;
+                (self.idle, self.unused) = (0, 0);
                 self.relock();
                 if self.work.as_ref().is_some_and(|work| work.text.is_none()) {
                     // Nobody sees the page that this was for.
@@ -725,7 +734,7 @@ impl Ui {
                 if card.wrong.is_some() { self.load_list(board) } else { self.load(Job::HasCard, board) }
             }
             // Keep the air readings fresh, and keep the radio listening.
-            Some(Page::Tools(_)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
+            Some(Page::Tools(page)) if self.idle.is_multiple_of(if page.open.is_empty() { TICKS } else { TICKS / 2 }) && self.message.is_none() => {
                 self.relisten(board);
             }
             _ => {}
@@ -757,23 +766,27 @@ impl Ui {
         if core::mem::take(&mut self.empty) > 0 {
             self.changed = true;
         }
+        // What somebody does with the vault at a computer counts as a touch
+        // here. What an app does by itself does not, nor a question that nobody
+        // answers.
+        let counts = self.status.working || self.open_question().is_none() && self.busy().is_some();
+        self.unused = if counts { 0 } else { self.unused.saturating_add(1) };
         if self.covered() {
             self.idle = 0;
             return;
         }
-        let idle = self.idle;
-        let passed = |time: u16, unit: u32| time > 0 && idle >= u32::from(time) * unit * TICKS;
+        let passed = |ticks: u32, time: u16, unit: u32| time > 0 && ticks >= u32::from(time) * unit * TICKS;
         let open = self.status.lock == Lock::Open;
         let off = if open { self.settings.off_after } else { self.settings.off_after.min(LOCKED_OFF) };
-        let done = passed(off, 60) && !self.status.talking && self.status.battery.is_some();
-        // On the cable it stays on, so that a computer finds it, and only locks.
-        if done && self.loose >= u32::from(off) * 60 * TICKS {
+        // On the cable it stays on, so that a computer finds it.
+        if passed(self.idle.min(self.loose), off, 60) && !self.status.talking && self.status.battery.is_some() {
             return board.turn_off();
         }
-        if open && (done && cable || passed(self.settings.lock_after, 60)) && !self.status.working && self.work.is_none() {
-            self.run(Job::Lock, None, After::Stay, board);
+        let lock = self.settings.lock_after;
+        if open && passed(self.unused, lock, 60) && self.work.is_none() {
+            self.run(Job::Lock(Why::Quiet(lock)), None, After::Stay, board);
         }
-        if !self.dark && !self.setting_up() && passed(self.settings.dark_after, 1) {
+        if !self.dark && !self.setting_up() && passed(self.idle, self.settings.dark_after, 1) {
             self.dark = true;
             self.changed = true;
             while self.pages.last().is_some_and(Page::private) {
@@ -1139,6 +1152,7 @@ impl Ui {
                 list.again();
                 self.load_list(board);
             }
+            Some(Page::Tools(page)) if !page.open.is_empty() => _ = page.open.pop(),
             Some(Page::Card(card)) if card.chosen.is_some() => card.chosen = None,
             Some(Page::Card(card)) if !card.find.is_empty() => {
                 card.open(card.folder.clone());
@@ -1315,7 +1329,7 @@ impl Ui {
                     Text::Machines => Page::Remotes(remotes(Sort::Machine)),
                     Text::Servers => Page::Remotes(remotes(Sort::Server)),
                     Text::Card => Page::Card(CardPage::new(String::new())),
-                    _ => return self.wait(Job::Lock, Text::Locking, After::Stay, board),
+                    _ => return self.wait(Job::Lock(Why::Here), Text::Locking, After::Stay, board),
                 };
                 self.open_page(page);
                 self.refresh(board);
@@ -1696,7 +1710,7 @@ impl Ui {
                 board.save(&self.settings);
             }
             Text::Tools => {
-                self.open_page(Page::Tools(Tools { band: Band::Wifi, devices: None, attacks: 0, listening: true, place: Place::default() }));
+                self.open_page(Page::Tools(Tools::new(Band::Wifi)));
                 self.relisten(board);
             }
             Text::Computers => {
@@ -1723,8 +1737,8 @@ impl Ui {
             return;
         }
         if let Some(Page::Tools(page)) = self.pages.last() {
-            let band = page.band;
-            self.load(Job::Listen(band), board);
+            let job = Job::Listen(page.band, page.look());
+            self.load(job, board);
         }
     }
 
@@ -1732,12 +1746,16 @@ impl Ui {
         let Some(Page::Tools(page)) = self.pages.last_mut() else { return };
         let band = match act {
             Act::Say(Text::Wifi) => Band::Wifi,
+            Act::Say(Text::Bluetooth) => Band::Bluetooth,
             Act::Say(Text::Mesh) => Band::Mesh,
+            Act::Say(text) => return self.menu_act(text, board),
+            Act::Pick(i) => return page.pick(i),
+            Act::More(_) => return page.open.push((pages::CHANNELS, Place::default())),
             _ => return,
         };
         if page.band != band {
-            (page.band, page.devices, page.attacks, page.place) = (band, None, 0, Place::default());
-            self.run(Job::Listen(band), None, After::Stay, board);
+            *page = Tools::new(band);
+            self.run(Job::Listen(band, pages::CHANNELS), None, After::Stay, board);
         }
     }
 
@@ -1856,10 +1874,12 @@ impl Ui {
             (Some(Page::Reading(_, shown, _)), Reply::Text(text)) => *shown = Some(text),
             (Some(Page::Secret(shown)), Reply::Text(text)) => (shown.text, shown.age) = (Some(text), 0),
             // One that was asked before the switch to the other band is of no use.
-            (Some(Page::Tools(page)), Reply::Heard { band, devices, attacks, listening }) if band == page.band => {
-                let count = devices.len();
-                (page.devices, page.attacks, page.listening) = (Some(devices), attacks, listening);
-                page.place.all(count, page.fit(wide));
+            (Some(Page::Tools(page)), Reply::Heard { band, devices, attacks, busy, listening }) if band == page.band => {
+                (page.devices, page.attacks, page.busy, page.listening) = (Some(devices), attacks, busy, listening);
+                let (count, fit) = (page.count(), page.fit(wide));
+                if let Some(place) = self.pages.last_mut().and_then(Page::place) {
+                    place.all(count, fit);
+                }
             }
             (Some(Page::Remotes(page)), Reply::Remotes { mut rows, able, heard }) => {
                 let find = page.find.to_lowercase();

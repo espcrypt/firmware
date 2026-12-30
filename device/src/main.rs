@@ -24,9 +24,9 @@ const RECLAIMED: usize = 20 * 1024;
 
 /// The heap of the ESP32 is what is left of the memory, in pieces.
 #[cfg(feature = "chip-esp32")]
-fn add_heap(start: usize, end: usize) {
+fn add_heap(heap: &esp_alloc::EspHeap, start: usize, end: usize) {
     unsafe {
-        esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+        heap.add_region(esp_alloc::HeapRegion::new(
             start as *mut u8,
             end - start,
             esp_alloc::MemoryCapability::Internal.into(),
@@ -144,6 +144,10 @@ mod led;
 ))]
 mod usb_cdc;
 mod ble;
+#[cfg(feature = "chip-esp32")]
+mod air;
+#[cfg(feature = "chip-esp32")]
+mod scan;
 #[cfg(feature = "chip-esp32")]
 mod sniff;
 mod wifi;
@@ -388,10 +392,10 @@ async fn run(spawner: Spawner) {
             static _heap_start: u8;
             static _heap_end: u8;
         }
-        add_heap(core::ptr::addr_of!(_heap_start) as usize, core::ptr::addr_of!(_heap_end) as usize);
+        add_heap(&esp_alloc::HEAP, core::ptr::addr_of!(_heap_start) as usize, core::ptr::addr_of!(_heap_end) as usize);
         // Right before this is a stack of the ROM, which has no use for it
         // anymore.
-        add_heap(0x3FFE_4350, core::ptr::addr_of!(RECLAIMED_HEAP) as usize + RECLAIMED);
+        add_heap(&esp_alloc::HEAP, 0x3FFE_4350, core::ptr::addr_of!(RECLAIMED_HEAP) as usize + RECLAIMED);
     }
     // The rest goes to the stack: making a P-384 key takes about 67 KB of it.
     #[cfg(feature = "chip-c3")]
@@ -444,15 +448,25 @@ async fn run(spawner: Spawner) {
     // Memory at a fixed place that only Bluetooth needs, or else the other
     // stack of the ROM. The heap takes no more than three pieces.
     #[cfg(feature = "chip-esp32")]
-    if matches!(radio_mode, Some(RadioMode::Bluetooth { .. })) {
-        add_heap(0x3FFE_0440, 0x3FFE_3F20);
+    if matches!(radio_mode, Some(RadioMode::Wifi(_))) {
+        add_heap(&esp_alloc::HEAP, 0x3FFB_0000, 0x3FFC_0000);
     } else {
-        add_heap(0x3FFB_0000, 0x3FFC_0000);
+        add_heap(&esp_alloc::HEAP, 0x3FFE_0440, 0x3FFE_3F20);
+    }
+    // With wireless off the listening tools can start Bluetooth at any time.
+    // The radio gets what that leaves free there.
+    #[cfg(feature = "chip-esp32")]
+    if radio_mode.is_none() {
+        for (start, end) in [(0x3FFB_6388, 0x3FFB_8000), (0x3FFB_9A20, 0x3FFB_DB28), (0x3FFB_DB5C, 0x3FFC_0000)] {
+            add_heap(&wifi::BETWEEN, start, end);
+        }
     }
     #[cfg(feature = "chip-esp32")]
     let (clock, settings) = {
         let clock = screen::recall_time(peripherals.LPWR);
         commands.note_network();
+        // Not before this: opening the storage can restart the board.
+        screen::set_why(crash::why_locked());
         (clock, commands.screen_settings())
     };
     let shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board> =

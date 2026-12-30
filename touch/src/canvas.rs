@@ -2,6 +2,8 @@
 //! There is no memory for a whole picture: it is made in strips, each of them
 //! complete before it goes to the screen, so nothing flickers.
 
+use core::ops::Range;
+
 use crate::font::{Font, Glyph};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +110,10 @@ impl Color {
 }
 
 pub trait Canvas {
+    /// The lines that it takes: what is on others does not have to be drawn.
+    fn lines(&self) -> Range<i32> {
+        i32::MIN..i32::MAX
+    }
     fn fill(&mut self, at: Rect, color: Color);
     /// A rectangle with round corners.
     fn round(&mut self, at: Rect, radius: i32, color: Color);
@@ -144,6 +150,10 @@ impl Strip<'_> {
 }
 
 impl Canvas for Strip<'_> {
+    fn lines(&self) -> Range<i32> {
+        self.top..self.top + self.rows()
+    }
+
     fn fill(&mut self, at: Rect, color: Color) {
         let (left, right) = (at.x.max(0), at.right().min(self.width));
         if left >= right {
