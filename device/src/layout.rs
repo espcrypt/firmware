@@ -4,22 +4,37 @@
 
 use embedded_storage::nor_flash::{ErrorType, MultiwriteNorFlash, NorFlash, ReadNorFlash};
 use esp_nvs::platform::Crc;
-use espcrypt_slots::{MAIN, MAIN_SIZE, RECOVERY, RECOVERY_SIZE, STORAGE, STORAGE_END, STORAGE_SIZE};
+use espcrypt_slots::{Places, STORAGE_SIZE};
 
-const SECOND: usize = MAIN + MAIN_SIZE;
-const THIRD: usize = RECOVERY + RECOVERY_SIZE;
-
-/// Where each piece starts in flash and how long it is, in storage order.
-const PIECES: [(usize, usize); 3] = [
-    (STORAGE, STORAGE_SIZE),
-    (SECOND, RECOVERY - SECOND),
-    (THIRD, STORAGE_END - THIRD),
-];
-
-/// The storage once the recovery is in place.
-pub const LARGE: usize = PIECES[0].1 + PIECES[1].1 + PIECES[2].1;
 /// The storage of a board that still has two slots for the firmware.
 pub const SMALL: usize = STORAGE_SIZE;
+
+/// Set at the start, when the partition table was read.
+#[cfg(feature = "chip-esp32")]
+static WIDE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "chip-esp32")]
+pub fn set(places: Places) {
+    WIDE.store(places == Places::WIDE, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn places() -> Places {
+    #[cfg(feature = "chip-esp32")]
+    if WIDE.load(core::sync::atomic::Ordering::Relaxed) {
+        return Places::WIDE;
+    }
+    Places::USUAL
+}
+
+/// The storage once the recovery is in place.
+pub fn large() -> usize {
+    places().storage().iter().map(|(_, size)| size).sum()
+}
+
+/// Whether the storage has more than its first part.
+pub fn spread() -> bool {
+    crate::storage::nvs_size() > SMALL
+}
 
 pub struct Spread<T>(pub T);
 
@@ -30,7 +45,7 @@ pub type Board = Spread<esp_storage::FlashStorage>;
 /// there without a gap.
 fn place(offset: usize) -> Option<(usize, usize)> {
     let mut start = 0;
-    for (address, size) in PIECES {
+    for (address, size) in places().storage() {
         if offset < start + size {
             return Some((address + offset - start, start + size - offset));
         }
@@ -69,7 +84,7 @@ impl<T: ReadNorFlash> ReadNorFlash for Spread<T> {
     }
 
     fn capacity(&self) -> usize {
-        LARGE
+        large()
     }
 }
 

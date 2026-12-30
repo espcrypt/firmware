@@ -18,6 +18,8 @@ pub struct Request<'a> {
     pub app: Option<Cow<'a, str>>,
     pub private: Option<bool>,
     pub size: Option<f64>,
+    /// `ota_begin` only: how long the image is, when it comes packed.
+    pub whole: Option<f64>,
     #[serde(borrow)]
     pub data: Option<Cow<'a, str>>,
     pub offset: Option<i64>,

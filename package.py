@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
+import lzma
 import os
-import re
 import struct
 import subprocess
 from pathlib import Path
@@ -49,16 +50,10 @@ def sign(chip: str, elf: Path, signed: Path, limit: int) -> None:
 
 
 def pack(image: bytes) -> bytes:
-    """Leaves out long runs of one byte; `Packed` in slots/src/lib.rs reads it."""
-    out, at = struct.pack("<I", len(image)), 0
-    for run_of in re.finditer(rb"(.)\1{31,}", image, re.S):
-        if run_of.start() > at:
-            out += struct.pack("<I", run_of.start() - at) + image[at:run_of.start()]
-        out += struct.pack("<I", len(run_of[0]) | 1 << 31) + run_of[1]
-        at = run_of.end()
-    if at < len(image):
-        out += struct.pack("<I", len(image) - at) + image[at:]
-    return out
+    """Its length, its hash and the image itself; `Packed` in slots/src/lib.rs reads it."""
+    how = {"id": lzma.FILTER_LZMA1, "dict_size": 4096, "lc": 0, "lp": 0, "pb": 0, "nice_len": 273, "depth": 1000}
+    packed = lzma.compress(image, format=lzma.FORMAT_RAW, filters=[how])
+    return struct.pack("<I", len(image)) + hashlib.sha256(image).digest() + packed
 
 
 def main() -> None:

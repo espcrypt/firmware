@@ -1297,11 +1297,11 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::LedSet => self.set_led_levels(request.data.as_deref()),
             // There never was a layout without the recovery for this chip.
             #[cfg(feature = "chip-esp32")]
-            Command::OtaBegin => alloc::boxed::Box::pin(self.update_begin(request.size)).await,
+            Command::OtaBegin => alloc::boxed::Box::pin(self.update_begin(request.size, request.whole)).await,
             #[cfg(feature = "chip-esp32")]
             Command::OtaWrite => self.update_write(request.data.as_deref()),
             #[cfg(feature = "chip-esp32")]
-            Command::OtaEnd => self.update_end(),
+            Command::OtaEnd => alloc::boxed::Box::pin(self.update_end()).await,
             #[cfg(feature = "chip-esp32")]
             Command::OtaAbort => {
                 self.update_stop();
@@ -1420,7 +1420,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     /// Starts the recovery, which takes the update over USB.
     fn recovery(&mut self) -> (bool, Option<&'static str>, Value) {
-        if crate::storage::nvs_size() < crate::layout::LARGE {
+        if !crate::layout::spread() {
             return (false, Some("this board has no recovery yet"), Value::Null);
         }
         let mut chip = crate::settle::Chip(esp_storage::FlashStorage::new());
@@ -1437,7 +1437,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     #[cfg(not(feature = "chip-esp32"))]
     fn ota_begin(&mut self, size: Option<f64>) -> (bool, Option<&'static str>, Value) {
         // The second slot is storage now: only the recovery writes firmware.
-        if crate::storage::nvs_size() >= crate::layout::LARGE {
+        if crate::layout::spread() {
             return (false, Some("updates go through the recovery: update the app"), Value::Null);
         }
         if self.ota_active {
@@ -2847,7 +2847,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         let trigger = Value::Null;
         let heap_free = esp_alloc::HEAP.free();
         #[cfg(feature = "chip-esp32")]
-        let air_updates = crate::storage::nvs_size() >= crate::layout::LARGE && crate::settle::takes_updates();
+        let air_updates = crate::layout::spread() && crate::settle::takes_updates();
         #[cfg(not(feature = "chip-esp32"))]
         let air_updates = false;
         crate::note_heap(heap_free);
@@ -2858,7 +2858,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         // App versions before 0.0.102 write around firmware that refuses their
         // update, straight over most of the storage, but never on a board
         // that names a key block. 255 is no block: it only keeps them away.
-        let spread = crate::storage::nvs_size() >= crate::layout::LARGE;
+        let spread = crate::layout::spread();
         let block = crate::devkey::key_block().map(i32::from).or(spread.then_some(255));
         let chip_key = match self.store.as_ref().map(|store| store.chip_key_status()) {
             Some(key) => serde_json::json!({
@@ -2880,7 +2880,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             // unlocked, and restoring one takes no memory for all of it.
             "itemStore": core::hint::black_box(&ITEM_STORE_MARKER)[0] != 0,
             // Updates go to the recovery, over USB (`recovery` starts it).
-            "recoveryUpdates": crate::storage::nvs_size() >= crate::layout::LARGE,
+            "recoveryUpdates": spread,
+            // The longest firmware that this board has room for.
+            "slotBytes": crate::layout::places().main_size,
             "serial": serial,
             "deviceId": device_id,
             "secureBoot": fuses.secure_boot,
@@ -2955,6 +2957,9 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             "pieces": cfg!(feature = "chip-esp32"),
             // Updates can come in over Wi-Fi and Bluetooth as well.
             "airUpdates": air_updates,
+            // Those can be packed: LZMA without a header, with 0 for lc, lp
+            // and pb and no further back than 8 KB.
+            "airPacked": air_updates,
             "battery": battery,
             "radio": radio,
             "diag": crate::diag::report(),

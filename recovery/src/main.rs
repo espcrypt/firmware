@@ -14,8 +14,7 @@ use esp_hal::time::{Duration, Instant};
 #[cfg(not(feature = "chip-esp32"))]
 type Port = esp_hal::usb_serial_jtag::UsbSerialJtag<'static, esp_hal::Blocking>;
 use espcrypt_slots::{
-    Flash, Image, MAIN, MAIN_SIZE, SECTOR, Slot, clear_request, select, signed_image,
-    update_requested,
+    Flash, Image, MAIN, SECTOR, Slot, clear_request, places, select, signed_image, update_requested,
 };
 #[cfg(feature = "chip-esp32")]
 use espcrypt_slots::staged;
@@ -58,6 +57,10 @@ impl Flash for Chip {
         let mut back = Aligned([0; SECTOR]);
         ReadNorFlash::read(&mut self.0, offset as u32, &mut back.0).map_err(|_| ())?;
         (back.0 == whole.0).then_some(()).ok_or(())
+    }
+
+    fn program(&mut self, offset: usize, data: &[u8]) -> Result<(), ()> {
+        NorFlash::write(&mut self.0, offset as u32, data).map_err(|_| ())
     }
 }
 
@@ -151,7 +154,8 @@ impl Port {
 
 /// Starts the firmware when it is whole and signed.
 fn start_firmware(flash: &mut Chip) {
-    if signed_image(flash, MAIN, MAIN_SIZE).is_some_and(|image: Image| image.is_firmware())
+    let places = places(flash);
+    if signed_image(flash, MAIN, places.main_size).is_some_and(|image: Image| image.fits(places))
         && for_this_chip(flash)
         && clear_request(flash).is_ok()
         && select(flash, Slot::Main).is_ok()
@@ -170,8 +174,8 @@ fn main() -> ! {
     #[cfg(feature = "chip-esp32")]
     let _light = esp_hal::gpio::Output::new(peripherals.GPIO21, esp_hal::gpio::Level::High, Default::default());
     #[cfg(feature = "chip-esp32")]
-    if let Some((id, length)) = staged::requested(&mut flash) {
-        put_in_place(&mut flash, id, length);
+    if let Some(update) = staged::requested(&mut flash) {
+        put_in_place(&mut flash, update);
     }
 
     // It stays only when an update was asked for or there is nothing to start.
@@ -197,8 +201,8 @@ fn main() -> ! {
 /// firmware that is there goes; after a power cut it simply starts again.
 #[cfg(feature = "chip-esp32")]
 #[inline(never)]
-fn put_in_place(flash: &mut Chip, id: u32, length: usize) {
-    if let Some(mut update) = staged::Staged::find(flash, id, length)
+fn put_in_place(flash: &mut Chip, update: staged::Update) {
+    if let Some(mut update) = staged::Staged::find(flash, update)
         && update.check(CHIP_ID).is_some()
     {
         for _ in 0..3 {
@@ -278,7 +282,7 @@ fn serve(mut usb: Port, mut flash: Chip) -> ! {
                 result = status();
                 Ok(())
             }
-            Some(b"ota_begin") => begin(&line, &mut update),
+            Some(b"ota_begin") => begin(&line, &mut update, places(&mut flash).main_size),
             Some(b"ota_write") => write(&line, &mut update, &mut flash),
             Some(b"ota_end") => end(&mut update, &mut flash).inspect(|()| started = true),
             Some(b"ota_abort") => {
@@ -328,8 +332,8 @@ fn status() -> alloc::string::String {
     out
 }
 
-fn begin(line: &[u8], update: &mut Option<alloc::boxed::Box<Update>>) -> Result<(), &'static str> {
-    let size = number(field(line, "size")).filter(|size| (2 * SECTOR..=MAIN_SIZE).contains(size) && size % SECTOR == 0);
+fn begin(line: &[u8], update: &mut Option<alloc::boxed::Box<Update>>, most: usize) -> Result<(), &'static str> {
+    let size = number(field(line, "size")).filter(|size| (2 * SECTOR..=most).contains(size) && size % SECTOR == 0);
     *update = None;
     let size = size.ok_or("firmware image is empty or invalid")?;
     *update = Some(alloc::boxed::Box::new(Update { size, received: 0, first: [0; SECTOR] }));
@@ -380,14 +384,18 @@ fn end(update: &mut Option<alloc::boxed::Box<Update>>, flash: &mut Chip) -> Resu
         fn erase_sector(&mut self, _: usize) -> Result<(), ()> {
             Err(())
         }
+        fn program(&mut self, _: usize, _: &[u8]) -> Result<(), ()> {
+            Err(())
+        }
     }
     let state = update.take().ok_or("no firmware update is running")?;
     if state.received != state.size {
         return Err("firmware image is incomplete");
     }
-    let image = signed_image(&mut Pending(flash, &state.first), MAIN, MAIN_SIZE)
+    let places = places(flash);
+    let image = signed_image(&mut Pending(flash, &state.first), MAIN, places.main_size)
         .ok_or("this firmware is not signed by espcrypt")?;
-    if !image.is_firmware() || image.length != state.size || state.first[12..14] != CHIP_ID {
+    if !image.fits(places) || image.length != state.size || state.first[12..14] != CHIP_ID {
         return Err("this firmware is too old for this board, or not made for it");
     }
     flash.write_sector(MAIN, &state.first).map_err(|()| "writing firmware chunk failed")?;

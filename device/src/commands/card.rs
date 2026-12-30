@@ -15,7 +15,6 @@ use super::{
 use crate::{
     card::{self, File, PIECE, Read, Result, Seek, SeekFrom, Write, wrong},
     screen::copied,
-    usage,
 };
 
 /// The end of the name of such a file.

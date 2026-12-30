@@ -16,10 +16,19 @@
 //! ```
 //!
 //! The partition table keeps the two slots it always had. Only their first
-//! part is used for a program, so no board ever has its table rewritten.
+//! part is used for a program, so no board ever has its table rewritten. With
+//! `long-main` a board goes on from here to the layout of `wide`.
+
+extern crate alloc;
 
 pub mod signature;
 pub mod staged;
+pub mod unpack;
+#[cfg(feature = "long-main")]
+mod wide;
+
+#[cfg(feature = "long-main")]
+pub use wide::places;
 
 use sha2::{Digest, Sha256};
 
@@ -28,6 +37,7 @@ pub const OTADATA: usize = 0x7_0000;
 pub const REQUEST: usize = 0x7_3000;
 pub const MAIN: usize = 0x8_0000;
 /// With `long-main` it goes up to the recovery, and the storage has no part 2.
+/// All of this is before a board has the layout of `wide`: see `places`.
 pub const MAIN_SIZE: usize = if cfg!(feature = "long-main") { RECOVERY - MAIN } else { 0x17_0000 };
 pub const RECOVERY: usize = 0x24_0000;
 pub const RECOVERY_SIZE: usize = 0x2_0000;
@@ -49,12 +59,16 @@ const NAME_AT: usize = 0x50;
 /// In every firmware that knows this layout. Older firmware would take its
 /// storage for a smaller one and lose what is past the end of that.
 pub const LAYOUT_MARKER: [u8; 24] = *b"espcrypt:one-slot:v1:ok!";
+/// In every firmware that also knows the layout of `wide`.
+pub const WIDE_MARKER: [u8; 24] = *b"espcrypt:big-slot:v1:ok!";
 
 pub trait Flash {
     fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), ()>;
     /// Erases the sector and writes `data`, at most a sector, to it.
     fn write_sector(&mut self, offset: usize, data: &[u8]) -> Result<(), ()>;
     fn erase_sector(&mut self, offset: usize) -> Result<(), ()>;
+    /// Writes words over what is there, which only takes bits away.
+    fn program(&mut self, offset: usize, data: &[u8]) -> Result<(), ()>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,20 +77,35 @@ pub enum Slot {
     Recovery,
 }
 
-impl Slot {
-    pub const fn offset(self) -> usize {
-        match self {
-            Slot::Main => MAIN,
-            Slot::Recovery => RECOVERY,
-        }
+/// Where the recovery is, and so what is left for the firmware and the
+/// storage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Places {
+    pub main_size: usize,
+    pub recovery: usize,
+}
+
+impl Places {
+    pub const USUAL: Places = Places { main_size: MAIN_SIZE, recovery: RECOVERY };
+    #[cfg(feature = "long-main")]
+    pub const WIDE: Places = wide::PLACES;
+
+    /// The parts of the storage: where each starts and how long it is.
+    pub const fn storage(self) -> [(usize, usize); 3] {
+        let (second, third) = (MAIN + self.main_size, self.recovery + RECOVERY_SIZE);
+        [(STORAGE, STORAGE_SIZE), (second, self.recovery - second), (third, STORAGE_END - third)]
     }
 
-    pub const fn size(self) -> usize {
-        match self {
-            Slot::Main => MAIN_SIZE,
-            Slot::Recovery => RECOVERY_SIZE,
-        }
+    /// Every page of the storage.
+    pub fn pages(self) -> impl Iterator<Item = usize> {
+        self.storage().into_iter().flat_map(|(start, size)| (start..start + size).step_by(SECTOR))
     }
+}
+
+/// Every board without `long-main` has the same.
+#[cfg(not(feature = "long-main"))]
+pub fn places(_: &mut impl Flash) -> Places {
+    Places::USUAL
 }
 
 pub fn crc32(seed: u32, bytes: &[u8]) -> u32 {
@@ -123,12 +152,49 @@ pub struct Image {
     pub digest: [u8; 32],
     pub recovery: bool,
     pub layout: bool,
+    pub wide: bool,
 }
 
 impl Image {
     /// Firmware that may go in the main slot.
     pub fn is_firmware(&self) -> bool {
         self.layout && !self.recovery
+    }
+
+    /// The same, on a board where everything is in these places.
+    pub fn fits(&self, places: Places) -> bool {
+        self.is_firmware() && self.length <= places.main_size && (self.wide || places == Places::USUAL)
+    }
+}
+
+/// Goes over an image from begin to end, a sector at a time.
+struct Look {
+    hasher: Sha256,
+    recovery: bool,
+    layout: bool,
+    wide: bool,
+}
+
+impl Look {
+    fn new() -> Self {
+        Look { hasher: Sha256::new(), recovery: false, layout: false, wide: false }
+    }
+
+    fn at(&mut self, offset: usize, sector: &[u8; SECTOR]) {
+        self.hasher.update(sector);
+        if offset == 0 {
+            self.recovery = sector[NAME_AT..].starts_with(RECOVERY_NAME.as_bytes());
+        }
+        // Aligned in the image, so it never lies across two sectors.
+        self.layout |= holds(sector, &LAYOUT_MARKER);
+        self.wide |= holds(sector, &WIDE_MARKER);
+    }
+
+    /// With the last sector: `body` is how much came before it.
+    fn end(self, body: usize, signature: &[u8; SECTOR], key: &[u8; 32]) -> Option<Image> {
+        let digest: [u8; 32] = self.hasher.finalize().into();
+        signature::check_by(signature, &digest, key).ok()?;
+        Some(Image { length: body + SECTOR, digest, recovery: self.recovery, layout: self.layout, wide: self.wide })
     }
 }
 
@@ -144,23 +210,13 @@ pub fn signed_image_by(flash: &mut impl Flash, at: usize, limit: usize, key: &[u
         return None;
     }
     let mut sector = [0u8; SECTOR];
-    let mut hasher = Sha256::new();
-    let (mut recovery, mut layout) = (false, false);
-    let mut offset = 0;
-    while offset < body {
+    let mut look = Look::new();
+    for offset in (0..body).step_by(SECTOR) {
         flash.read(at + offset, &mut sector).ok()?;
-        hasher.update(sector);
-        if offset == 0 {
-            recovery = sector[NAME_AT..].starts_with(RECOVERY_NAME.as_bytes());
-        }
-        // Aligned in the image, so it never lies across two sectors.
-        layout |= holds(&sector, &LAYOUT_MARKER);
-        offset += SECTOR;
+        look.at(offset, &sector);
     }
-    let digest: [u8; 32] = hasher.finalize().into();
     flash.read(at + body, &mut sector).ok()?;
-    signature::check_by(&sector, &digest, key).ok()?;
-    Some(Image { length: body + SECTOR, digest, recovery, layout })
+    look.end(body, &sector, key)
 }
 
 fn holds(sector: &[u8], marker: &[u8; 24]) -> bool {
@@ -182,7 +238,10 @@ pub fn copy(flash: &mut impl Flash, from: usize, to: usize, length: usize) -> Re
 
 const ENTRY: usize = 32;
 
-fn entry_sequence(flash: &mut impl Flash, index: usize) -> Option<u32> {
+/// The number of a choice, and whether the firmware or the recovery made it.
+/// The bootloader makes one itself after an install over USB, and marks that
+/// as good.
+fn entry_sequence(flash: &mut impl Flash, index: usize) -> Option<(u32, bool)> {
     let mut entry = [0u8; ENTRY];
     flash.read(OTADATA + index * SECTOR, &mut entry).ok()?;
     let sequence = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
@@ -190,41 +249,49 @@ fn entry_sequence(flash: &mut impl Flash, index: usize) -> Option<u32> {
     let state = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]);
     // 3 and 4: marked invalid or aborted, which the bootloader skips.
     (sequence != 0 && sequence != u32::MAX && crc == crc32(u32::MAX, &entry[..4]) && state != 3 && state != 4)
-        .then_some(sequence)
+        .then_some((sequence, state == u32::MAX))
 }
 
-/// The slot the bootloader starts.
+/// The number of the choice in force.
+fn sequence(flash: &mut impl Flash) -> Option<u32> {
+    entry_sequence(flash, 0).max(entry_sequence(flash, 1)).map(|(sequence, _)| sequence)
+}
+
+/// The slot the bootloader starts. In the table of `wide` both slots are
+/// twice, and the numbers go over all four.
 pub fn selected(flash: &mut impl Flash) -> Slot {
-    let newest = entry_sequence(flash, 0).max(entry_sequence(flash, 1));
-    match newest {
-        Some(sequence) if sequence % 2 == 0 => Slot::Recovery,
+    let slots = if places(flash) == Places::USUAL { 2 } else { 4 };
+    match sequence(flash) {
+        Some(sequence) if sequence % slots != 1 => Slot::Recovery,
         _ => Slot::Main,
     }
 }
 
-/// Has the bootloader start `slot`. The entry in force stays until the new
-/// one is written, so a power cut leaves one of the two choices, never none.
+/// Has the bootloader start `slot`.
 pub fn select(flash: &mut impl Flash, slot: Slot) -> Result<(), ()> {
-    if selected(flash) == slot && chosen(flash) {
-        return Ok(());
-    }
+    if selected(flash) == slot && chosen(flash) { Ok(()) } else { choose(flash, slot) }
+}
+
+/// Writes a choice. The one in force stays until the new one is written, so a
+/// power cut leaves one of the two, never none. The number is right with two
+/// slots in the table and with four.
+fn choose(flash: &mut impl Flash, slot: Slot) -> Result<(), ()> {
     let (first, second) = (entry_sequence(flash, 0), entry_sequence(flash, 1));
-    let newest = first.max(second).unwrap_or(0);
-    let parity = match slot {
+    let want = match slot {
         Slot::Main => 1,
-        Slot::Recovery => 0,
+        Slot::Recovery => 2,
     };
-    let mut sequence = newest + 1;
-    if sequence % 2 != parity {
-        sequence += 1;
+    let mut number = sequence(flash).unwrap_or(0) + 1;
+    while number % 4 != want {
+        number += 1;
     }
     let target = usize::from(first >= second && first.is_some());
     let mut entry = [0xffu8; ENTRY];
-    entry[..4].copy_from_slice(&sequence.to_le_bytes());
+    entry[..4].copy_from_slice(&number.to_le_bytes());
     let crc = crc32(u32::MAX, &entry[..4]);
     entry[28..].copy_from_slice(&crc.to_le_bytes());
     flash.write_sector(OTADATA + target * SECTOR, &entry)?;
-    (selected(flash) == slot).then_some(()).ok_or(())
+    (sequence(flash) == Some(number)).then_some(()).ok_or(())
 }
 
 const REQUEST_MAGIC: [u8; 16] = *b"espcrypt:update!";
@@ -266,15 +333,11 @@ pub fn wipe_requested(flash: &mut impl Flash) -> bool {
 /// Do not go on starting while `wipe_requested` still holds after this: what
 /// is stored from then on would be erased too.
 pub fn wipe(flash: &mut impl Flash) {
-    let parts = [
-        STORAGE..STORAGE + STORAGE_SIZE,
-        MAIN + MAIN_SIZE..RECOVERY,
-        RECOVERY + RECOVERY_SIZE..STORAGE_END,
-    ];
     // Without the layout the other parts belong to the two firmware slots, and
     // this may be running from one of them.
-    let used = if large_storage(flash) { parts.len() } else { 1 };
-    for sector in parts.into_iter().take(used).flat_map(|part| part.step_by(SECTOR)) {
+    let first = STORAGE_SIZE / SECTOR;
+    let used = if large_storage(flash) { usize::MAX } else { first };
+    for sector in places(flash).pages().take(used) {
         for _ in 0..3 {
             if blank(flash, sector) {
                 break;
@@ -311,10 +374,11 @@ fn storage_blank(flash: &mut impl Flash) -> bool {
     })
 }
 
-/// Whether a slot was chosen since the last install over USB, which always
-/// writes the first part of the flash and leaves no choice in it.
+/// Whether the firmware or the recovery chose a slot since the last install
+/// over USB, which always writes the first part of the flash and leaves no
+/// choice in it but that of the bootloader.
 fn chosen(flash: &mut impl Flash) -> bool {
-    entry_sequence(flash, 0).is_some() || entry_sequence(flash, 1).is_some()
+    (0..2).any(|index| entry_sequence(flash, index).is_some_and(|(_, ours)| ours))
 }
 
 /// What to do before the firmware goes on starting.
@@ -328,10 +392,24 @@ pub enum Next {
 /// and keeps the recovery up to date. Runs at every start; without anything
 /// to do it only reads. At every moment the slot that starts holds a whole,
 /// signed image, so a power cut anywhere is made up for at the next start.
-pub fn settle(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32]) -> Next {
+/// `busy` runs before work that takes a while.
+pub fn settle(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32], busy: &mut dyn FnMut()) -> Next {
     if recovery.length() == 0 {
         return Next::Go;
     }
+    let next = settled(flash, recovery, key);
+    #[cfg(feature = "long-main")]
+    if next == Next::Go && large_storage(flash) && places(flash) == Places::USUAL {
+        let ready = selected(flash) == Slot::Main && recovery.matches(flash, RECOVERY);
+        let _ = wide::finish(flash).and_then(|()| if ready { wide::widen(flash, recovery, busy) } else { Err(()) });
+    }
+    #[cfg(not(feature = "long-main"))]
+    let _ = busy;
+    next
+}
+
+fn settled(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32]) -> Next {
+    let places = places(flash);
     // Before this layout the second slot is as large as the first.
     let mut large = large_storage(flash);
     if large && storage_blank(flash) {
@@ -348,12 +426,13 @@ pub fn settle(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32]) -> 
             large = false;
         }
     }
-    if large && selected(flash) == Slot::Main && recovery.matches(flash) {
+    if large && selected(flash) == Slot::Main && recovery.matches(flash, places.recovery) {
         // From now on an empty first part is no reason to erase the others.
         let _ = select(flash, Slot::Main);
         return Next::Go;
     }
     if !large
+        && places == Places::USUAL
         && selected(flash) == Slot::Recovery
         && let Some(own) = signed_image_by(flash, RECOVERY, MAIN_SIZE, key).filter(Image::is_firmware)
     {
@@ -363,7 +442,7 @@ pub fn settle(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32]) -> 
             && select(flash, Slot::Main).is_ok();
         return if moved { Next::Restart } else { Next::Go };
     }
-    if signed_image_by(flash, MAIN, MAIN_SIZE, key).filter(Image::is_firmware).is_none() {
+    if signed_image_by(flash, MAIN, places.main_size, key).filter(Image::is_firmware).is_none() {
         return Next::Go;
     }
     // Only with the firmware itself in the slot that starts may the other
@@ -371,21 +450,20 @@ pub fn settle(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32]) -> 
     if selected(flash) != Slot::Main && select(flash, Slot::Main).is_err() {
         return Next::Go;
     }
-    if !recovery.matches(flash) {
-        if recovery.length() > RECOVERY_SIZE || recovery.write(flash).is_err() || !recovery.matches(flash) {
+    if !recovery.matches(flash, places.recovery) {
+        let fits = recovery.length() <= RECOVERY_SIZE;
+        if !fits || recovery.write(flash, places.recovery).is_err() || !recovery.matches(flash, places.recovery) {
             return Next::Go;
         }
     }
-    if !large && signed_image_by(flash, RECOVERY, RECOVERY_SIZE, key).is_some_and(|image| image.recovery) {
+    if !large && signed_image_by(flash, places.recovery, RECOVERY_SIZE, key).is_some_and(|image| image.recovery) {
         // Pages of an earlier life of this board must not come back as data.
-        for part in [MAIN + MAIN_SIZE..RECOVERY, RECOVERY + RECOVERY_SIZE..STORAGE_END] {
-            for sector in part.step_by(SECTOR) {
-                let mut state = [0u8; 4];
-                if flash.read(sector, &mut state).is_err()
-                    || (state[0] & 1 == 0 && state[1..] == [0xff; 3] && flash.erase_sector(sector).is_err())
-                {
-                    return Next::Go;
-                }
+        for sector in places.pages().skip(STORAGE_SIZE / SECTOR) {
+            let mut state = [0u8; 4];
+            if flash.read(sector, &mut state).is_err()
+                || (state[0] & 1 == 0 && state[1..] == [0xff; 3] && flash.erase_sector(sector).is_err())
+            {
+                return Next::Go;
             }
         }
         let _ = flash.write_sector(LAYOUT, &LAYOUT_MAGIC);
@@ -398,27 +476,11 @@ pub fn settle(flash: &mut impl Flash, recovery: &dyn Source, key: &[u8; 32]) -> 
 
 /// The recovery image the firmware carries along.
 pub trait Source {
+    /// 0 when there is none.
     fn length(&self) -> usize;
-    fn sector(&self, index: usize, out: &mut [u8; SECTOR]);
-
-    fn matches(&self, flash: &mut dyn Reader) -> bool {
-        let (mut want, mut have) = ([0u8; SECTOR], [0u8; SECTOR]);
-        (0..self.length().div_ceil(SECTOR)).all(|index| {
-            self.sector(index, &mut want);
-            flash.read_at(RECOVERY + index * SECTOR, &mut have).is_ok() && want == have
-        })
-    }
-
-    /// The first sector last, as in `copy`.
-    fn write(&self, flash: &mut dyn Reader) -> Result<(), ()> {
-        let mut sector = [0u8; SECTOR];
-        flash.erase_at(RECOVERY)?;
-        for index in (1..self.length().div_ceil(SECTOR)).chain([0]) {
-            self.sector(index, &mut sector);
-            flash.write_at(RECOVERY + index * SECTOR, &sector)?;
-        }
-        Ok(())
-    }
+    /// Whether it is at this place in the flash.
+    fn matches(&self, flash: &mut dyn Reader, at: usize) -> bool;
+    fn write(&self, flash: &mut dyn Reader, at: usize) -> Result<(), ()>;
 }
 
 /// `Flash` in a form `Source` can take without knowing its type.
@@ -440,32 +502,63 @@ impl<F: Flash> Reader for F {
     }
 }
 
-/// An image with its long runs of one byte left out: `length`, then pieces of
-/// a head (top bit set: a run of the byte that follows) and their bytes.
+/// An image as package.py packs it: its length, its SHA-256 and the packed
+/// bytes.
 pub struct Packed(pub &'static [u8]);
+
+/// How far back the packer of the recovery looks.
+const RECOVERY_WINDOW: usize = 4096;
+
+impl Packed {
+    fn split(&self) -> Option<(usize, &'static [u8; 32], &'static [u8])> {
+        let (length, rest) = self.0.split_first_chunk()?;
+        let (digest, bytes) = rest.split_first_chunk()?;
+        Some((u32::from_le_bytes(*length) as usize, digest, bytes))
+    }
+}
 
 impl Source for Packed {
     fn length(&self) -> usize {
-        self.0.first_chunk().map_or(0, |raw| u32::from_le_bytes(*raw) as usize)
+        self.split().map_or(0, |(length, ..)| length)
     }
 
-    fn sector(&self, index: usize, out: &mut [u8; SECTOR]) {
-        out.fill(0xff);
-        let (from, to) = (index * SECTOR, (index + 1) * SECTOR);
-        let (mut at, mut rest) = (0usize, self.0.get(4..).unwrap_or(&[]));
-        while at < to {
-            let Some((head, tail)) = rest.split_first_chunk() else { return };
-            let head = u32::from_le_bytes(*head);
-            let (run, count) = (head >> 31 == 1, (head & 0x7fff_ffff) as usize);
-            let bytes = if run { 1 } else { count };
-            let Some((data, tail)) = tail.split_at_checked(bytes) else { return };
-            let (start, end) = (at.max(from), (at + count).min(to));
-            if start < end {
-                let place = &mut out[start - from..end - from];
-                if run { place.fill(data[0]) } else { place.copy_from_slice(&data[start - at..end - at]) }
+    /// By its hash: this is asked at every start, and unpacking takes longer.
+    fn matches(&self, flash: &mut dyn Reader, at: usize) -> bool {
+        let Some((length, digest, _)) = self.split() else { return false };
+        let mut hasher = Sha256::new();
+        let mut sector = [0u8; SECTOR];
+        for offset in (0..length).step_by(SECTOR) {
+            let part = &mut sector[..SECTOR.min(length - offset)];
+            if flash.read_at(at + offset, part).is_err() {
+                return false;
             }
-            at += count;
-            rest = tail;
+            hasher.update(part);
         }
+        hasher.finalize()[..] == digest[..]
+    }
+
+    /// The first sector last, as in `copy`.
+    fn write(&self, flash: &mut dyn Reader, at: usize) -> Result<(), ()> {
+        let (length, _, mut rest) = self.split().ok_or(())?;
+        let mut from = unpack::Unpack::new(RECOVERY_WINDOW).ok_or(())?;
+        let mut first = [0xffu8; SECTOR];
+        let mut sector = [0xffu8; SECTOR];
+        flash.erase_at(at)?;
+        for offset in (0..length).step_by(SECTOR) {
+            sector.fill(0xff);
+            from.read(&mut sector[..SECTOR.min(length - offset)], |packed| {
+                let (now, later) = rest.split_at(rest.len().min(256));
+                packed.extend_from_slice(now);
+                rest = later;
+                Some(())
+            })
+            .ok_or(())?;
+            if offset == 0 {
+                first = sector;
+            } else {
+                flash.write_at(at + offset, &sector)?;
+            }
+        }
+        flash.write_at(at, &first)
     }
 }

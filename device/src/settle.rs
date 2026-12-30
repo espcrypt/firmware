@@ -4,7 +4,7 @@ use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use esp_bootloader_esp_idf::partitions::{
     AppPartitionSubType, DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table,
 };
-use espcrypt_slots::{FLASH_END, Flash, LAYOUT_MARKER, MAIN, Next, Packed, RECOVERY, SECTOR, signature::RELEASE_KEY};
+use espcrypt_slots::{FLASH_END, Flash, LAYOUT_MARKER, MAIN, Next, Packed, Places, RECOVERY, SECTOR, signature::RELEASE_KEY};
 
 /// The signed recovery for this chip, packed by package.py; empty in a build
 /// without one, which then leaves the board as it is.
@@ -13,6 +13,8 @@ static RECOVERY_IMAGE: Packed = Packed(include_bytes!(concat!(env!("OUT_DIR"), "
 #[repr(align(32))]
 struct Marker([u8; 24]);
 static MARKER: Marker = Marker(LAYOUT_MARKER);
+#[cfg(feature = "chip-esp32")]
+static WIDE_MARKER: Marker = Marker(espcrypt_slots::WIDE_MARKER);
 
 pub struct Chip(pub esp_storage::FlashStorage);
 
@@ -36,6 +38,10 @@ impl Flash for Chip {
         ReadNorFlash::read(&mut self.0, offset as u32, &mut whole.0).map_err(|_| ())?;
         (whole.0[..data.len()] == *data).then_some(()).ok_or(())
     }
+
+    fn program(&mut self, offset: usize, data: &[u8]) -> Result<(), ()> {
+        NorFlash::write(&mut self.0, offset as u32, data).map_err(|_| ())
+    }
 }
 
 /// The two slots and the storage are where every espcrypt board has them.
@@ -50,8 +56,9 @@ fn usual_table(flash: &mut esp_storage::FlashStorage) -> bool {
             entry.offset() as usize == offset && entry.len() as usize == size
         })
     };
-    at(PartitionType::App(AppPartitionSubType::Ota0), MAIN, 0x1c_0000)
-        && at(PartitionType::App(AppPartitionSubType::Ota1), RECOVERY, 0x1c_0000)
+    let programs = at(PartitionType::App(AppPartitionSubType::Ota0), MAIN, 0x1c_0000)
+        && at(PartitionType::App(AppPartitionSubType::Ota1), RECOVERY, 0x1c_0000);
+    (programs || espcrypt_slots::places(&mut Chip(esp_storage::FlashStorage::new())) != Places::USUAL)
         && at(PartitionType::Data(DataPartitionSubType::Nvs), crate::storage::NVS_PARTITION_OFFSET, crate::layout::SMALL)
 }
 
@@ -78,6 +85,8 @@ pub fn takes_updates() -> bool {
 #[inline(never)]
 pub fn run(flash: &mut Chip) -> Option<usize> {
     core::hint::black_box(&MARKER.0);
+    #[cfg(feature = "chip-esp32")]
+    core::hint::black_box(&WIDE_MARKER.0);
     if !usual_table(&mut flash.0) {
         return None;
     }
@@ -91,13 +100,30 @@ pub fn run(flash: &mut Chip) -> Option<usize> {
     if espcrypt_slots::staged::requested(flash).is_some() {
         let _ = espcrypt_slots::clear_request(flash);
     }
-    if espcrypt_slots::settle(flash, &RECOVERY_IMAGE, &RELEASE_KEY) == Next::Restart {
+    // Going over to another layout takes up to half a minute. The screen still
+    // has the picture that says an update is on its way: this gives it light.
+    #[cfg(feature = "chip-esp32")]
+    let mut light = None;
+    let mut busy = || {
+        #[cfg(feature = "chip-esp32")]
+        light.get_or_insert_with(|| {
+            // Safe: the screen starts after this, when it is let go.
+            let pin = unsafe { esp_hal::peripherals::GPIO21::steal() };
+            esp_hal::gpio::Output::new(pin, esp_hal::gpio::Level::High, Default::default())
+        });
+    };
+    if espcrypt_slots::settle(flash, &RECOVERY_IMAGE, &RELEASE_KEY, &mut busy) == Next::Restart {
         esp_hal::system::software_reset();
     }
     #[cfg(feature = "chip-esp32")]
-    RECOVERY_KNOWS.store(
-        espcrypt_slots::Source::length(&RECOVERY_IMAGE) > 0 && espcrypt_slots::Source::matches(&RECOVERY_IMAGE, flash),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    Some(if espcrypt_slots::large_storage(flash) { crate::layout::LARGE } else { crate::layout::SMALL })
+    {
+        use espcrypt_slots::Source;
+        let places = espcrypt_slots::places(flash);
+        crate::layout::set(places);
+        RECOVERY_KNOWS.store(
+            RECOVERY_IMAGE.length() > 0 && RECOVERY_IMAGE.matches(flash, places.recovery),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    Some(if espcrypt_slots::large_storage(flash) { crate::layout::large() } else { crate::layout::SMALL })
 }

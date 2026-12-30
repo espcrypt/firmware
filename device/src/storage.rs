@@ -112,10 +112,10 @@ fn part_key(side: u8, index: usize) -> Key {
 /// How many items this board takes. The list of them is in memory while the
 /// storage is open, and once more while it is saved.
 pub fn item_limit() -> usize {
-    match nvs_size() {
-        crate::layout::LARGE.. if cfg!(feature = "chip-c3") => 500,
-        crate::layout::LARGE.. => espcrypt_vault_core::MAX_ITEMS,
-        _ => 250,
+    match crate::layout::spread() {
+        true if cfg!(feature = "chip-c3") => 500,
+        true => espcrypt_vault_core::MAX_ITEMS,
+        false => 250,
     }
 }
 
@@ -131,7 +131,9 @@ fn store_error(error: Error) -> StoreError {
 /// passwords, passkeys and settings.
 pub fn container_limit() -> usize {
     match nvs_size() {
-        crate::layout::LARGE.. => espcrypt_vault_core::MAX_CONTAINER_BYTES,
+        0x20_0000.. => espcrypt_vault_core::MAX_CONTAINER_BYTES,
+        // A board with a screen: 1 MB.
+        0x10_0000.. => 448 * 1024,
         0x60000.. => 128 * 1024,
         _ => 64 * 1024,
     }
