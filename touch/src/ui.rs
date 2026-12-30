@@ -1378,6 +1378,10 @@ impl Ui {
             Text::Screen => self.open_page(Page::Screen),
             Text::LockAndPower => self.open_page(Page::Power),
             Text::Wireless => self.open_page(Page::Wireless),
+            Text::Inside => {
+                self.settings.ask_inside = !self.settings.ask_inside;
+                board.save(&self.settings);
+            }
             Text::Computers => {
                 self.open_page(Page::Computers(None, 0));
                 self.load(Job::Computers, board);
@@ -1391,7 +1395,8 @@ impl Ui {
                 self.open_page(Page::About(None));
                 self.load(Job::About, board);
             }
-            _ => self.open_page(Page::Sure(Sure { about: String::new(), then: Then::Erase })),
+            Text::EraseAll => self.open_page(Page::Sure(Sure { about: String::new(), then: Then::Erase })),
+            _ => {}
         }
     }
 

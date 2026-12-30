@@ -12,7 +12,7 @@ use espcrypt_vault_core::logins::{self, Change};
 use hkdf::Hkdf;
 
 use super::*;
-use crate::{cbor, desks, pwstore, screen, usage};
+use crate::{cbor, desks, inside, pwstore, screen, usage};
 
 type Outcome = (bool, Option<&'static str>, Value);
 type Shared = SharedDeviceCommands<crate::layout::Board>;
@@ -131,6 +131,17 @@ fn decoded(item: &Value, name: &str) -> Zeroizing<Vec<u8>> {
 
 fn said<'a>(item: &'a Value, name: &str) -> &'a str {
     item.get(name).and_then(Value::as_str).unwrap_or("")
+}
+
+/// The address of a server that the app keeps here, and its key.
+fn server(item: &Value) -> Option<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Server {
+        host: String,
+        key: String,
+    }
+    let server: Server = serde_json::from_slice(&decoded(item, "data")).ok()?;
+    Some((server.host, server.key))
 }
 
 impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
@@ -256,6 +267,10 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         if self.kept.permits.iter().any(|permit| permit.who == self.who && permit.key == id) {
             return true;
         }
+        if !self.asks_inside() && self.is_for_inside(id) {
+            self.kept.permits.push(Permit { who: self.who, key: id, until: Instant::now() + LONGER });
+            return true;
+        }
         match self.boot_button.answered(PATIENCE).await {
             Answer::No => false,
             Answer::Yes => true,
@@ -264,6 +279,37 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 true
             }
         }
+    }
+
+    fn asks_inside(&mut self) -> bool {
+        self.screen_settings().is_some_and(|settings| settings.ask_inside)
+    }
+
+    /// Whether a key is only for servers in the network at home: the app signs
+    /// in to those by itself, many times a day.
+    fn is_for_inside(&mut self, id: i64) -> bool {
+        let Some((_, mut item)) = self.find_id(Some(id), &[KIND_SSH, KIND_KEY]) else {
+            return false;
+        };
+        let public = decoded(&item, "pub");
+        wipe_value(&mut item);
+        let mut found = false;
+        for (place, _) in self.places(&[KIND_FILE]) {
+            let Some(mut item) = self.item(place) else {
+                continue;
+            };
+            let server = (said(&item, "app") == "SERVER").then(|| self::server(&item)).flatten();
+            wipe_value(&mut item);
+            if let Some((host, key)) = server
+                && inside::same_key(&key, &public)
+            {
+                if !inside::inside(&host) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
     }
 
     /// Nothing of an open vault stays behind when it locks.
@@ -279,6 +325,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
     }
 
     pub fn save_screen(&mut self, settings: &[u8]) {
+        self.kept.permits.clear();
         crate::card::set_zone(Settings::from_bytes(settings).zone);
         if let Some(store) = self.store.as_mut() {
             let _ = store.write_blob(&crate::storage::LED_NAMESPACE, &key("screen"), settings);

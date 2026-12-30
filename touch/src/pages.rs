@@ -266,11 +266,12 @@ pub struct Actions {
 }
 
 /// The settings, and whether they are only there while the vault is open.
-const MENU: [(Text, bool); 9] = [
+const MENU: [(Text, bool); 10] = [
     (Text::Screen, false),
     (Text::LockAndPower, false),
     (Text::Wireless, true),
     (Text::Computers, true),
+    (Text::Inside, true),
     (Text::Time, true),
     (Text::ChangePassphrase, true),
     (Text::Language, false),
@@ -439,7 +440,7 @@ fn icon(text: Text) -> Icon {
         Text::Static => Icon::Code,
         Text::Vaults => Icon::Disk,
         Text::Machines | Text::Screen | Text::Computers => Icon::Machine,
-        Text::Servers => Icon::Server,
+        Text::Servers | Text::Inside => Icon::Server,
         Text::Card | Text::NewFolder | Text::Move => Icon::Folder,
         Text::Settings | Text::Direction | Text::SetUpPanel => Icon::Sliders,
         Text::Lock | Text::IntoVault => Icon::Lock,
@@ -1023,11 +1024,12 @@ fn menu_page(v: &mut View, ui: &Ui, top: usize) {
                 Radio::Bluetooth => "Bluetooth",
             }
             .into(),
+            Text::Inside => v.say(if ui.settings.ask_inside { Text::Asks } else { Text::AsksNot }).into(),
             Text::Language => LANGUAGES[ui.settings.language as usize].1.into(),
             Text::Time => ui.status.time.map(|unix| time::show(unix, ui.settings.zone).1).unwrap_or_default(),
             _ => String::new(),
         };
-        v.row(i, Act::Say(text), Row { value: &value, ..entry(v, text) });
+        v.row(i, Act::Say(text), Row { value: &value, next: text != Text::Inside && entry(v, text).next, ..entry(v, text) });
     }
     v.tools(&[], scroll(top, count));
 }

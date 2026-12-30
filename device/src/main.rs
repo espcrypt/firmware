@@ -48,6 +48,8 @@ mod commands;
 #[cfg(feature = "chip-esp32")]
 mod ask;
 #[cfg(feature = "chip-esp32")]
+mod inside;
+#[cfg(feature = "chip-esp32")]
 mod entropy;
 #[cfg(feature = "chip-esp32")]
 mod panel;

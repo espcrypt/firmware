@@ -403,6 +403,8 @@ pub struct Settings {
     pub wide: bool,
     /// Dark letters on a light screen.
     pub day: bool,
+    /// Also ask before a key signs in to a server in the network at home.
+    pub ask_inside: bool,
     /// Only while somebody types letters, so the keys are wider.
     pub wide_keys: bool,
     /// Quarters of an hour from UTC.
@@ -432,6 +434,7 @@ impl Default for Settings {
             panel: panel::BGR | panel::TURNED,
             wide: false,
             day: false,
+            ask_inside: false,
             wide_keys: false,
             zone: 4,
             calibration: Calibration::default(),
@@ -460,7 +463,7 @@ impl Settings {
     /// For the storage of the board.
     pub fn to_bytes(&self) -> Vec<u8> {
         let [dark, lock, off] = [self.dark_after, self.lock_after, self.off_after].map(u16::to_le_bytes);
-        let switches = u8::from(self.wide_keys) | u8::from(self.wide) << 1 | u8::from(self.day) << 2;
+        let switches = u8::from(self.wide_keys) | u8::from(self.wide) << 1 | u8::from(self.day) << 2 | u8::from(self.ask_inside) << 3;
         let mut out = Vec::from([self.language as u8, self.light, dark[0], dark[1], lock[0], lock[1], off[0], off[1]]);
         out.extend([self.panel, switches, self.zone as u8]);
         out.extend(self.calibration.to_bytes());
@@ -483,6 +486,7 @@ impl Settings {
             panel: s[8] & 15,
             wide: s[9] & 2 != 0,
             day: s[9] & 4 != 0,
+            ask_inside: s[9] & 8 != 0,
             wide_keys: s[9] & 1 != 0,
             zone: (s[10] as i8).clamp(-48, 56),
             calibration: Calibration::from_bytes(rest).unwrap_or_default(),
