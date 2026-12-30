@@ -1511,7 +1511,7 @@ impl Ui {
                     self.typed(typing, board);
                 }
             }
-            act => typing.act(act),
+            act => typing.act(act, self.settings.language),
         }
     }
 
@@ -1896,6 +1896,11 @@ impl Ui {
         }
     }
 
+    /// The connection of the board makes room for what is on the page.
+    fn pause(&mut self, board: &mut dyn Board) {
+        self.run(Job::Pause, None, After::Stay, board);
+    }
+
     fn tools_act(&mut self, act: Act, board: &mut dyn Board) {
         let Some(Page::Tools(page)) = self.pages.last_mut() else { return };
         let band = match act {
@@ -1916,7 +1921,7 @@ impl Ui {
                 }
                 return self.sweep(board);
             }
-            Act::Say(text) => return self.menu_act(text, board),
+            Act::Say(Text::Pause) => return self.pause(board),
             Act::Pick(i) => return page.pick(i),
             _ => return,
         };
@@ -1951,8 +1956,8 @@ impl Ui {
     }
 
     fn spectrum_act(&mut self, act: Act, board: &mut dyn Board) {
-        if act == Act::Say(Text::Wireless) {
-            return self.menu_act(Text::Wireless, board);
+        if act == Act::Say(Text::Pause) {
+            return self.pause(board);
         }
         if let Some(Page::Spectrum(page)) = self.pages.last_mut() {
             page.act(act);
@@ -1961,8 +1966,8 @@ impl Ui {
     }
 
     fn scan_act(&mut self, act: Act, board: &mut dyn Board) {
-        if act == Act::Say(Text::Wireless) {
-            return self.menu_act(Text::Wireless, board);
+        if act == Act::Say(Text::Pause) {
+            return self.pause(board);
         }
         if let Some(Page::Scan(page)) = self.pages.last_mut() {
             page.act(act);

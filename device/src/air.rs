@@ -414,13 +414,19 @@ impl Air {
     pub fn advert(&mut self, now: u32, packet: &[u8]) {
         let &[4, 0x3e, _, 2, 1, _, address, a, b, c, d, e, f, long, ref rest @ ..] = packet else { return };
         let Some((data, &[rssi, ..])) = rest.split_at_checked(long.into()) else { return };
-        let (mac, rssi) = ([f, e, d, c, b, a], (rssi as i8).min(0));
+        self.told(now, [a, b, c, d, e, f], address & 1 > 0, data, rssi as i8);
+    }
+
+    /// The same, already taken apart. The address has its last byte first.
+    pub fn told(&mut self, now: u32, mut mac: [u8; 6], random: bool, data: &[u8], rssi: i8) {
+        mac.reverse();
+        let rssi = rssi.min(0);
         if !matches!(self.part, Some(Focus::Device(one)) if one != mac) {
             // Every byte takes 8 microseconds, and there are 16 around it.
-            self.count(rssi, 8 * (16 + u32::from(long)));
+            self.count(rssi, 8 * (16 + data.len() as u32));
         }
         let Some(d) = self.note(now, mac, false, rssi) else { return };
-        d.random = address & 1 > 0;
+        d.random = random;
         for (sort, data) in parts(data, true) {
             match (sort, data) {
                 // Shortened, or whole.

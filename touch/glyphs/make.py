@@ -217,7 +217,7 @@ def signs(name, size, wanted, marks=()):
 
 names = {name: FIRST + len(KEYS) + i for i, name in enumerate(ICONS)}
 signs("icons.bin", 20, lambda code: True, [(LOGO, 29, logo(mark, 20))])
-large = "UNLOCK LOCK CLOCK CODE TERMINAL VM KEY SHIELD WIFI COPY CHECK TRASH EDIT FOLDER FILE EYE PASSWORD DISK SERVER SLIDERS CARD".split()
-signs("large_icons.bin", 32, lambda code: code == FIRST or code in {names[n] for n in large}, [(LOGO, 87, logo(mark, 60))])
+large = "UNLOCK LOCK CLOCK CODE TERMINAL VM KEY SHIELD WIFI BLUETOOTH COPY CHECK TRASH EDIT FOLDER FILE EYE PASSWORD DISK SERVER SLIDERS CARD CHEVRON".split()
+signs("large_icons.bin", 32, lambda code: code in (FIRST, FIRST + 1) or code in {names[n] for n in large}, [(LOGO, 87, logo(mark, 60))])
 write()
 print({name: hex(code) for name, code in names.items()})

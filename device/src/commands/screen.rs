@@ -1084,20 +1084,12 @@ fn asked(there: bool) -> Reply {
 pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
     match job {
         Job::Networks => networks().await,
-        Job::Listen(band, look) => {
-            let reply = crate::sniff::listen(band, look);
-            crate::wifi::SNIFF.signal(());
-            reply
-        }
-        Job::Scan(watch) => {
-            let reply = crate::sniff::scan(watch);
-            crate::wifi::SNIFF.signal(());
-            reply
-        }
-        Job::Spectrum(band, part) => {
-            let reply = crate::sniff::spectrum(band, part);
-            crate::wifi::SNIFF.signal(());
-            reply
+        Job::Listen(band, look) => crate::sniff::listen(band, look),
+        Job::Scan(watch) => crate::sniff::scan(watch),
+        Job::Spectrum(band, part) => crate::sniff::spectrum(band, part),
+        Job::Pause => {
+            crate::sniff::make_room();
+            Reply::Done
         }
         Job::Hush => {
             crate::sniff::end();

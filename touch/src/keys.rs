@@ -1,4 +1,6 @@
-//! The keyboard and the page to type on.
+//! The keyboard and the page to type on. Upright the screen is too narrow for a
+//! keyboard: there it has the keys of an old telephone, large enough for a
+//! finger, and every tap on the same one gives its next letter.
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -26,10 +28,21 @@ pub struct Typing<G> {
     pub show: bool,
     pub layer: Layer,
     pub shift: Shift,
-    /// Large digits in place of letters.
-    pub digits: bool,
+    pub keys: Keys,
     /// The last sign is shown for a moment.
     pub peek: u8,
+    /// The key of a telephone that was tapped last, which of its signs that
+    /// gave, and how long another tap still gives the next one.
+    tapped: Option<(u8, usize, u8)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keys {
+    Text,
+    /// A passphrase: many are only digits, so it begins with those.
+    Code,
+    /// Nothing but digits, such as a date.
+    Digits,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,7 +52,10 @@ pub enum Shift {
     Stay,
 }
 
-const PEEK: u8 = 10;
+/// As long as on an old telephone, and so long that somebody sees which letter
+/// of a secret it became.
+const AGAIN: u8 = 11;
+const PEEK: u8 = AGAIN;
 /// What stays free around the keyboard.
 const FREE: i32 = 4;
 
@@ -58,8 +74,9 @@ impl<G> Typing<G> {
             show: false,
             layer: Layer::Letters,
             shift: Shift::Off,
-            digits: false,
+            keys: Keys::Text,
             peek: 0,
+            tapped: None,
         }
     }
 
@@ -73,21 +90,55 @@ impl<G> Typing<G> {
         typing
     }
 
-    /// The passphrase of this board is only digits: those can be large.
+    /// The passphrase of this board.
     pub fn secret(goal: G, title: Text) -> Self {
-        Self { secret: true, digits: true, ..Self::new(goal, title, 4, 64) }
+        Self { secret: true, keys: Keys::Code, layer: Layer::Digits, ..Self::new(goal, title, 4, 64) }
     }
 
     /// Only digits, such as a date.
     pub fn number(goal: G, title: Text, hint: Text, length: usize) -> Self {
-        Self { digits: true, hint: Some(hint), ..Self::new(goal, title, length, length) }
+        Self { keys: Keys::Digits, hint: Some(hint), ..Self::new(goal, title, length, length) }
     }
 
     pub fn enough(&self) -> bool {
         self.text.len() >= self.least
     }
 
-    pub fn act(&mut self, act: Act) {
+    /// The last sign stays as it is.
+    fn settle(&mut self) {
+        if self.tapped.take().is_some() && self.shift == Shift::Once {
+            self.shift = Shift::Off;
+        }
+    }
+
+    fn tap(&mut self, key: u8, language: Language) {
+        let before = self.tapped.filter(|(was, ..)| *was == key).map(|(_, which, _)| which);
+        if before.is_none() {
+            self.settle();
+        } else {
+            self.text.pop();
+        }
+        let signs = || on_key(self.layer, language, key).1;
+        let count = signs().count();
+        let first = before.map_or(0, |which| which + 1);
+        for which in (first..first + count).map(|which| which % count) {
+            let Some(sign) = signs().nth(which) else { return };
+            let sign = if self.shift != Shift::Off { upper(sign) } else { sign };
+            if self.text.len() + sign.len_utf8() <= self.most {
+                self.text.push(sign);
+                (self.peek, self.wrong, self.tapped) = (PEEK, false, Some((key, which, AGAIN)));
+                return;
+            }
+        }
+    }
+
+    pub fn act(&mut self, act: Act, language: Language) {
+        if let Act::Tap(key) = act {
+            return self.tap(key, language);
+        }
+        if !matches!(act, Act::Show | Act::Erase) {
+            self.settle();
+        }
         match act {
             Act::Key(letter) => {
                 let letter = if self.shift != Shift::Off { upper(letter) } else { letter };
@@ -102,7 +153,7 @@ impl<G> Typing<G> {
             }
             Act::Erase => {
                 self.text.pop();
-                self.peek = 0;
+                (self.peek, self.tapped) = (0, None);
             }
             Act::Shift => {
                 self.shift = match self.shift {
@@ -122,11 +173,19 @@ impl<G> Typing<G> {
 
     /// Ten times a second. Says if something on the screen changed.
     pub fn tick(&mut self) -> bool {
-        if self.peek == 0 {
-            return false;
+        let mut changed = false;
+        if let Some((.., left)) = &mut self.tapped {
+            *left -= 1;
+            if *left == 0 {
+                self.settle();
+                changed = true;
+            }
         }
-        self.peek -= 1;
-        self.peek == 0
+        if self.peek > 0 {
+            self.peek -= 1;
+            changed |= self.peek == 0;
+        }
+        changed
     }
 
     pub fn view(&self, v: &mut View) {
@@ -139,11 +198,15 @@ impl<G> Typing<G> {
             let color = if self.wrong { BAD_INK } else { MUTE };
             let wide = v.w - 2 * EDGE;
             // Letters on their side leave room for one line of it.
-            if self.digits || !v.wide() || SMALL.width(hint) <= wide {
+            if self.keys == Keys::Digits || !v.wide() || SMALL.width(hint) <= wide {
                 y = v.block(EDGE + 2, y + 3, wide, &SMALL, color, hint);
             }
         }
-        if self.digits { self.pad(v, y + 6) } else { self.keyboard(v) }
+        match () {
+            () if self.keys == Keys::Digits || v.wide() && self.layer == Layer::Digits => self.pad(v, y + 6),
+            () if v.wide() => self.keyboard(v),
+            () => self.phone(v, y + 6),
+        }
     }
 
     fn field(&self, v: &mut View, y: i32) {
@@ -173,9 +236,15 @@ impl<G> Typing<G> {
             let letter = sign(i, letter);
             v.text(x, y + (at.h - font.line()) / 2, font, INK, letter.encode_utf8(&mut one));
             one.zeroize();
+            // This one can still become another.
+            if i + 1 == count && self.tapped.is_some() {
+                v.fill(rect(x, y + 32, font.step(letter), 2), ACCENT);
+            }
             x += font.step(letter);
         }
-        v.fill(rect(x + 1, y + 11, 2, 20), ACCENT);
+        if self.tapped.is_none() {
+            v.fill(rect(x + 1, y + 11, 2, 20), ACCENT);
+        }
         if self.secret {
             let down = v.touch(rect(at.right() - 44, y, 44, 42), Act::Show);
             let icon = if self.show { Icon::EyeOff } else { Icon::Eye };
@@ -187,8 +256,10 @@ impl<G> Typing<G> {
     /// each other, or four across on its side.
     fn pad(&self, v: &mut View, top: i32) {
         const SPACE: i32 = 5;
+        const SIDE: i32 = 48 + SPACE;
         let (across, down) = if v.wide() { (4, 3) } else { (3, 4) };
-        let wide = (v.w - 2 * EDGE - (across - 1) * SPACE) / across;
+        let side = if self.keys == Keys::Digits { 0 } else { SIDE };
+        let wide = (v.w - 2 * EDGE - side - (across - 1) * SPACE) / across;
         let high = (v.h - FREE - top - (down - 1) * SPACE) / down;
         let at = |column: i32, row: i32| rect(EDGE + column * (wide + SPACE), top + row * (high + SPACE), wide, high);
         for (i, sign) in ('1'..='9').enumerate() {
@@ -199,6 +270,86 @@ impl<G> Typing<G> {
         other(v, at(erase.0, erase.1), Act::Erase, Icon::Erase, TEXT);
         key(v, at(zero.0, zero.1), Act::Key('0'), "0");
         self.enter(v, at(enter.0, enter.1));
+        if side > 0 {
+            let half = (v.h - FREE - top - SPACE) / 2;
+            let left = v.w - EDGE - SIDE + SPACE;
+            let at = |row: i32| rect(left, top + row * (half + SPACE), SIDE - SPACE, half);
+            word(v, at(0), Act::Layer(Layer::Letters), "abc");
+            word(v, at(1), Act::Layer(Layer::Signs), "#@");
+        }
+    }
+
+    /// The keys of a telephone, and next to them what else a keyboard has.
+    fn phone(&self, v: &mut View, top: i32) {
+        const SPACE: i32 = 5;
+        const SIDE: i32 = 48;
+        let wide = (v.w - 2 * EDGE - SIDE - 3 * SPACE) / 3;
+        let high = (v.h - FREE - top - 3 * SPACE) / 4;
+        let end = v.w - EDGE;
+        let at = |column: i32, row: i32| {
+            let x = EDGE + column * (wide + SPACE);
+            rect(x, top + row * (high + SPACE), if column == 3 { end - x } else { wide }, high)
+        };
+        for number in 0..=9u8 {
+            let place = if number == 0 { at(1, 3) } else { at(i32::from(number - 1) % 3, i32::from(number - 1) / 3) };
+            self.phone_key(v, place, number);
+        }
+        match self.layer {
+            Layer::Letters | Layer::Accents => {
+                let color = if self.shift == Shift::Off { TEXT } else { ACCENT };
+                other(v, at(0, 3), Act::Shift, Icon::Shift, color);
+                if self.shift == Shift::Stay {
+                    let key = at(0, 3);
+                    v.fill(rect(key.x + key.w / 2 - 9, key.bottom() - 9, 18, 2), ACCENT);
+                }
+            }
+            // A finger beside a digit must not put a dot in a passphrase.
+            Layer::Digits if self.keys == Keys::Code => {}
+            Layer::Digits => key(v, at(0, 3), Act::Key('.'), "."),
+            Layer::Signs | Layer::MoreSigns => self.phone_key(v, at(0, 3), OTHERS),
+        }
+        match self.layer {
+            Layer::Digits if self.keys == Keys::Code => {}
+            Layer::Digits => key(v, at(2, 3), Act::Key('-'), "-"),
+            _ => other(v, at(2, 3), Act::Next, Icon::Chevron, if self.tapped.is_some() { ACCENT } else { FAINT }),
+        }
+        other(v, at(3, 0), Act::Erase, Icon::Erase, TEXT);
+        for (row, layer, text) in [(1, Layer::Digits, "123"), (2, Layer::Signs, "#@")] {
+            if self.layer == layer { word(v, at(3, row), Act::Layer(Layer::Letters), "abc") } else { word(v, at(3, row), Act::Layer(layer), text) }
+        }
+        self.enter(v, at(3, 3));
+    }
+
+    fn phone_key(&self, v: &mut View, at: Rect, number: u8) {
+        let mut sign = [0; 4];
+        let digit = char::from(b'0' + number % 10).encode_utf8(&mut sign);
+        if self.layer == Layer::Digits {
+            return key(v, at, Act::Key(char::from(b'0' + number % 10)), digit);
+        }
+        let now = self.tapped.filter(|(key, ..)| *key == number).map(|(_, which, _)| which);
+        let down = v.touch(at.smaller(-2), Act::Tap(number));
+        v.edged(at, 7, if down { ACCENT } else { KEY }, if down || now.is_some() { ACCENT } else { LINE });
+        let (shown, _) = on_key(self.layer, v.language, number);
+        let letters = !matches!(self.layer, Layer::Signs | Layer::MoreSigns);
+        let (ink, soft) = if down { (ON_ACCENT, ON_ACCENT) } else { (INK, MUTE) };
+        let wide = |font: &Font| shown.chars().map(|letter| font.step(letter) + 1).sum::<i32>();
+        let font = if letters || wide(&BODY) > at.w - 10 { &SMALL } else { &BODY };
+        let mut y = at.y + (at.h - font.line()) / 2;
+        if letters {
+            let both = TITLE.line() + font.line() - 4;
+            v.middle(rect(at.x, at.y + (at.h - both) / 2, at.w, TITLE.line()), &TITLE, ink, digit);
+            y = at.y + (at.h - both) / 2 + TITLE.line() - 4;
+        }
+        let sign = |letter: char| if self.shift != Shift::Off { upper(letter) } else { letter };
+        if shown == " " {
+            return v.fill(rect(at.x + at.w / 2 - 12, y + font.line() / 2 + 2, 24, 2), soft);
+        }
+        let mut x = at.x + (at.w - shown.chars().map(|letter| font.step(sign(letter)) + 1).sum::<i32>()) / 2;
+        for (i, letter) in shown.chars().enumerate() {
+            let tone = if now == Some(i) && !down { ACCENT } else if letters { soft } else { ink };
+            v.text(x, y, font, tone, sign(letter).encode_utf8(&mut [0; 4]));
+            x += font.step(sign(letter)) + 1;
+        }
     }
 
     fn enter(&self, v: &mut View, at: Rect) {
@@ -214,7 +365,7 @@ impl<G> Typing<G> {
 
     fn keyboard(&self, v: &mut View) {
         // A finger cannot reach the very edge: the case is higher there.
-        let high = if v.wide() { 33 } else { 43 };
+        let high = 33;
         let top = v.h - FREE - 4 * high;
         let rows = rows(self.layer, v.language);
         let wide = (v.w - 2 * FREE) / 10;
@@ -239,7 +390,7 @@ impl<G> Typing<G> {
                         };
                         other(v, rect(FREE, y, side - FREE, high).smaller(1), Act::Shift, Icon::Shift, color);
                     }
-                    Layer::Signs => word(v, rect(FREE, y, side - FREE, high), Act::Layer(Layer::MoreSigns), "{&}"),
+                    Layer::Signs | Layer::Digits => word(v, rect(FREE, y, side - FREE, high), Act::Layer(Layer::MoreSigns), "{&}"),
                     Layer::MoreSigns => word(v, rect(FREE, y, side - FREE, high), Act::Layer(Layer::Signs), "123"),
                 }
                 other(v, rect(end, y, v.w - FREE - end, high).smaller(1), Act::Erase, Icon::Erase, TEXT);
@@ -252,7 +403,7 @@ impl<G> Typing<G> {
         let (signs, letters) = (at(0, 3), at(3, 6));
         let (comma, space, dot, enter) = (at(6, 8), at(8, 14), at(14, 16), at(16, 20));
         if matches!(self.layer, Layer::Letters | Layer::Accents) {
-            word(v, signs, Act::Layer(Layer::Signs), "123");
+            word(v, signs, Act::Layer(if self.keys == Keys::Code { Layer::Digits } else { Layer::Signs }), "123");
         } else {
             word(v, signs, Act::Layer(Layer::Letters), "abc");
         }
@@ -316,10 +467,47 @@ fn rows(layer: Layer, language: Language) -> [&'static str; 3] {
         (Layer::Letters, Language::German) => ["qwertzuiop", "asdfghjkl", "yxcvbnm"],
         (Layer::Letters, Language::French) => ["azertyuiop", "qsdfghjklm", "wxcvbn'"],
         (Layer::Letters, _) => ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
-        (Layer::Signs, _) => ["1234567890", "@#$_&-+()/", "*\"':;!?"],
+        (Layer::Signs | Layer::Digits, _) => ["1234567890", "@#$_&-+()/", "*\"':;!?"],
         (Layer::MoreSigns, _) => ["[]{}<>^~`|", "\\=%€£§°«»„", "“”–…¿¡•"],
         (Layer::Accents, _) => ["éèêëàâäáåã", "öôóòøùûüúñ", "çîïíßæœ"],
     }
+}
+
+/// The key of a telephone that is in the place of the star.
+const OTHERS: u8 = 10;
+
+/// What stands on a key of a telephone, and all that it gives, one after
+/// another.
+fn on_key(layer: Layer, language: Language, key: u8) -> (&'static str, impl Iterator<Item = char>) {
+    let letters = !matches!(layer, Layer::Signs | Layer::MoreSigns);
+    let shown = if letters {
+        [" ", ".,?!", "abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz", ""]
+    } else {
+        [" –", ".,?!¿¡", "@#&_|", "-+=/\\", "()[]{}", "\"'`“”„", ":;", "*%^~°", "<>«»", "$€£§", "…•"]
+    };
+    // The ones that a language uses go first.
+    let more = match (key, language) {
+        _ if !letters => "",
+        (1, _) => "@-_'/:",
+        (2, Language::German) => "äàâáåãæç",
+        (2, Language::French) => "àâæçäáåã",
+        (2, _) => "áäàâåãæç",
+        (3, Language::French) => "éèêë",
+        (3, _) => "éëèê",
+        (4, Language::French) => "îïí",
+        (4, _) => "íïî",
+        (6, Language::German) => "öóôòøœñ",
+        (6, Language::French) => "ôœöóòøñ",
+        (6, _) => "óöôòøœñ",
+        (7, _) => "ß",
+        (8, Language::German) => "üúùû",
+        (8, Language::French) => "ùûüú",
+        (8, _) => "úüùû",
+        _ => "",
+    };
+    let shown = shown[usize::from(key)];
+    let digit = letters.then_some(char::from(b'0' + key % 10));
+    (shown, shown.chars().chain(digit).chain(more.chars()))
 }
 
 fn upper(letter: char) -> char {

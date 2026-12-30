@@ -32,6 +32,10 @@ pub enum Act {
     /// Has to be held down.
     Hold,
     Key(char),
+    /// A key with more signs: tapping it again gives the next one.
+    Tap(u8),
+    /// The sign of such a key is right, and the same key begins again.
+    Next,
     Erase,
     Shift,
     Layer(Layer),
@@ -43,6 +47,8 @@ pub enum Act {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Layer {
     Letters,
+    /// Only on the keys of a telephone.
+    Digits,
     Signs,
     MoreSigns,
     Accents,

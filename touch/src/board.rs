@@ -456,7 +456,10 @@ pub enum Job {
     Scan(Watch),
     /// The same for the spectrogram, of this part of the air.
     Spectrum(Band, Focus),
-    /// Stop listening.
+    /// The connection of the board makes room for the listening tools, for as
+    /// long as somebody looks.
+    Pause,
+    /// Stop listening. A connection that made room comes back.
     Hush,
     Update(Update),
     /// The firmware on the memory card.
@@ -494,8 +497,8 @@ pub enum Reply {
     Space { free: u32, total: u32 },
     /// What the listening tools heard, in a calm order with the strongest
     /// first; how many frames in a row tried to kick a device off a network;
-    /// and whether the board listens at all, which it only can with wireless
-    /// off.
+    /// and whether the board listens at all. It does not when the connection
+    /// has to make room first.
     Heard { band: Band, devices: Vec<Device>, attacks: u32, listening: bool },
     Signal(Signal),
     Slice(Slice),
@@ -661,7 +664,7 @@ pub struct Signal {
     pub watch: Watch,
     /// In milliseconds, on the clock of the board.
     pub now: u32,
-    /// False when wireless is on.
+    /// False when the connection has to make room first.
     pub listening: bool,
     /// From 1 on.
     pub channels: [Channel; 13],
@@ -693,7 +696,7 @@ pub struct Slice {
     pub part: Focus,
     /// In milliseconds, on the clock of the board.
     pub now: u32,
-    /// False when wireless is on.
+    /// False when the connection has to make room first.
     pub listening: bool,
     /// How much of the time something was on the air, of 1000: on every
     /// channel for all of them, and else at every strength.

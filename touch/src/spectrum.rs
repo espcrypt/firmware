@@ -11,7 +11,7 @@ use crate::{
     canvas::*,
     font::*,
     kit::*,
-    pages::{address, low, nothing},
+    pages::{address, makes_room},
     text::Text,
 };
 
@@ -198,14 +198,10 @@ impl Spectrum {
         self.go(part);
     }
 
-    pub fn view(&self, v: &mut View, status: &Status) {
+    pub fn view(&self, v: &mut View) {
         v.head(v.say(Text::Spectrum), None);
         if !self.listening {
-            nothing(v, Some(Icon::Wifi), Text::WirelessOffFirst);
-            if status.lock == Lock::Open {
-                v.button(low(v), Act::Say(Text::Wireless), Look::Main, Text::Wireless);
-            }
-            return;
+            return makes_room(v, self.band, HEAD);
         }
         self.chosen(v);
         let (top, high) = if v.wide() { (84, 6) } else { (88, 10) };

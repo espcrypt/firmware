@@ -25,11 +25,18 @@ const RECLAIMED: usize = 20 * 1024;
 /// The heap of the ESP32 is what is left of the memory, in pieces.
 #[cfg(feature = "chip-esp32")]
 fn add_heap(heap: &esp_alloc::EspHeap, start: usize, end: usize) {
+    // There is no memory outside of the chip. That word is for the one place
+    // that others can ask for: see wifi::Place.
+    let sort = if (start, end) == wifi::PLACE {
+        esp_alloc::MemoryCapability::External | esp_alloc::MemoryCapability::Internal
+    } else {
+        esp_alloc::MemoryCapability::Internal.into()
+    };
     unsafe {
         heap.add_region(esp_alloc::HeapRegion::new(
             start as *mut u8,
             end - start,
-            esp_alloc::MemoryCapability::Internal.into(),
+            sort,
         ));
     }
 }
@@ -469,14 +476,11 @@ async fn run(spawner: Spawner) {
     // stack of the ROM. The heap takes no more than three pieces.
     #[cfg(feature = "chip-esp32")]
     if matches!(radio_mode, Some(RadioMode::Wifi(_))) {
-        add_heap(&esp_alloc::HEAP, 0x3FFB_0000, 0x3FFC_0000);
+        add_heap(&esp_alloc::HEAP, wifi::PLACE.0, wifi::PLACE.1);
     } else {
         add_heap(&esp_alloc::HEAP, 0x3FFE_0440, 0x3FFE_3F20);
-    }
-    // With wireless off the listening tools can start Bluetooth at any time.
-    // The radio gets what that leaves free there.
-    #[cfg(feature = "chip-esp32")]
-    if radio_mode.is_none() {
+        // Bluetooth runs, or the listening tools can start it at any time. The
+        // radio gets what that leaves free there.
         for (start, end) in [(0x3FFB_6388, 0x3FFB_8000), (0x3FFB_9A20, 0x3FFB_DB28), (0x3FFB_DB5C, 0x3FFC_0000)] {
             add_heap(&wifi::BETWEEN, start, end);
         }
@@ -527,7 +531,9 @@ async fn run(spawner: Spawner) {
         });
         spawner.spawn(screen::task(hardware, settings)).unwrap();
         spawner.spawn(screen::work(shared_commands)).unwrap();
-        spawner.spawn(wifi::sniff_task()).unwrap();
+        if radio_mode.is_none() {
+            spawner.spawn(wifi::sniff_task()).unwrap();
+        }
     }
     crash::stage(crash::Stage::Usb);
     led::set_radio(match &radio_mode {

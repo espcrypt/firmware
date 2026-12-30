@@ -23,7 +23,7 @@ use embassy_futures::{
     select::select4,
 };
 #[cfg(feature = "chip-esp32")]
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex, pipe::Pipe};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
@@ -264,12 +264,18 @@ pub async fn ble_task(
             // Safe: the one before is gone.
             let bt = unsafe { esp_hal::peripherals::BT::steal() };
             let work = Box::pin(run(radio, bt, name.clone(), device_id.clone(), shared));
-            if matches!(select(work, crate::wifi::LOOK.wait()).await, Either::First(())) {
+            let next = select3(work, crate::wifi::LOOK.wait(), crate::sniff::ROOM.wait()).await;
+            if matches!(next, Either3::First(())) {
                 return;
             }
             STARTED.store(false, Ordering::Relaxed);
             TAKEN.store(0, Ordering::Relaxed);
-            crate::wifi::look_with(radio).await;
+            if matches!(next, Either3::Second(())) {
+                crate::wifi::look_with(radio).await;
+            } else {
+                crate::wifi::hear(radio).await;
+                crate::sniff::ROOM.reset();
+            }
         }
     }
 }
@@ -311,14 +317,62 @@ async fn run(
         // Not again at once after an error: that would leave the other tasks
         // no time, until the watchdog resets the board.
         loop {
-            if runner.run().await.is_err() {
+            #[cfg(not(feature = "chip-esp32"))]
+            let ran = runner.run().await;
+            #[cfg(feature = "chip-esp32")]
+            let ran = runner.run_with_handler(&Ear).await;
+            if ran.is_err() {
                 add(&STATS[RUNNER_FAILED], 1);
                 Timer::after_secs(2).await;
             }
         }
     };
     let places = core::array::from_fn::<_, PLACES, _>(|_| Box::pin(place(&air, shared)));
+    #[cfg(feature = "chip-esp32")]
+    let controller = join(controller, listen(&host));
     join(controller, join_array(places)).await;
+}
+
+/// Hears what devices tell to everybody, for the listening tools.
+#[cfg(feature = "chip-esp32")]
+struct Ear;
+
+#[cfg(feature = "chip-esp32")]
+impl EventHandler for Ear {
+    fn on_adv_reports(&self, reports: bt_hci::param::LeAdvReportsIter) {
+        for one in reports.flatten() {
+            if let Ok(mac) = one.addr.raw().try_into() {
+                crate::sniff::told(mac, one.addr_kind == bt_hci::param::AddrKind::RANDOM, one.data, one.rssi);
+            }
+        }
+    }
+}
+
+/// Listens next to the connections: half of the time, so that these go on. The
+/// board does not ask the devices for more.
+#[cfg(feature = "chip-esp32")]
+async fn listen(host: &Host<'_>) {
+    use bt_hci::{
+        cmd::le::{LeSetScanEnable, LeSetScanParams},
+        param::{AddrKind, LeScanKind, ScanningFilterPolicy},
+    };
+    loop {
+        crate::sniff::WAKE.wait().await;
+        if crate::sniff::wanted() != Some(true) {
+            continue;
+        }
+        let (every, open) = (Duration::from_millis(100), Duration::from_millis(50));
+        let how = LeSetScanParams::new(LeScanKind::Passive, every.into(), open.into(), AddrKind::RANDOM, ScanningFilterPolicy::BasicUnfiltered);
+        // Every time that one is heard, and not only the first.
+        if host.command(how).await.is_err() || host.command(LeSetScanEnable::new(true, false)).await.is_err() {
+            crate::sniff::fail();
+            continue;
+        }
+        while crate::sniff::wanted() == Some(true) {
+            Timer::after_millis(250).await;
+        }
+        let _ = host.command(LeSetScanEnable::new(false, false)).await;
+    }
 }
 
 async fn place(air: &Air<'_>, shared: &'static Shared) {

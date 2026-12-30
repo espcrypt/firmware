@@ -37,7 +37,7 @@ use esp_wifi_sys::include::{
 use num_derive::FromPrimitive;
 #[doc(hidden)]
 pub(crate) use os_adapter::*;
-use portable_atomic::{AtomicUsize, Ordering};
+use portable_atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "smoltcp")]
@@ -1713,6 +1713,11 @@ impl WifiDeviceMode {
     }
 
     fn tx_token(&self) -> Option<WifiTxToken> {
+        // The network stack stays while the driver is away for a while.
+        if AWAY.load(Ordering::SeqCst) {
+            return None;
+        }
+
         if !self.can_send() {
             crate::preempt::yield_task();
         }
@@ -2493,6 +2498,7 @@ pub fn new<'d>(
     }
 
     controller.set_power_saving(PowerSaveMode::default())?;
+    AWAY.store(false, Ordering::SeqCst);
 
     Ok((
         controller,
@@ -2518,8 +2524,19 @@ pub struct WifiController<'d> {
     _phantom: PhantomData<&'d ()>,
 }
 
+/// There is no driver now.
+static AWAY: AtomicBool = AtomicBool::new(false);
+
 impl Drop for WifiController<'_> {
     fn drop(&mut self) {
+        AWAY.store(true, Ordering::SeqCst);
+        // These are in memory of the driver. One at a time, because it wants
+        // them back outside of the lock.
+        for queue in [&DATA_QUEUE_RX_STA, &DATA_QUEUE_RX_AP] {
+            while let Some(packet) = queue.with(|queue| queue.pop_front()) {
+                drop(packet);
+            }
+        }
         if let Err(e) = crate::wifi::wifi_deinit() {
             warn!("Failed to cleanly deinit wifi: {:?}", e);
         }
@@ -2829,6 +2846,38 @@ impl WifiController<'_> {
         let result = self.scan_results(max)?;
 
         Ok(result)
+    }
+
+    /// Goes to one channel for so long, for what the sniffer hears there, and
+    /// back to that of the connection. It does not send anything. What
+    /// networks it finds is forgotten.
+    pub async fn visit(&mut self, channel: u8, time: Duration) -> Result<(), WifiError> {
+        // Also when whoever waits for this gives up first.
+        struct Visit(bool);
+        impl Drop for Visit {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.0 {
+                        include::esp_wifi_scan_stop();
+                    }
+                    include::esp_wifi_clear_ap_list();
+                }
+            }
+        }
+
+        Self::clear_events(WifiEvent::ScanDone);
+        let config = ScanConfig {
+            channel: Some(channel),
+            show_hidden: true,
+            scan_type: ScanTypeConfig::Passive(time),
+            ..Default::default()
+        };
+        esp_wifi_result!(wifi_start_scan(false, config))?;
+        let mut visit = Visit(false);
+        WifiEventFuture::new(WifiEvent::ScanDone).await;
+        visit.0 = true;
+
+        Ok(())
     }
 
     /// Async version of [`crate::wifi::WifiController`]'s `start` method

@@ -309,7 +309,9 @@ texts! {
     Channel "Ch." "Kan." "Kan." "Can."
     Attacks "Kick-off frames" "Wegschop-frames" "Rauswurf-Frames" "Trames d'éjection"
     UnderAttack "Network under attack" "Netwerk aangevallen" "Netzwerk angegriffen" "Réseau attaqué"
-    WirelessOffFirst "Turn wireless off on the board to listen to the air." "Zet draadloos uit om te luisteren wat er in de lucht is." "Schalte Funk am Gerät aus, um die Luft abzuhören." "Désactive le sans-fil sur la carte pour écouter l'air."
+    PauseWifi "The radio cannot do this together with Wi-Fi. Wi-Fi stops as long as you look, and then comes back." "De radio kan dit niet tegelijk met Wi-Fi. Zolang je kijkt staat Wi-Fi stil, daarna komt het vanzelf terug." "Das geht nicht zusammen mit WLAN. Es pausiert, solange du schaust, und kommt dann von selbst zurück." "Impossible en même temps que le Wi-Fi. Il s'arrête tant que tu regardes, puis revient tout seul."
+    PauseBluetooth "The radio cannot do this together with Bluetooth. Bluetooth stops as long as you look, and then comes back." "De radio kan dit niet tegelijk met Bluetooth. Zolang je kijkt staat Bluetooth stil, daarna komt het vanzelf terug." "Das geht nicht zusammen mit Bluetooth. Es pausiert, solange du schaust, und kommt dann von selbst zurück." "Impossible en même temps que le Bluetooth. Il s'arrête tant que tu regardes, puis revient tout seul."
+    Pause "Pause for now" "Tijdelijk pauzeren" "Kurz pausieren" "Mettre en pause"
     Listening "Listening…" "Aan het luisteren…" "Höre mit…" "À l'écoute…"
     NoDevices "Nothing heard yet" "Nog niets gehoord" "Noch nichts gehört" "Rien entendu encore"
 

@@ -270,7 +270,7 @@ pub struct Tools {
     pub band: Band,
     pub devices: Option<Vec<Device>>,
     pub attacks: u32,
-    /// False when wireless is on and the radio cannot listen.
+    /// False when the connection of the board has to make room first.
     pub listening: bool,
     pub place: Place,
     /// What somebody looks at, and on top of that a device of that network.
@@ -665,9 +665,9 @@ impl Page {
             Page::FirmwareFiles(files, place) => firmware::files_page(v, files, ui.status.firmware.own, place, fit),
             Page::Sure(sure) => sure.view(v, ui),
             Page::Remotes(page) => page.view(v),
-            Page::Tools(page) => page.view(v, ui),
-            Page::Scan(page) => page.view(v, &ui.status),
-            Page::Spectrum(page) => page.view(v, &ui.status),
+            Page::Tools(page) => page.view(v),
+            Page::Scan(page) => page.view(v),
+            Page::Spectrum(page) => page.view(v),
             Page::Remote(remote, able) => remote_page(v, remote, able),
             Page::NewVault(new) => new.view(v),
             Page::Card(page) => page.view(v),
@@ -1056,31 +1056,32 @@ impl Tools {
         }
     }
 
-    fn view(&self, v: &mut View, ui: &Ui) {
+    fn bands(&self, v: &mut View) {
+        // The longest word gets more of it.
+        let wide = (v.w - 2 * EDGE - 2 * GAP - 28) / 3;
+        let mut x = EDGE;
+        for (band, text, more) in [(Band::Wifi, Text::Wifi, 0), (Band::Bluetooth, Text::Bluetooth, 28), (Band::Mesh, Text::Mesh, 0)] {
+            let look = if band == self.band { Look::Main } else { Look::Plain };
+            v.button(rect(x, HEAD - 2, wide + more, 32), Act::Say(text), look, text);
+            x += wide + more + GAP;
+        }
+    }
+
+    fn view(&self, v: &mut View) {
         let look = self.open.last().map(|(mac, _)| *mac);
         let place = self.open.last().map_or(&self.place, |(_, place)| place);
         let (rows, fit, high) = (self.rows(), self.fit(v.wide()), v.row_high());
         let mut y = HEAD;
         if !self.listening {
             v.head(v.say(Text::Tools), None);
-            nothing(v, Some(Icon::Wifi), Text::WirelessOffFirst);
-            if ui.status.lock == Lock::Open {
-                v.button(low(v), Act::Say(Text::Wireless), Look::Main, Text::Wireless);
-            }
-            return;
+            self.bands(v);
+            return makes_room(v, self.band, HEAD + 36);
         }
         if let Some(mac) = look {
             v.head(&self.at(mac).map(|d| d.title(v.language)).unwrap_or_default(), None);
         } else {
             v.head(v.say(Text::Tools), None);
-            // The longest word gets more of it.
-            let wide = (v.w - 2 * EDGE - 2 * GAP - 28) / 3;
-            let mut x = EDGE;
-            for (band, text, more) in [(Band::Wifi, Text::Wifi, 0), (Band::Bluetooth, Text::Bluetooth, 28), (Band::Mesh, Text::Mesh, 0)] {
-                let look = if band == self.band { Look::Main } else { Look::Plain };
-                v.button(rect(x, y - 2, wide + more, 32), Act::Say(text), look, text);
-                x += wide + more + GAP;
-            }
+            self.bands(v);
             y += 36;
             if self.attacks >= ATTACK {
                 let at = rect(EDGE, y - 2, v.w - 2 * EDGE, 30);
@@ -1383,6 +1384,21 @@ pub fn nothing(v: &mut View, icon: Option<Icon>, text: Text) {
         return;
     }
     nothing_yet(v, icon, text);
+}
+
+/// The radio is busy with the connection of the board, and the page wants it
+/// for this.
+pub fn makes_room(v: &mut View, band: Band, y: i32) {
+    let (icon, why) = if band == Band::Bluetooth { (Icon::Wifi, Text::PauseWifi) } else { (Icon::Bluetooth, Text::PauseBluetooth) };
+    let mut y = y + if v.wide() { 2 } else { 12 };
+    if !v.wide() {
+        let at = rect((v.w - 64) / 2, y, 64, 64);
+        v.round(at, 16, SOFT);
+        v.large_icon(at, icon, ACCENT);
+        y += 76;
+    }
+    v.center(y, &BODY, MUTE, v.say(why));
+    v.button(low(v), Act::Say(Text::Pause), Look::Main, Text::Pause);
 }
 
 /// The same, for something under it.

@@ -6,11 +6,11 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use crate::{
     TICKS,
-    board::{Channel, FAR, Lock, Point, Signal, Status, Watch},
+    board::{Band, Channel, FAR, Point, Signal, Watch},
     canvas::*,
     font::*,
     kit::*,
-    pages::{Place, low, nothing},
+    pages::{Place, makes_room},
     text::Text,
     verdict::{BUSY, Load, Said, Verdict, judge},
 };
@@ -689,14 +689,10 @@ fn badge(v: &mut View, x: i32, middle: i32, line: usize, tone: Tone) {
 }
 
 impl Scan {
-    pub fn view(&self, v: &mut View, status: &Status) {
+    pub fn view(&self, v: &mut View) {
         if self.heard.as_ref().is_some_and(|heard| !heard.listening) {
             v.head(v.say(Text::SignalScan), None);
-            nothing(v, Some(Icon::Wifi), Text::WirelessOffFirst);
-            if status.lock == Lock::Open {
-                v.button(low(v), Act::Say(Text::Wireless), Look::Main, Text::Wireless);
-            }
-            return;
+            return makes_room(v, Band::Wifi, HEAD);
         }
         if let Some(channel) = self.channel {
             return self.one_channel(v, channel);

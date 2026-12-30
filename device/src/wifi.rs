@@ -389,9 +389,16 @@ pub fn start(
     settings: Settings,
     shared: &'static Shared,
 ) -> bool {
+    #[cfg(feature = "chip-esp32")]
+    OWN_PLACE.store(true, Ordering::Relaxed);
     let Ok((wifi, interfaces)) = esp_wifi::wifi::new(controller, radio) else {
         return false;
     };
+    let sta = interfaces.sta;
+    #[cfg(feature = "chip-esp32")]
+    let ears = Ears { controller, sniffer: interfaces.sniffer, aside: Default::default() };
+    #[cfg(not(feature = "chip-esp32"))]
+    let ears = Ears;
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
     // A lost request for an address is repeated after 2 and 1 seconds, not
     // after the default 10 and 5.
@@ -399,7 +406,7 @@ pub fn start(
     dhcp.retry_config.discover_timeout = dhcp.retry_config.discover_timeout / 5;
     dhcp.retry_config.initial_request_timeout = dhcp.retry_config.initial_request_timeout / 5;
     let (stack, runner) = embassy_net::new(
-        interfaces.sta,
+        sta,
         embassy_net::Config::dhcpv4(dhcp),
         #[cfg(not(feature = "chip-esp32"))]
         RESOURCES.init(StackResources::new()),
@@ -412,7 +419,7 @@ pub fn start(
     );
     let Settings { network, spare, name, device_id } = settings;
     set_spare(spare);
-    let spawned = spawner.spawn(link_task(wifi, network)).is_ok()
+    let spawned = spawner.spawn(link_task(wifi, network, ears)).is_ok()
         && spawner.spawn(net_task(runner)).is_ok()
         && spawner.spawn(address_task(stack)).is_ok()
         && spawner
@@ -438,7 +445,7 @@ fn tailnet(_: &Spawner, _: Stack<'static>, _: &'static Shared, _: &str, _: &str)
 }
 
 #[embassy_executor::task]
-async fn link_task(mut wifi: WifiController<'static>, network: Network) {
+async fn link_task(mut wifi: WifiController<'static>, network: Network, mut ears: Ears) {
     if !choose(&mut wifi, &network, false) {
         return;
     }
@@ -494,6 +501,19 @@ async fn link_task(mut wifi: WifiController<'static>, network: Network) {
                 if LOOK.try_take().is_some() {
                     look(&mut wifi).await;
                 }
+                #[cfg(feature = "chip-esp32")]
+                match crate::sniff::wanted() {
+                    Some(_) if crate::sniff::has_room() => break,
+                    Some(false) => {
+                        if !awake {
+                            awake = wifi.set_power_saving(PowerSaveMode::None).is_ok();
+                        }
+                        if ears.aside.turn(&mut wifi, &mut ears.sniffer).await {
+                            continue;
+                        }
+                    }
+                    _ => ears.aside.end(&mut ears.sniffer),
+                }
                 let next = select3(
                     wifi.wait_for_event(WifiEvent::StaDisconnected),
                     TRAFFIC.wait(),
@@ -513,6 +533,14 @@ async fn link_task(mut wifi: WifiController<'static>, network: Network) {
             CONNECTED.store(false, Ordering::Relaxed);
             Timer::after_secs(1).await;
         }
+        #[cfg(feature = "chip-esp32")]
+        {
+            ears.aside.end(&mut ears.sniffer);
+            if crate::sniff::wanted().is_some() && crate::sniff::has_room() {
+                wifi = ears.make_room(wifi, &network).await;
+                failed = 0;
+            }
+        }
         heat.check();
         if heat.too_much() {
             cool_down(&mut wifi, &mut heat).await;
@@ -523,7 +551,7 @@ async fn link_task(mut wifi: WifiController<'static>, network: Network) {
                 failed += 1;
                 stop(&mut wifi).await;
                 keep_fast(false);
-                rest(&mut wifi, retry_after(failed)).await;
+                rest(&mut wifi, &mut ears, retry_after(failed)).await;
                 continue;
             }
             power = 0;
@@ -546,20 +574,151 @@ async fn link_task(mut wifi: WifiController<'static>, network: Network) {
                     let other = !ON_SPARE.load(Ordering::Relaxed);
                     choose(&mut wifi, &network, other);
                 }
-                rest(&mut wifi, retry_after(failed)).await;
+                rest(&mut wifi, &mut ears, retry_after(failed)).await;
             }
         }
     }
 }
 
 /// Waits so many seconds with nothing to do.
-async fn rest(_wifi: &mut WifiController<'static>, seconds: u64) {
-    #[cfg(not(feature = "chip-esp32"))]
+#[cfg(not(feature = "chip-esp32"))]
+async fn rest(_: &mut WifiController<'static>, _: &mut Ears, seconds: u64) {
     Timer::after_secs(seconds).await;
-    #[cfg(feature = "chip-esp32")]
-    if with_timeout(Duration::from_secs(seconds), LOOK.wait()).await.is_ok() {
-        look(_wifi).await;
-        stop(_wifi).await;
+}
+
+/// Without a connection there is nothing that the tools can disturb.
+#[cfg(feature = "chip-esp32")]
+async fn rest(wifi: &mut WifiController<'static>, ears: &mut Ears, seconds: u64) {
+    let tools = async {
+        loop {
+            crate::sniff::WAKE.wait().await;
+            match crate::sniff::wanted() {
+                Some(_) if crate::sniff::has_room() => return false,
+                Some(false) => return true,
+                _ => {}
+            }
+        }
+    };
+    match select3(Timer::after_secs(seconds), LOOK.wait(), tools).await {
+        Either3::Second(()) => look(wifi).await,
+        Either3::Third(true) if matches!(with_timeout(CONNECT_TIMEOUT, wifi.start_async()).await, Ok(Ok(()))) => {
+            crate::sniff::run(&mut ears.sniffer).await;
+        }
+        _ => return,
+    }
+    stop(wifi).await;
+}
+
+/// The listening tools next to a connection, or in the place of it.
+#[cfg(not(feature = "chip-esp32"))]
+struct Ears;
+#[cfg(feature = "chip-esp32")]
+struct Ears {
+    controller: &'static EspWifiController<'static>,
+    sniffer: esp_wifi::wifi::Sniffer,
+    aside: crate::sniff::Aside,
+}
+
+#[cfg(feature = "chip-esp32")]
+impl Ears {
+    /// Wi-Fi is gone for as long as somebody looks at what this radio cannot
+    /// do next to it. All that uses the network stays, and finds it back.
+    async fn make_room(&mut self, mut wifi: WifiController<'static>, network: &Network) -> WifiController<'static> {
+        stop(&mut wifi).await;
+        drop(wifi);
+        hear(self.controller).await;
+        loop {
+            if esp_wifi_free_internal_heap() >= ENOUGH
+                // Safe: the one before is gone.
+                && let Ok((mut wifi, interfaces)) = esp_wifi::wifi::new(self.controller, unsafe { esp_hal::peripherals::WIFI::steal() })
+                && choose(&mut wifi, network, ON_SPARE.load(Ordering::Relaxed))
+            {
+                self.sniffer = interfaces.sniffer;
+                return wifi;
+            }
+            Timer::after_secs(2).await;
+        }
+    }
+}
+
+/// The radio does nothing else than what the tools want, as long as somebody
+/// looks.
+#[cfg(feature = "chip-esp32")]
+pub async fn hear(controller: &EspWifiController<'_>) {
+    while let Some(bluetooth) = crate::sniff::wanted() {
+        if !hear_one(controller, bluetooth).await {
+            crate::sniff::fail();
+        }
+    }
+}
+
+#[cfg(feature = "chip-esp32")]
+async fn hear_one(controller: &EspWifiController<'_>, bluetooth: bool) -> bool {
+    let own = if bluetooth && active() {
+        let Some(place) = Place::claim().await else { return false };
+        Some(place)
+    } else {
+        None
+    };
+    // Without enough of it the radio does not come back with an error.
+    if esp_wifi_free_internal_heap() < if own.is_some() { ENOUGH_BESIDES } else { ENOUGH } {
+        return false;
+    }
+    if bluetooth { crate::scan::run(controller).await } else { sniff_on(controller).await }
+}
+
+/// The part of the memory that Bluetooth needs at a fixed place. On a board
+/// with Wi-Fi it is heap, where the driver of that goes first and all others
+/// go last: without the driver it is most often free.
+#[cfg(feature = "chip-esp32")]
+struct Place(*mut u8);
+#[cfg(feature = "chip-esp32")]
+pub const PLACE: (usize, usize) = (0x3FFB_0000, 0x3FFC_0000);
+/// Long-lived things of the radio, from before the driver, do not go there.
+#[cfg(feature = "chip-esp32")]
+static OWN_PLACE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "chip-esp32")]
+impl Place {
+    /// It only fits when nothing at all is there.
+    const WHOLE: core::alloc::Layout = match core::alloc::Layout::from_size_align(PLACE.1 - PLACE.0, 4) {
+        Ok(whole) => whole,
+        Err(_) => panic!(),
+    };
+    /// The clocks of Bluetooth, which it shares with nothing.
+    const CLOCKS: u32 = 0x0003_0800;
+
+    fn clocks(on: bool) {
+        critical_section::with(|_| {
+            // Safe: nothing changes for the others.
+            esp_hal::peripherals::DPORT::regs()
+                .wifi_clk_en()
+                .modify(|r, w| unsafe { w.bits(if on { r.bits() | Self::CLOCKS } else { r.bits() & !Self::CLOCKS }) });
+        });
+    }
+
+    async fn claim() -> Option<Self> {
+        // What the connections had there is gone a moment after them.
+        for _ in 0..50 {
+            // Safe: it is not nothing.
+            let place = unsafe { esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), Self::WHOLE) };
+            if !place.is_null() {
+                Self::clocks(true);
+                return Some(Self(place));
+            }
+            Timer::after_millis(100).await;
+        }
+        None
+    }
+}
+
+#[cfg(feature = "chip-esp32")]
+impl Drop for Place {
+    fn drop(&mut self) {
+        // Whatever the radio still does, it cannot write there any more.
+        Self::clocks(false);
+        // Safe: it came from there, and Bluetooth is off.
+        unsafe { core::alloc::GlobalAlloc::dealloc(&esp_alloc::HEAP, self.0, Self::WHOLE) };
     }
 }
 
@@ -632,30 +791,28 @@ pub use around::{LOOK, look_around, look_with};
 #[cfg(feature = "chip-esp32")]
 static RADIO: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, ()> = embassy_sync::mutex::Mutex::new(());
 
-/// Wakes the listening task when a tool wants the radio. What to watch is set
-/// with crate::sniff::listen first.
+/// A tool wants the radio, or something else of it.
 #[cfg(feature = "chip-esp32")]
-pub static SNIFF: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub fn wake() {
+    TRAFFIC.signal(());
+}
 
 /// So much memory has to be free for the radio to start.
 #[cfg(feature = "chip-esp32")]
 const ENOUGH: usize = 48 * 1024;
+/// For Bluetooth when it already has its own place, and the timers run.
+#[cfg(feature = "chip-esp32")]
+const ENOUGH_BESIDES: usize = 26 * 1024;
 
-/// Runs the listening tools (see crate::sniff) on a radio that does nothing
-/// else. It takes the radio only while wireless is off, so it never gets in
-/// the way of a secure connection; with wireless on it asks the user to turn
-/// it off first.
+/// Runs the listening tools (see crate::sniff) on a board with wireless off.
+/// With wireless on whoever has the radio does that.
 #[cfg(feature = "chip-esp32")]
 #[embassy_executor::task]
 pub async fn sniff_task() {
     loop {
-        SNIFF.wait().await;
+        crate::sniff::WAKE.wait().await;
         // Somebody can leave the page and come back while it stops.
         while let Some(bluetooth) = crate::sniff::wanted() {
-            if active() || crate::ble::active() {
-                crate::sniff::end();
-                break;
-            }
             let _radio = RADIO.lock().await;
             // Without enough of it the radio does not come back with an error.
             if esp_wifi_free_internal_heap() < ENOUGH {
@@ -878,8 +1035,8 @@ async fn serve_computers(stack: Stack<'static>, shared: &'static Shared) {
     }
 }
 
-/// With wireless off: memory that only the radio uses, for the listening
-/// tools. It lies between the fixed places that Bluetooth has.
+/// Without Wi-Fi: memory that only the radio uses. It lies between the fixed
+/// places that Bluetooth has.
 #[cfg(feature = "chip-esp32")]
 pub static BETWEEN: esp_alloc::EspHeap = esp_alloc::EspHeap::empty();
 
@@ -890,7 +1047,18 @@ pub extern "C" fn esp_wifi_allocate_from_internal_ram(size: usize) -> *mut u8 {
         let layout = core::alloc::Layout::from_size_align_unchecked(total, 4);
         let take = |heap: &esp_alloc::EspHeap| heap.alloc_caps(esp_alloc::MemoryCapability::Internal.into(), layout);
         #[cfg(feature = "chip-esp32")]
-        let pointer = Some(take(&BETWEEN)).filter(|pointer| !pointer.is_null()).unwrap_or_else(|| take(&esp_alloc::HEAP));
+        let pointer = {
+            // See Place.
+            let mut pointer = if OWN_PLACE.load(Ordering::Relaxed) {
+                esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
+            } else {
+                take(&BETWEEN)
+            };
+            if pointer.is_null() {
+                pointer = take(&esp_alloc::HEAP);
+            }
+            pointer
+        };
         #[cfg(not(feature = "chip-esp32"))]
         let pointer = take(&esp_alloc::HEAP);
         if pointer.is_null() {
