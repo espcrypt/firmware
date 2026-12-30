@@ -239,6 +239,9 @@ pub enum Ask {
     VaultOpen,
     VaultMake,
     VaultDelete,
+    /// The board goes out through a server, to computers that are not on this
+    /// network.
+    Tailnet,
     /// New firmware comes in without a cable.
     Update,
     /// Something else that a computer wants to do.
@@ -400,6 +403,11 @@ pub enum Job {
     /// The names of those two networks.
     Known,
     Computers,
+    /// How the computers and servers are that are not on this network.
+    Tailnet,
+    SwitchTailnet(bool),
+    /// Opens the wizard for that on a computer.
+    HelpTailnet,
     Pair { label: String },
     Unpair([u8; 8]),
     About,
@@ -467,6 +475,7 @@ pub enum Reply {
     Code { digits: Secret, left: u8, period: u8 },
     Networks(Vec<Network>),
     Computers(Vec<Computer>),
+    Tailnet(Tailnet),
     PairCode(Secret),
     About(About),
     /// What the computers have. `able` is where a vault can be made, and
@@ -524,6 +533,8 @@ pub enum Problem {
     Older,
     /// Not enough free storage on the board to put it in.
     NoStorage,
+    /// No computer uses this board now.
+    NoComputer,
     Other,
 }
 
@@ -545,6 +556,55 @@ pub struct Computer {
     /// The version of that app, and the browsers that may use the board.
     pub app: String,
     pub browsers: String,
+}
+
+/// The way to computers and servers that are not on this network.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Tailnet {
+    pub on: bool,
+    /// The server that the board goes through. Empty before it is set up.
+    pub through: String,
+    pub way: Way,
+    pub rows: Vec<Reach>,
+    /// The computer that opened the wizard just now.
+    pub helper: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Way {
+    #[default]
+    Off,
+    NoWifi,
+    Calling,
+    /// How many milliseconds it takes to that server and back.
+    Open(u16),
+    Gone,
+    /// Another server answers there.
+    Other,
+    /// The server does not know the board.
+    NoKey,
+    Memory,
+}
+
+/// Something that the board reaches that way.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Reach {
+    pub name: String,
+    pub computer: bool,
+    pub there: There,
+    /// Its app uses the board now, and this way.
+    pub uses: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum There {
+    #[default]
+    Unknown,
+    /// In milliseconds, there and back.
+    Yes(u16),
+    /// That server may not go there for the board.
+    Forbidden,
+    No,
 }
 
 /// Where a computer can make a vault: on itself, or on a server.

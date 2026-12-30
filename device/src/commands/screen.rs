@@ -214,6 +214,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             }
             Command::PasskeyReset => (Ask::PasskeysErase, None),
             Command::RadioPair => (Ask::Pair, label.map(String::from)),
+            Command::Tailnet => (Ask::Tailnet, None),
             Command::FactoryReset => (Ask::EraseAll, None),
             Command::OtaBegin => (Ask::Update, label.map(String::from)),
             Command::DangerConfirm => (Ask::Danger, label.map(String::from)),
@@ -244,7 +245,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             _ => (Ask::Action, None),
         };
         let from = match self.via {
-            usage::VIA_WIFI => Who::Wifi(self.paired_as(&self.who.clone()).unwrap_or_default()),
+            usage::VIA_WIFI | usage::VIA_TAILNET => Who::Wifi(self.paired_as(&self.who.clone()).unwrap_or_default()),
             usage::VIA_BLUETOOTH => Who::Bluetooth(self.paired_as(&self.who.clone()).unwrap_or_default()),
             _ => Who::Cable,
         };
@@ -259,7 +260,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 (false, Some(NOT_CONFIRMED), Value::Null)
             }),
             Command::Card if open => Some(Box::pin(self.on_card(request)).await),
-            Command::Card => refused("the vault is locked"),
+            Command::Tailnet if open => Some(Box::pin(self.tailnet(request)).await),
+            Command::Card | Command::Tailnet => refused("the vault is locked"),
             Command::RemoteState => {
                 let told = request.data.as_deref().and_then(|data| serde_json::from_str(data).ok());
                 // Also locked: the app shows at once what somebody does here.
@@ -371,6 +373,60 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             store.read_string(&crate::storage::RADIO_NAMESPACE, &key("ssid")).ok().flatten()
         });
         screen::set_network(known.is_some_and(|name| !name.is_empty()));
+    }
+
+    fn tailnet_plan(&mut self) -> crate::tailnet::Plan {
+        let kept = self.store.as_mut().and_then(|store| {
+            store.read_blob(&crate::storage::RADIO_NAMESPACE, &crate::storage::TAILNET_KEY).ok().flatten()
+        });
+        kept.map(|kept| crate::tailnet::Plan::read(&Zeroizing::new(kept))).unwrap_or_default()
+    }
+
+    fn keep_tailnet(&mut self, plan: crate::tailnet::Plan) -> core::result::Result<(), &'static str> {
+        let store = self.store.as_mut().ok_or("storage is not ready")?;
+        let saved = store.write_blob(&crate::storage::RADIO_NAMESPACE, &crate::storage::TAILNET_KEY, &Zeroizing::new(plan.write()));
+        saved.map_err(|_| "could not save the tailnet settings")?;
+        crate::tailnet::follow(plan);
+        Ok(())
+    }
+
+    /// As the board starts: nothing happens when nobody ever set it up.
+    pub fn start_tailnet(&mut self) {
+        let plan = self.tailnet_plan();
+        if plan.is_set() {
+            crate::tailnet::follow(plan);
+        }
+    }
+
+    /// For the app: "" and "look" tell how it is, "key" makes the key that the
+    /// board signs in with, and "set" changes the settings.
+    async fn tailnet(&mut self, request: &Request<'_>) -> Outcome {
+        let refused = |why| (false, Some(why), Value::Null);
+        let what = request.label.as_deref().unwrap_or("");
+        let mut plan = self.tailnet_plan();
+        if what == "key" || what == "set" {
+            plan = plan.with_key();
+            if what == "set" {
+                let Some(change) = request.data.as_deref().and_then(|data| serde_json::from_str(data).ok()) else {
+                    return refused("these tailnet settings are not right");
+                };
+                // The board goes out through this server from now on, so
+                // somebody at the board says yes first.
+                if let Some(name) = plan.other_door(&change) {
+                    self.boot_button.about = name.chars().filter(|sign| !sign.is_control()).take(40).collect();
+                    if !self.confirm_boot(PATIENCE).await {
+                        return refused(NOT_CONFIRMED);
+                    }
+                }
+                if let Err(why) = plan.change(change) {
+                    return refused(why);
+                }
+            }
+            if let Err(why) = self.keep_tailnet(plan.clone()) {
+                return refused(why);
+            }
+        }
+        (true, None, crate::tailnet::tell(&plan, what == "look"))
     }
 
     /// Before the power goes: nothing is open and nothing is lost.
@@ -519,6 +575,13 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
                 let network = network.map(|(ssid, password)| crate::wifi::Network { ssid, password: password.as_str().into() });
                 match self.set_spare(network) {
                     Ok(()) => Reply::Done,
+                    Err(error) => Reply::Failed(problem(Some(error))),
+                }
+            }
+            Job::SwitchTailnet(on) => {
+                let mut plan = self.tailnet_plan();
+                match plan.change(crate::tailnet::Change::switch(on)).and_then(|()| self.keep_tailnet(plan)) {
+                    Ok(()) => Reply::Tailnet(crate::tailnet::look()),
                     Err(error) => Reply::Failed(problem(Some(error))),
                 }
             }
@@ -1047,6 +1110,11 @@ pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
         Job::FirmwareFiles => match Box::pin(crate::firmware::files()).await {
             Ok(files) => Reply::FirmwareFiles(files),
             Err(problem) => Reply::Failed(problem),
+        },
+        Job::Tailnet => Reply::Tailnet(crate::tailnet::look()),
+        Job::HelpTailnet => match desks::help() {
+            Some(helper) => Reply::Tailnet(espcrypt_touch::board::Tailnet { helper, ..crate::tailnet::look() }),
+            None => Reply::Failed(Problem::NoComputer),
         },
         Job::CloseVaults => {
             desks::close_all();

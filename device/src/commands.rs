@@ -1036,7 +1036,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         }
         match command {
             // A board with a screen has answered these.
-            Command::Ask | Command::RemoteState | Command::Card => (false, Some("unknown command"), Value::Null),
+            Command::Ask | Command::RemoteState | Command::Card | Command::Tailnet => (false, Some("unknown command"), Value::Null),
             Command::Status => (true, None, self.status_result(request.log == Some(true))),
             Command::InitStorage => {
                 if self.store.is_some() {
@@ -2962,6 +2962,8 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             // Those can be packed: LZMA without a header, with 0 for lc, lp
             // and pb and no further back than 8 KB.
             "airPacked": air_updates,
+            // Its owner can reach it through their Tailscale network.
+            "tailnet": cfg!(feature = "chip-esp32"),
             "battery": battery,
             "radio": radio,
             "diag": crate::diag::report(),

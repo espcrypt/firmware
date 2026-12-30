@@ -41,6 +41,8 @@ pub enum Page {
     Networks(Option<Vec<Network>>, Place, bool),
     Computers(Option<Vec<Computer>>, Place),
     Computer(Computer),
+    /// The way to what is not on this network.
+    Tailnet(Option<Tailnet>, Place),
     PairCode(Secret),
     Time,
     About(Option<About>),
@@ -474,11 +476,12 @@ pub struct Actions {
 }
 
 /// The settings, and whether they are only there while the vault is open.
-const MENU: [(Text, bool); 12] = [
+const MENU: [(Text, bool); 13] = [
     (Text::Screen, false),
     (Text::LockAndPower, false),
     (Text::Wireless, true),
     (Text::Computers, true),
+    (Text::Tailnet, true),
     (Text::Inside, true),
     (Text::Tools, false),
     (Text::Time, true),
@@ -527,6 +530,7 @@ impl Page {
             Page::Menu(place)
             | Page::Computers(_, place)
             | Page::FirmwareFiles(_, place)
+            | Page::Tailnet(_, place)
             | Page::Wireless(_, place)
             | Page::Filter(_, place, _)
             | Page::Actions(Actions { place, .. })
@@ -550,6 +554,7 @@ impl Page {
             | Page::Networks(_, place, _)
             | Page::Computers(_, place)
             | Page::FirmwareFiles(_, place)
+            | Page::Tailnet(_, place)
             | Page::Filter(_, place, _)
             | Page::Actions(Actions { place, .. })
             | Page::Remotes(Remotes { place, .. }) => Some(place),
@@ -649,6 +654,7 @@ impl Page {
                     v.button(low(v), Act::No, Look::Danger, Text::Remove);
                 }
             }
+            Page::Tailnet(tailnet, place) => tailnet_page(v, tailnet.as_ref(), place, fit),
             Page::PairCode(code) => pair_code(v, code),
             Page::Time => clock(v, ui),
             Page::About(about) => about_page(v, about.as_ref()),
@@ -1800,6 +1806,70 @@ fn wireless(v: &mut View, status: &Status, known: Option<&(String, String)>, pla
     }
 }
 
+/// How many rows this page has before the computers and servers.
+pub const WAY_ROWS: usize = 2;
+
+fn tailnet_page(v: &mut View, tailnet: Option<&Tailnet>, place: &Place, fit: usize) {
+    v.head(v.say(Text::Tailnet), None);
+    let Some(t) = tailnet else {
+        return nothing(v, None, Text::Searching);
+    };
+    if !t.helper.is_empty() {
+        let y = nothing_yet(v, Some(Icon::Machine), Text::WizardOpen);
+        v.center(y + 4, &TITLE, INK, &t.helper);
+        return v.button(low(v), Act::No, Look::Main, Text::Ready);
+    }
+    if t.through.is_empty() {
+        nothing_yet(v, Some(Icon::Server), Text::TailnetRule);
+        return v.button(low(v), Act::Yes, Look::Main, Text::StartWizard);
+    }
+    v.list(HEAD, place.fits(fit));
+    for i in 0..place.fits(fit) {
+        let which = place.top + i;
+        let ms;
+        let (row, act) = match which {
+            0 => {
+                let value = v.say(if t.on { Text::SwitchedOn } else { Text::Off });
+                (Row { icon: Some(Icon::Power), title: v.say(Text::Tailnet), value, ..Row::default() }, Act::More(0))
+            }
+            1 => {
+                let detail = match t.way {
+                    Way::Off | Way::Open(_) => Text::TheWay,
+                    Way::NoWifi => Text::WantsWifi,
+                    Way::Calling => Text::Calling,
+                    Way::Gone => Text::NoAnswer,
+                    Way::Other => Text::OtherServer,
+                    Way::NoKey => Text::NotKnown,
+                    Way::Memory => Text::TooLittleMemory,
+                };
+                ms = if let Way::Open(ms) = t.way { format!("{ms} ms") } else { String::new() };
+                let row = Row { icon: Some(Icon::Server), dim: ms.is_empty(), title: &t.through, detail: v.say(detail), ..Row::default() };
+                (Row { value: &ms, ..row }, Act::Nothing)
+            }
+            _ => {
+                let Some(reach) = t.rows.get(which - WAY_ROWS) else { break };
+                let open = matches!(t.way, Way::Open(_));
+                ms = match reach.there {
+                    There::Yes(ms) if open => format!("{ms} ms"),
+                    There::Unknown if open => "…".into(),
+                    _ => String::new(),
+                };
+                let detail = match reach.there {
+                    _ if reach.uses => v.say(Text::UsesBoard),
+                    There::No if open => v.say(Text::NoAnswer),
+                    There::Forbidden if open => v.say(Text::NotAllowed),
+                    _ => "",
+                };
+                let icon = if reach.computer { Icon::Machine } else { Icon::Server };
+                let there = open && matches!(reach.there, There::Yes(_));
+                (Row { icon: Some(icon), dim: !there, title: &reach.name, detail, value: &ms, lit: reach.uses, ..Row::default() }, Act::Nothing)
+            }
+        };
+        v.row(i, act, row);
+    }
+    v.tools(&[(Text::Wizard, Look::Plain)], place.scroll(fit));
+}
+
 fn signal(bars: u8) -> Text {
     match bars {
         0 | 1 => Text::Weak,
@@ -1943,6 +2013,7 @@ pub fn question(v: &mut View, question: &Question, held: u8) {
         Ask::VaultOpen => (Text::AskVaultOpen, Text::AskVaultOpenMore),
         Ask::VaultMake => (Text::AskVaultMake, Text::AskVaultMakeMore),
         Ask::VaultDelete => (Text::AskVaultDelete, Text::AskVaultDeleteMore),
+        Ask::Tailnet => (Text::AskTailnet, Text::AskTailnetMore),
         Ask::Update => (Text::AskUpdate, Text::AskUpdateMore),
         Ask::Action => (Text::AskAction, Text::AskActionMore),
         Ask::PasskeysErase => (Text::AskPasskeysErase, Text::AskPasskeysEraseMore),
@@ -1955,6 +2026,7 @@ pub fn question(v: &mut View, question: &Question, held: u8) {
         Ask::PasskeyMake | Ask::PasskeyUse => Icon::Key,
         Ask::Sign => Icon::Edit,
         Ask::Pair => Icon::Machine,
+        Ask::Tailnet => Icon::Server,
         Ask::Extension | Ask::Fill => Icon::Password,
         Ask::VaultOpen => Icon::Unlock,
         Ask::VaultMake => Icon::Disk,

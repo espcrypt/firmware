@@ -50,6 +50,8 @@ pub fn nvs_region(flash: &mut esp_storage::FlashStorage) -> usize {
 
 pub const VAULT_NAMESPACE: Key = Key::from_str("vault");
 pub const RADIO_NAMESPACE: Key = Key::from_str("radio");
+/// The way to computers that are not on this network, with the key for it.
+pub const TAILNET_KEY: Key = Key::from_str("tail");
 pub const PASSKEY_NAMESPACE: Key = Key::from_str("passkey");
 /// Slots (TOTP secrets and passwords typed with BOOT). They are kept outside the
 /// passphrase vault so espvault types them right after plugging in, without the app.
@@ -87,6 +89,7 @@ fn secret_entries() -> Vec<(Key, Key, Kind)> {
         (SLOT_NAMESPACE, SLOT_KEY, Kind::Blob),
         (RADIO_NAMESPACE, Key::from_str("wpass"), Kind::Text),
         (RADIO_NAMESPACE, Key::from_str("wpass2"), Kind::Text),
+        (RADIO_NAMESPACE, TAILNET_KEY, Kind::Blob),
     ];
     for slot in 0..50 {
         entries.push((PASSKEY_NAMESPACE, resident_key(slot), Kind::Blob));
@@ -160,7 +163,7 @@ fn is_secret(namespace: &Key, key: &Key) -> bool {
     } else if *namespace == SLOT_NAMESPACE {
         name == b"list"
     } else if *namespace == RADIO_NAMESPACE {
-        name == b"wpass" || name == b"wpass2" || (name.len() == 2 && name[0] == b'c' && (b'0'..b'8').contains(&name[1]))
+        name == b"wpass" || name == b"wpass2" || name == b"tail" || (name.len() == 2 && name[0] == b'c' && (b'0'..b'8').contains(&name[1]))
     } else {
         false
     }

@@ -154,6 +154,9 @@ pub enum Command {
     /// Files on the memory card of a board with a screen; `label` says what to
     /// do with them.
     Card,
+    /// How a board with a screen reaches computers and servers that are not on
+    /// its network; `label` says whether to tell or to change it.
+    Tailnet,
 }
 
 impl Command {
@@ -238,6 +241,7 @@ impl Command {
             "ask" => Self::Ask,
             "remote_state" => Self::RemoteState,
             "card" => Self::Card,
+            "tailnet" => Self::Tailnet,
             _ => return None,
         })
     }

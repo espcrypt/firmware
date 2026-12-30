@@ -169,6 +169,12 @@ impl Steady<'_> {
     }
 }
 
+/// For what this board itself calls.
+#[cfg(feature = "chip-esp32")]
+pub fn steady(inner: TcpWriter<'_>) -> impl Write + '_ {
+    Steady { inner, waiting: 0 }
+}
+
 fn late(sent: usize) {
     pace(|pace| pace.late(sent, Instant::now().as_millis()));
     TRAFFIC.signal(());
@@ -406,16 +412,26 @@ pub fn start(
     let spawned = spawner.spawn(link_task(wifi, network)).is_ok()
         && spawner.spawn(net_task(runner)).is_ok()
         && spawner.spawn(address_task(stack)).is_ok()
-
         && spawner
             .spawn(crate::mdns::mdns_task(stack, name.clone(), device_id.clone(), chip_name(), PORT))
             .is_ok()
+        && tailnet(spawner, stack, shared, &name, &device_id)
         && spawner.spawn(discovery_task(stack, name, device_id)).is_ok()
         && (0..SESSIONS).all(|_| spawner.spawn(server_task(stack, shared)).is_ok());
     #[cfg(feature = "chip-esp32")]
     let _ = spawner.spawn(crate::firmware::task(Some(stack), shared));
     ACTIVE.store(spawned, Ordering::Relaxed);
     spawned
+}
+
+#[cfg(feature = "chip-esp32")]
+fn tailnet(spawner: &Spawner, stack: Stack<'static>, shared: &'static Shared, name: &str, device_id: &str) -> bool {
+    spawner.spawn(crate::tailnet::task(stack, shared, name.into(), device_id.into())).is_ok()
+}
+
+#[cfg(not(feature = "chip-esp32"))]
+fn tailnet(_: &Spawner, _: Stack<'static>, _: &'static Shared, _: &str, _: &str) -> bool {
+    true
 }
 
 #[embassy_executor::task]

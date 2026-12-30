@@ -17,6 +17,9 @@ pub struct Way {
 }
 
 pub const WIFI: Way = Way { via: crate::usage::VIA_WIFI, crowded: crate::wifi::give_up_place };
+/// Through a server, to a computer that is not on this network.
+#[cfg(feature = "chip-esp32")]
+pub const TAILNET: Way = Way { via: crate::usage::VIA_TAILNET, crowded: || false };
 pub const BLUETOOTH: Way = Way { via: crate::usage::VIA_BLUETOOTH, crowded: crate::ble::give_up_place };
 
 /// The session ends when the computer sends nothing for this long. One that

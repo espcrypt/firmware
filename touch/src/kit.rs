@@ -16,6 +16,8 @@ use crate::{
 /// What a touch does. The page that is open knows what its own mean.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
+    /// It only tells something.
+    Nothing,
     Back,
     /// What stands on it.
     Say(Text),
@@ -560,7 +562,7 @@ impl<'a> View<'a> {
         let high = self.row_high();
         let at = rect(0, self.first + i as i32 * high, self.w, high);
         let before = self.found;
-        if self.touch(at, act) {
+        if act != Act::Nothing && self.touch(at, act) {
             self.fill(rect(0, at.y + 1, at.w, high - 1), RAISED);
         }
         self.on_row |= self.found != before;
@@ -715,6 +717,7 @@ pub fn icon(text: Text) -> Icon {
         Text::Unseal | Text::Restore => Icon::Unlock,
         Text::LockAndPower | Text::TurnOff => Icon::Power,
         Text::Wireless | Text::ChooseNetwork | Text::Tools => Icon::Wifi,
+        Text::Tailnet => Icon::Sync,
         Text::Language | Text::Sort | Text::ByName | Text::Everything => Icon::List,
         Text::Delete | Text::EraseAll | Text::Format | Text::Remove => Icon::Trash,
         Text::ToCard => Icon::Download,

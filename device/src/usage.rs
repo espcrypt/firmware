@@ -25,6 +25,8 @@ pub const VIA_WIFI: u8 = 2;
 pub const VIA_BLUETOOTH: u8 = 3;
 #[cfg(feature = "chip-esp32")]
 pub const VIA_SCREEN: u8 = 4;
+#[cfg(feature = "chip-esp32")]
+pub const VIA_TAILNET: u8 = 5;
 
 const RECORD: usize = 16;
 const WRITE_GAP: Duration = Duration::from_secs(60);
@@ -51,6 +53,8 @@ pub fn via_name(via: u8) -> &'static str {
         VIA_BLUETOOTH => "ble",
         #[cfg(feature = "chip-esp32")]
         VIA_SCREEN => "screen",
+        #[cfg(feature = "chip-esp32")]
+        VIA_TAILNET => "tailnet",
         _ => "usb",
     }
 }

@@ -46,6 +46,7 @@ pub fn by_itself(command: Command, peek: bool) -> bool {
             | Command::LedGet
             | Command::HardenCheck
             | Command::RemoteState
+            | Command::Tailnet
     )
 }
 

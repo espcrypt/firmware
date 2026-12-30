@@ -746,7 +746,7 @@ impl Ui {
                 }
             }
             // A computer may have done by now what was asked.
-            Some(Page::Remotes(_) | Page::Remote(..) | Page::Computers(..) | Page::Computer(_)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
+            Some(Page::Remotes(_) | Page::Remote(..) | Page::Computers(..) | Page::Computer(_) | Page::Tailnet(..)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
                 self.look(board);
             }
             // One that goes in or out is on the screen soon.
@@ -1017,6 +1017,20 @@ impl Ui {
                     }
                 }
                 Act::Say(_) => self.type_name(Goal::PairName, Text::ComputerName),
+                _ => {}
+            },
+            Page::Tailnet(tailnet, _) => match act {
+                Act::Yes | Act::Say(_) => self.run(Job::HelpTailnet, None, After::Stay, board),
+                Act::No => tailnet.iter_mut().for_each(|tailnet| tailnet.helper.clear()),
+                Act::More(_) => {
+                    if let Some(tailnet) = tailnet {
+                        // Shown at once; it takes a moment before it is on.
+                        tailnet.on = !tailnet.on;
+                        tailnet.way = if tailnet.on { Way::Calling } else { Way::Off };
+                        let job = Job::SwitchTailnet(tailnet.on);
+                        self.run(job, None, After::Stay, board);
+                    }
+                }
                 _ => {}
             },
             Page::Computer(computer) => {
@@ -1582,6 +1596,7 @@ impl Ui {
             Some(Page::Remotes(page)) => page.sort,
             Some(Page::Remote(remote, _)) => remote.sort,
             Some(Page::Computers(..) | Page::Computer(_)) => return self.load(Job::Computers, board),
+            Some(Page::Tailnet(..)) => return self.load(Job::Tailnet, board),
             _ => return,
         };
         self.load(Job::Look(sort), board);
@@ -1592,7 +1607,7 @@ impl Ui {
         match self.pages.last() {
             Some(Page::List(_) | Page::Card(_)) => self.load_list(board),
             Some(Page::Item(page)) if tells(page.item.kind) => self.open_item(board),
-            Some(Page::Remotes(_) | Page::Remote(..) | Page::Computers(..) | Page::Computer(_)) => self.look(board),
+            Some(Page::Remotes(_) | Page::Remote(..) | Page::Computers(..) | Page::Computer(_) | Page::Tailnet(..)) => self.look(board),
             Some(Page::Wireless(..)) => self.load(Job::Known, board),
             Some(Page::Firmware(_)) => self.load(Job::FirmwareFiles, board),
             Some(Page::Tools(_)) => self.relisten(board),
@@ -1758,6 +1773,10 @@ impl Ui {
             Text::Computers => {
                 self.open_page(Page::Computers(None, Place::default()));
                 self.load(Job::Computers, board);
+            }
+            Text::Tailnet => {
+                self.open_page(Page::Tailnet(None, Place::default()));
+                self.load(Job::Tailnet, board);
             }
             Text::Language => self.open_page(Page::Languages),
             Text::Time => self.open_page(Page::Time),
@@ -2034,6 +2053,16 @@ impl Ui {
                     None => computer.here = false,
                 }
             }
+            (Some(Page::Tailnet(tailnet, place)), Reply::Tailnet(mut now)) => {
+                if now.helper.is_empty()
+                    && let Some(before) = tailnet
+                {
+                    now.helper = core::mem::take(&mut before.helper);
+                }
+                let rows = pages::WAY_ROWS + now.rows.len();
+                place.all(rows, if rows <= 5 { 5 } else { crate::kit::fit(wide) });
+                *tailnet = Some(now);
+            }
             (Some(Page::Computers(..)), Reply::PairCode(code)) => self.open_page(Page::PairCode(code)),
             (Some(Page::About(about)), Reply::About(found)) => *about = Some(found),
             (Some(Page::Firmware(page)), Reply::FirmwareFiles(files)) => {
@@ -2150,6 +2179,7 @@ pub fn problem_text(problem: Problem) -> Text {
         Problem::OtherBoard => Text::OtherBoard,
         Problem::Older => Text::Older,
         Problem::NoStorage => Text::NoStorage,
+        Problem::NoComputer => Text::NeedsApp,
         Problem::Other => Text::Failed,
     }
 }

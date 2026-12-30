@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["device", "protocol", "recovery", "slots", "touch", "vault-core"]
+members = ["device", "protocol", "recovery", "slots", "touch", "tunnel", "vault-core"]
 
 [patch.crates-io]
 embassy-net = { path = "vendor/embassy-net" }

@@ -547,6 +547,18 @@ pub fn wish(sort: Sort, computer: &str, id: &str, wish: Wish) -> bool {
     })
 }
 
+/// Opens the page about the tailnet on a computer. Gives which one, or none
+/// when there is no computer.
+pub fn help() -> Option<String> {
+    with(|all| {
+        let desk = all.desks.iter().filter(|desk| desk.all).max_by_key(|desk| desk.heard)?;
+        let (who, name) = (desk.who, desk.name.clone());
+        all.asked.retain(|asked| asked.who != who || asked.what["do"] != "tailnet");
+        all.ask(who, Sort::Server, "", "", Wish::Check, json!({ "do": "tailnet" }));
+        Some(name)
+    })
+}
+
 pub fn close_all() {
     with(|all| {
         let open: Vec<_> = all

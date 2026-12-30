@@ -89,6 +89,49 @@ fn put_record(out: &mut Vec<u8>, name: &str, kind: u16, class: u16, data: &[u8])
     out.extend_from_slice(data);
 }
 
+/// Asks a name server for the address of a computer on the internet.
+#[cfg(feature = "chip-esp32")]
+pub async fn ask(stack: Stack<'static>, server: IpEndpoint, name: &str) -> Option<Ipv4Address> {
+    let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 1]);
+    let (mut rx, mut tx) = (alloc::vec![0; 512], alloc::vec![0; 128]);
+    let mut id = [0; 2];
+    crate::entropy::random(&mut id);
+    let mut question = Vec::from([id[0], id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    put_name(&mut question, name);
+    question.extend_from_slice(&[0, TYPE_A as u8, 0, CLASS_IN as u8]);
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+    socket.bind(0).ok()?;
+    let mut packet = alloc::vec![0; 512];
+    for _ in 0..3 {
+        let _ = socket.send_to(&question, server).await;
+        let answer = embassy_time::with_timeout(Duration::from_secs(2), socket.recv_from(&mut packet)).await;
+        if let Ok(Ok((count, from))) = answer
+            && from.endpoint == server
+            && packet[..2] == id
+        {
+            return first_address(&packet[..count]);
+        }
+    }
+    None
+}
+
+/// Of the answers of a name server.
+#[cfg(feature = "chip-esp32")]
+fn first_address(packet: &[u8]) -> Option<Ipv4Address> {
+    let two = |at: usize| Some(u16::from_be_bytes([*packet.get(at)?, *packet.get(at + 1)?]));
+    let mut at = read_name(packet, 12)?.1 + 4;
+    for _ in 0..two(6)?.min(16) {
+        at = read_name(packet, at)?.1;
+        let (kind, long) = (two(at)?, usize::from(two(at + 8)?));
+        let data = packet.get(at + 10..at + 10 + long)?;
+        if kind == TYPE_A {
+            return Some(<[u8; 4]>::try_from(data).ok()?.into());
+        }
+        at += 10 + long;
+    }
+    None
+}
+
 fn name_data(name: &str) -> Vec<u8> {
     let mut v = Vec::new();
     put_name(&mut v, name);

@@ -158,6 +158,8 @@ mod air;
 mod scan;
 #[cfg(feature = "chip-esp32")]
 mod sniff;
+#[cfg(feature = "chip-esp32")]
+mod tailnet;
 mod wifi;
 mod mdns;
 mod remote;
@@ -480,6 +482,7 @@ async fn run(spawner: Spawner) {
         commands.note_network();
         // Not before this: opening the storage can restart the board.
         screen::set_why(crash::why_locked());
+        commands.start_tailnet();
         (clock, commands.screen_settings())
     };
     let shared_commands: &'static commands::SharedDeviceCommands<crate::layout::Board> =
