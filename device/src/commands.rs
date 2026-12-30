@@ -1227,7 +1227,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             Command::PasskeyUse => self.passkey_use(request.data.as_deref()).await,
             Command::RadioGet => (true, None, self.radio_status()),
             Command::RadioSet => self.set_radio(request.data.as_deref()).await,
-            Command::RadioPair => self.pair_radio(request.label.as_deref()).await,
+            Command::RadioPair => {
+                // One computer cannot let another in while nobody is at the
+                // board. A board with a screen has asked it there.
+                if cfg!(not(feature = "chip-esp32")) && self.via != crate::usage::VIA_USB && !self.confirm_boot(30).await {
+                    (false, Some(NOT_PRESSED), Value::Null)
+                } else {
+                    self.pair_radio(request.label.as_deref()).await
+                }
+            }
             Command::RadioUnpair => self.unpair_radio(request.label.as_deref()),
             Command::RadioDevConfirm => {
                 if self.confirm_boot(30).await {
@@ -4529,6 +4537,11 @@ impl<T: esp_nvs::platform::Platform> AsyncLineHandler<12_288> for SharedDeviceHa
         let mut commands = lock_shared(self.shared).await;
         commands.via = self.via;
         commands.who = self.who;
+        // Only what somebody does on the screen itself goes without a question.
+        #[cfg(feature = "chip-esp32")]
+        {
+            commands.boot_button.here = false;
+        }
         commands.handle(request).await
     }
 

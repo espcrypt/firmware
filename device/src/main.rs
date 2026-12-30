@@ -142,6 +142,8 @@ mod led;
 ))]
 mod usb_cdc;
 mod ble;
+#[cfg(feature = "chip-esp32")]
+mod sniff;
 mod wifi;
 mod mdns;
 mod remote;
@@ -488,6 +490,7 @@ async fn run(spawner: Spawner) {
         });
         spawner.spawn(screen::task(hardware, settings)).unwrap();
         spawner.spawn(screen::work(shared_commands)).unwrap();
+        spawner.spawn(wifi::sniff_task()).unwrap();
     }
     crash::stage(crash::Stage::Usb);
     led::set_radio(match &radio_mode {

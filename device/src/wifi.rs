@@ -573,6 +573,51 @@ mod around {
 }
 #[cfg(feature = "chip-esp32")]
 pub use around::{LOOK, look_around, look_with};
+
+/// Wakes the listening task when a tool wants the radio. What to watch is set
+/// with crate::sniff::begin first.
+#[cfg(feature = "chip-esp32")]
+pub static SNIFF: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Runs the listening tools (see crate::sniff) on a radio that does nothing
+/// else. It takes the radio only while wireless is off, so it never gets in
+/// the way of a secure connection; with wireless on it asks the user to turn
+/// it off first.
+#[cfg(feature = "chip-esp32")]
+#[embassy_executor::task]
+pub async fn sniff_task() {
+    loop {
+        SNIFF.wait().await;
+        if !crate::sniff::is_running() {
+            continue;
+        }
+        if active() || crate::ble::active() {
+            crate::sniff::end();
+            continue;
+        }
+        // Safe: with wireless off nothing else uses these.
+        let timer = unsafe { esp_hal::peripherals::TIMG1::steal() };
+        let rng = Rng::new(unsafe { esp_hal::peripherals::RNG::steal() });
+        if let Ok(controller) = esp_wifi::init(esp_hal::timer::timg::TimerGroup::new(timer).timer0, rng) {
+            sniff_on(&controller).await;
+        }
+        crate::sniff::end();
+    }
+}
+
+#[cfg(feature = "chip-esp32")]
+async fn sniff_on(controller: &EspWifiController<'_>) {
+    // Safe: with wireless off nothing else uses the radio.
+    let radio = unsafe { esp_hal::peripherals::WIFI::steal() };
+    // Safe: it is gone before the controller is.
+    let controller: &'static EspWifiController<'static> = unsafe { core::mem::transmute(controller) };
+    let Ok((mut wifi, mut interfaces)) = esp_wifi::wifi::new(controller, radio) else { return };
+    let _ = wifi.set_configuration(&Configuration::Client(ClientConfiguration::default()));
+    if with_timeout(CONNECT_TIMEOUT, wifi.start_async()).await.is_ok() {
+        crate::sniff::run(&mut interfaces.sniffer).await;
+    }
+    stop(&mut wifi).await;
+}
 #[cfg(feature = "chip-esp32")]
 use around::look;
 

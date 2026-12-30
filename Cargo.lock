@@ -1412,6 +1412,7 @@ dependencies = [
  "esp-println",
  "esp-storage",
  "esp-wifi",
+ "esp-wifi-sys",
  "espcrypt-protocol",
  "espcrypt-slots",
  "espcrypt-touch",

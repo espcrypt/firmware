@@ -571,6 +571,10 @@ impl Ui {
             Some(Page::Remotes(_) | Page::Remote(_)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
                 self.look(board);
             }
+            // Keep the air readings fresh, and keep the radio listening.
+            Some(Page::Tools(_)) if self.idle.is_multiple_of(TICKS) && self.work.is_none() => {
+                self.relisten(board);
+            }
             _ => {}
         }
     }
@@ -702,7 +706,13 @@ impl Ui {
         self.message = None;
         if act == Act::Back {
             if !self.back_inside(board) {
+                // Leaving the listening tools: let the radio go. It also stops
+                // by itself a few seconds after the page stops asking.
+                let leaving_tools = matches!(self.pages.last(), Some(Page::Tools(_)));
                 self.pages.pop();
+                if leaving_tools {
+                    self.run(Job::Hush, None, After::Stay, board);
+                }
                 self.refresh(board);
             }
             return;
@@ -756,6 +766,7 @@ impl Ui {
                 }
                 _ => {}
             },
+            Page::Tools(_) => self.tools_act(act, board),
             Page::Menu(top) => match act {
                 Act::Up => *top = top.saturating_sub(FIT),
                 Act::Down => *top += FIT,
@@ -1254,6 +1265,7 @@ impl Ui {
             Some(Page::Item(page)) if tells(page.item.kind) => self.open_item(board),
             Some(Page::Computers(..)) => self.load(Job::Computers, board),
             Some(Page::Remotes(_) | Page::Remote(_)) => self.look(board),
+            Some(Page::Tools(_)) => self.relisten(board),
             _ => {}
         }
     }
@@ -1382,6 +1394,10 @@ impl Ui {
                 self.settings.ask_inside = !self.settings.ask_inside;
                 board.save(&self.settings);
             }
+            Text::Tools => {
+                self.open_page(Page::Tools(Tools { band: Band::Wifi, devices: None, attacks: 0, listening: true, top: 0 }));
+                self.relisten(board);
+            }
             Text::Computers => {
                 self.open_page(Page::Computers(None, 0));
                 self.load(Job::Computers, board);
@@ -1397,6 +1413,38 @@ impl Ui {
             }
             Text::EraseAll => self.open_page(Page::Sure(Sure { about: String::new(), then: Then::Erase })),
             _ => {}
+        }
+    }
+
+    /// Asks again what is in the air, and keeps the radio listening.
+    fn relisten(&mut self, board: &mut dyn Board) {
+        if self.work.is_some() || self.next.is_some() {
+            return;
+        }
+        if let Some(Page::Tools(page)) = self.pages.last() {
+            let band = page.band;
+            self.load(Job::Listen(band), board);
+        }
+    }
+
+    fn tools_act(&mut self, act: Act, board: &mut dyn Board) {
+        let Some(Page::Tools(page)) = self.pages.last_mut() else { return };
+        let band = match act {
+            Act::Up => {
+                page.top = page.top.saturating_sub(FIT);
+                return;
+            }
+            Act::Down => {
+                page.top += FIT;
+                return;
+            }
+            Act::Say(Text::Wifi) => Band::Wifi,
+            Act::Say(Text::Mesh) => Band::Mesh,
+            _ => return,
+        };
+        if page.band != band {
+            (page.band, page.devices, page.attacks, page.top) = (band, None, 0, 0);
+            self.run(Job::Listen(band), None, After::Stay, board);
         }
     }
 
@@ -1474,6 +1522,16 @@ impl Ui {
             (Some(Page::Actions(page)), Reply::Space { free, total }) => page.space = Some((free, total)),
             (Some(Page::Reading(_, shown, _)), Reply::Text(text)) => *shown = Some(text),
             (Some(Page::Secret(shown)), Reply::Text(text)) => (shown.text, shown.age) = (Some(text), 0),
+            (Some(Page::Tools(page)), Reply::Heard { devices, attacks, listening }) => {
+                // A reply that was in flight when the band was switched belongs to
+                // the other band; it is left for the next poll to replace.
+                let wrong_band = !devices.is_empty()
+                    && devices.iter().all(|d| d.mesh) != (page.band == Band::Mesh);
+                if !wrong_band {
+                    page.top = page.top.min(devices.len().saturating_sub(1) / FIT * FIT);
+                    (page.devices, page.attacks, page.listening) = (Some(devices), attacks, listening);
+                }
+            }
             (Some(Page::Remotes(page)), Reply::Remotes { rows, able, heard }) => {
                 page.top = page.top.min(rows.len().saturating_sub(1) / FIT * FIT);
                 (page.rows, page.able, page.heard) = (Some(rows), able, heard);

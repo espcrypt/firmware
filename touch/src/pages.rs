@@ -44,6 +44,8 @@ pub enum Page {
     Sure(Sure),
     Remotes(Remotes),
     Remote(Remote),
+    /// The listening tools: what is in the air around the board.
+    Tools(Tools),
     NewVault(NewVault),
     Card(CardPage),
     /// Something on the card, with the folder it is in.
@@ -127,6 +129,16 @@ pub struct Remotes {
     pub able: Vec<String>,
     /// There is a computer that tells about these.
     pub heard: bool,
+}
+
+/// The listening tools: the devices in the air, by their strength.
+pub struct Tools {
+    pub band: Band,
+    pub devices: Option<Vec<Device>>,
+    pub attacks: u32,
+    /// False when wireless is on and the radio cannot listen.
+    pub listening: bool,
+    pub top: usize,
 }
 
 /// A vault that a computer will make.
@@ -266,12 +278,13 @@ pub struct Actions {
 }
 
 /// The settings, and whether they are only there while the vault is open.
-const MENU: [(Text, bool); 10] = [
+const MENU: [(Text, bool); 11] = [
     (Text::Screen, false),
     (Text::LockAndPower, false),
     (Text::Wireless, true),
     (Text::Computers, true),
     (Text::Inside, true),
+    (Text::Tools, false),
     (Text::Time, true),
     (Text::ChangePassphrase, true),
     (Text::Language, false),
@@ -388,6 +401,7 @@ impl Page {
             Page::About(about) => about_page(v, about.as_ref()),
             Page::Sure(sure) => sure.view(v, ui),
             Page::Remotes(page) => page.view(v),
+            Page::Tools(page) => page.view(v),
             Page::Remote(remote) => remote_page(v, remote),
             Page::NewVault(new) => new.view(v),
             Page::Card(page) => page.view(v),
@@ -567,6 +581,50 @@ impl Remotes {
             });
         }
         v.tools(tools, scroll(self.top, all.len()));
+    }
+}
+
+/// A readable address: the last three bytes, which are of the maker, in the
+/// way people know them.
+fn mac_tail(mac: &[u8; 6]) -> String {
+    format!("{:02X}:{:02X}:{:02X}", mac[3], mac[4], mac[5])
+}
+
+impl Tools {
+    fn view(&self, v: &mut View) {
+        v.head(v.say(Text::Tools), None);
+        let wifi = self.band == Band::Wifi;
+        let tools = [
+            (Text::Wifi, if wifi { Look::Main } else { Look::Plain }),
+            (Text::Mesh, if wifi { Look::Plain } else { Look::Main }),
+        ];
+        let all = self.devices.as_deref().unwrap_or_default();
+        v.beside(TOOLS);
+        let mut y = HEAD;
+        if self.attacks > 0 {
+            let narrow = if v.wide() { TOOLS } else { 0 };
+            let at = rect(EDGE, y, v.w - 2 * EDGE - narrow, 30);
+            v.round(at, 9, BAD_SOFT);
+            let text = format!("{} ({})", v.say(Text::UnderAttack), self.attacks);
+            v.line(at.smaller(8), &SMALL, BAD_INK, &text);
+            y += 36;
+        }
+        v.list(y, all.iter().skip(self.top).take(FIT).count());
+        for (i, d) in all.iter().skip(self.top).take(FIT).enumerate() {
+            let icon = Some(if d.mesh { Icon::Chip } else if d.access { Icon::Wifi } else { Icon::Machine });
+            let title = mac_tail(&d.mac);
+            let detail = format!("{} {} · {}", v.say(Text::Channel), d.channel, d.packets);
+            let value = format!("{} dBm", d.rssi);
+            let strong = d.bar >= 50;
+            let row = Row { icon, dim: !strong, title: &title, detail: &detail, value: &value, lit: strong, danger: d.attacks > 0, ..Row::default() };
+            v.row(i, Act::Pick(i as u16), row);
+        }
+        if !self.listening {
+            nothing(v, Some(Icon::Wifi), Text::WirelessOffFirst);
+        } else if self.devices.is_none() || all.is_empty() {
+            nothing(v, Some(Icon::Wifi), if self.devices.is_none() { Text::Listening } else { Text::NoDevices });
+        }
+        v.tools(&tools, scroll(self.top, all.len()));
     }
 }
 

@@ -820,6 +820,29 @@ async fn networks() -> Reply {
     Reply::Networks(rows)
 }
 
+/// The devices the listening tools heard. When wireless is on it cannot
+/// listen; the page then says to turn it off first.
+fn heard() -> Reply {
+    use espcrypt_touch::board::Device;
+    let listening = !crate::wifi::active() && !crate::ble::active();
+    let (seen, attacks) = crate::sniff::rows();
+    let devices = seen
+        .into_iter()
+        .map(|d| Device {
+            mac: d.mac,
+            access: d.kind == crate::sniff::Kind::Access,
+            mesh: d.kind == crate::sniff::Kind::Mesh,
+            rssi: d.rssi,
+            // -90 dBm or weaker is empty, -30 or stronger is full.
+            bar: ((d.level as i32 + 90).clamp(0, 60) * 100 / 60) as u8,
+            channel: d.channel,
+            packets: d.packets,
+            attacks: d.attacks,
+        })
+        .collect();
+    Reply::Heard { devices, attacks, listening }
+}
+
 fn asked(there: bool) -> Reply {
     if there { Reply::Done } else { Reply::Failed(Problem::Other) }
 }
@@ -828,6 +851,19 @@ fn asked(there: bool) -> Reply {
 pub async fn do_job(shared: &'static Shared, job: Job) -> Reply {
     match job {
         Job::Networks => networks().await,
+        Job::Listen(band) => {
+            crate::sniff::begin(match band {
+                espcrypt_touch::board::Band::Wifi => crate::sniff::Band::Wifi,
+                espcrypt_touch::board::Band::Mesh => crate::sniff::Band::Mesh,
+            });
+            crate::wifi::SNIFF.signal(());
+            heard()
+        }
+        Job::Heard => heard(),
+        Job::Hush => {
+            crate::sniff::end();
+            Reply::Done
+        }
         Job::Look(sort) => desks::look(sort),
         Job::Wish { sort, computer, id, wish } => asked(desks::wish(sort, &computer, &id, wish)),
         Job::CloseVaults => {

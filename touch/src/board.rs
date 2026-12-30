@@ -259,6 +259,12 @@ pub enum Job {
     /// How much there is on the card.
     Space,
     Format,
+    /// Start or change the listening tools (see crate sniff).
+    Listen(Band),
+    /// The devices heard now.
+    Heard,
+    /// Stop listening.
+    Hush,
 }
 
 pub enum Reply {
@@ -284,6 +290,10 @@ pub enum Reply {
     Files { rows: Vec<File>, total: usize },
     /// In megabytes.
     Space { free: u32, total: u32 },
+    /// What the listening tools heard: the devices, how many attack frames in
+    /// all, and whether the radio is actually listening (it needs wireless
+    /// off).
+    Heard { devices: Vec<Device>, attacks: u32, listening: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -330,6 +340,31 @@ pub enum Sort {
     Vault,
     Machine,
     Server,
+}
+
+/// What the listening tools watch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Band {
+    /// Every Wi-Fi device in the air.
+    Wifi,
+    /// Only ESP-NOW and other mesh-style frames.
+    Mesh,
+}
+
+/// What a device looks like on the air, for the listening tools.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Device {
+    pub mac: [u8; 6],
+    /// True for an access point, false for something that talks to one.
+    pub access: bool,
+    pub mesh: bool,
+    /// How strong it came in last, in dBm.
+    pub rssi: i8,
+    /// Smoothed, from 0 (weak) to 100 (very close), for a bar.
+    pub bar: u8,
+    pub channel: u8,
+    pub packets: u32,
+    pub attacks: u32,
 }
 
 /// Something on a computer that uses this board.
