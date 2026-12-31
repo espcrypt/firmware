@@ -56,14 +56,15 @@ fn main() {
         "radio_off",
     ] {
         let color = parse_color(get(&values, &format!("led.actions.{action}.color")));
+        let second = values.get(&format!("led.actions.{action}.second")).map_or(color, |value| parse_color(value));
         let pattern = get(&values, &format!("led.actions.{action}.pattern"));
-        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "double_pulse", "breathe", "pulse", "fast_fade", "slow_fade", "solid"].contains(&pattern) {
+        if !["slow_blink", "fast_blink", "blink", "triple_pulse", "double_pulse", "breathe", "pulse", "fast_pulse", "fast_fade", "slow_fade", "solid"].contains(&pattern) {
             panic!("unsupported LED pattern for actions.{action}.pattern");
         }
         let constant = action.to_ascii_uppercase();
         output.push_str(&format!(
-            "pub const {constant}: ActionConfig = ActionConfig {{ color: [{}, {}, {}], pattern: Pattern::{} }};\n",
-            color[0], color[1], color[2], pattern_variant(pattern)
+            "pub const {constant}: ActionConfig = ActionConfig {{ color: {color:?}, second: {second:?}, pattern: Pattern::{} }};\n",
+            pattern_variant(pattern)
         ));
     }
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("led_config.rs");
@@ -119,6 +120,7 @@ fn pattern_variant(value: &str) -> &'static str {
         "double_pulse" => "DoublePulse",
         "breathe" => "Breathe",
         "pulse" => "Pulse",
+        "fast_pulse" => "FastPulse",
         "fast_fade" => "FastFade",
         "slow_fade" => "SlowFade",
         "solid" => "Solid",

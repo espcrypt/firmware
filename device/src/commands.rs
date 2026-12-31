@@ -3945,11 +3945,6 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         self.pw_size = 0;
     }
 
-    fn pw_wrap_aad(index: usize) -> [u8; 6] {
-        let index = (index as u16).to_be_bytes();
-        [b'P', b'W', b'E', b'1', index[0], index[1]]
-    }
-
     fn pw_read(&mut self, offset: Option<i64>, wrap: bool) -> (bool, Option<&'static str>, Value) {
         if !self.vault.is_unlocked() {
             return (false, Some("locked"), Value::Null);
@@ -3969,7 +3964,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         match crate::pwstore::read_chunk(store, &self.vault, &mut self.rng, offset / PW_CHUNK) {
             Ok(mut plain) => {
                 let data = if wrap {
-                    match self.vault.seal_session_payload(&mut self.rng, &Self::pw_wrap_aad(offset / PW_CHUNK), &plain) {
+                    match self.vault.seal_session_payload(&mut self.rng, &pw_wrap_aad(offset / PW_CHUNK), &plain) {
                         Ok(mut sealed) => {
                             let text = STANDARD.encode(&sealed);
                             sealed.fill(0);
@@ -4034,7 +4029,7 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
             return (false, Some("invalid chunk"), Value::Null);
         }
         if wrap {
-            match self.vault.open_session_payload(&Self::pw_wrap_aad(offset / PW_CHUNK), &decoded) {
+            match self.vault.open_session_payload(&pw_wrap_aad(offset / PW_CHUNK), &decoded) {
                 Ok(plain) => {
                     decoded.fill(0);
                     decoded = plain;
@@ -4300,6 +4295,12 @@ fn c_string(bytes: &[u8]) -> String {
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// What belongs to a piece of the passwords that leaves the board.
+fn pw_wrap_aad(index: usize) -> [u8; 6] {
+    let index = (index as u16).to_be_bytes();
+    [b'P', b'W', b'E', b'1', index[0], index[1]]
 }
 
 fn resident_key(slot: usize) -> esp_nvs::Key {

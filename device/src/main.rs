@@ -141,6 +141,7 @@ mod led_config {
         DoublePulse,
         Breathe,
         Pulse,
+        FastPulse,
         FastFade,
         SlowFade,
         Solid,
@@ -149,6 +150,8 @@ mod led_config {
     #[derive(Clone, Copy)]
     pub struct ActionConfig {
         pub color: [u8; 3],
+        /// Of every other breath.
+        pub second: [u8; 3],
         pub pattern: Pattern,
     }
 

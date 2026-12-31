@@ -892,7 +892,9 @@ impl Ui {
     }
 
     fn tell(&mut self, text: Text) {
-        self.message = Some((say(self.settings.language, text).into(), true, 4 * TICKS));
+        let text = say(self.settings.language, text);
+        // A long one takes longer to read.
+        self.message = Some((text.into(), true, if text.len() > 60 { 8 } else { 4 } * TICKS));
         self.changed = true;
     }
 
@@ -2358,6 +2360,9 @@ pub fn problem_text(problem: Problem) -> Text {
         Problem::Exists => Text::Exists,
         Problem::TooLarge => Text::TooLarge,
         Problem::BadFile => Text::BadFile,
+        Problem::NoBackup => Text::NoBackup,
+        Problem::HalfBackup => Text::HalfBackup,
+        Problem::NotAll => Text::NotAll,
         Problem::OtherKey => Text::OtherVault,
         Problem::NotPhoto => Text::NotPhoto,
         Problem::NoWifi => Text::NoWifi,

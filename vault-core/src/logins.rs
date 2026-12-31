@@ -136,6 +136,11 @@ impl<'a> Reader<'a> {
         Ok(byte)
     }
 
+    /// Gives its memory back until it is read again.
+    fn rest(&mut self) {
+        (self.piece, self.index) = (Piece::default(), usize::MAX);
+    }
+
     fn number(&mut self) -> Result<u64> {
         let mut number = 0;
         for shift in (0..=35).step_by(7) {
@@ -185,6 +190,40 @@ struct Writer {
 }
 
 impl Writer {
+    /// Begins with what stands before the packed texts, for texts that have
+    /// every byte so often.
+    fn start(to: &mut dyn Pieces, most: usize, next: u64, texts: u64, count: &[u32; 256]) -> Result<(Self, Packer)> {
+        let mut out = Writer { piece: Piece::default(), index: 0, size: to.size(), most };
+        for sign in MAGIC {
+            out.byte(to, *sign)?;
+        }
+        out.number(to, next)?;
+        out.number(to, texts)?;
+        let lengths = lengths(count);
+        if texts > 0 {
+            out.number(to, lengths.iter().filter(|length| **length > 0).count() as u64)?;
+            for (byte, length) in lengths.iter().enumerate().filter(|(_, length)| **length > 0) {
+                out.byte(to, byte as u8)?;
+                out.byte(to, *length)?;
+            }
+            let bits: u64 = count.iter().zip(lengths).map(|(count, length)| u64::from(*count) * u64::from(length)).sum();
+            out.number(to, bits.div_ceil(8))?;
+        }
+        Ok((out, Packer::new(lengths)))
+    }
+
+    /// Writes the last piece, and gives how large all of it is.
+    fn end(self, to: &mut dyn Pieces) -> Result<usize> {
+        let total = self.index * self.size + self.piece.len();
+        if !self.piece.is_empty() {
+            if total > self.most {
+                return Err("the password store is full");
+            }
+            to.write(self.index, self.piece)?;
+        }
+        Ok(total)
+    }
+
     fn byte(&mut self, to: &mut dyn Pieces, byte: u8) -> Result<()> {
         if self.piece.capacity() == 0 {
             // A piece that grows leaves copies. The rest is for its seal.
@@ -669,7 +708,6 @@ pub fn open(from: &mut dyn Pieces, id: u32) -> Result<Opened> {
 /// The numbers of the texts stay the same: a text that nothing uses any more
 /// becomes empty, and new ones come after the others.
 pub fn change(from: &mut dyn Pieces, change: Change, now: u64, most: usize) -> Result<usize> {
-    let size = from.size();
     let mut reader = Reader::new(from);
     let head = head(&mut reader)?;
     let mut logins = 0u64;
@@ -758,40 +796,24 @@ pub fn change(from: &mut dyn Pieces, change: Change, now: u64, most: usize) -> R
     for byte in new.iter().flat_map(|text| text.bytes().chain([0])) {
         count[usize::from(byte)] += 1;
     }
-    let lengths = lengths(&count);
-    let bits: u64 = count.iter().zip(lengths).map(|(count, length)| u64::from(*count) * u64::from(length)).sum();
-
-    let mut out = Writer { piece: Piece::default(), index: 0, size, most };
-    for sign in MAGIC {
-        out.byte(reader.from, *sign)?;
-    }
-    out.number(reader.from, next)?;
-    out.number(reader.from, u64::from(head.texts) + new.len() as u64)?;
-    if head.texts > 0 || !new.is_empty() {
-        out.number(reader.from, lengths.iter().filter(|length| **length > 0).count() as u64)?;
-        for (byte, length) in lengths.iter().enumerate().filter(|(_, length)| **length > 0) {
-            out.byte(reader.from, byte as u8)?;
-            out.byte(reader.from, *length)?;
-        }
-        out.number(reader.from, bits.div_ceil(8))?;
-        let mut packer = Packer::new(lengths);
-        if head.texts > 0 {
-            reader.at = head.packed;
-            let mut unpacker = Unpacker::new(&head.lengths)?;
-            let mut text = 0;
-            while text < head.texts {
-                let byte = unpacker.next(&mut reader)?;
-                if keeps(text, byte) {
-                    packer.add(&mut out, reader.from, byte)?;
-                }
-                text += u32::from(byte == 0);
+    let all = u64::from(head.texts) + new.len() as u64;
+    let (mut out, mut packer) = Writer::start(reader.from, most, next, all, &count)?;
+    if head.texts > 0 {
+        reader.at = head.packed;
+        let mut unpacker = Unpacker::new(&head.lengths)?;
+        let mut text = 0;
+        while text < head.texts {
+            let byte = unpacker.next(&mut reader)?;
+            if keeps(text, byte) {
+                packer.add(&mut out, reader.from, byte)?;
             }
+            text += u32::from(byte == 0);
         }
-        for byte in new.iter().flat_map(|text| text.bytes().chain([0])) {
-            packer.add(&mut out, reader.from, byte)?;
-        }
-        packer.end(&mut out, reader.from)?;
     }
+    for byte in new.iter().flat_map(|text| text.bytes().chain([0])) {
+        packer.add(&mut out, reader.from, byte)?;
+    }
+    packer.end(&mut out, reader.from)?;
     out.number(reader.from, logins)?;
     if head.end > 0 {
         reader.at = head.end;
@@ -807,12 +829,143 @@ pub fn change(from: &mut dyn Pieces, change: Change, now: u64, most: usize) -> R
     if let (true, Some(added)) = (ids.is_empty(), &changed) {
         out.login(reader.from, added)?;
     }
-    let total = out.index * size + out.piece.len();
-    if !out.piece.is_empty() {
-        if total > most {
-            return Err("the password store is full");
+    out.end(reader.from)
+}
+
+/// A number for every text: there is no room for the texts of two stores.
+fn prints(reader: &mut Reader, head: &Head) -> Result<Vec<u32>> {
+    const START: u32 = 0x811c_9dc5;
+    let mut prints = room(head.texts as usize)?;
+    let mut print = START;
+    bytes(reader, head, |_, byte| {
+        if byte == 0 {
+            prints.push(core::mem::replace(&mut print, START));
+        } else {
+            print = (print ^ u32::from(byte)).wrapping_mul(0x0100_0193);
         }
-        reader.from.write(out.index, out.piece)?;
+        Ok(true)
+    })?;
+    Ok(prints)
+}
+
+impl Login {
+    /// The same for two that only differ in their tag, or in when they changed.
+    fn print(&self, prints: &[u32]) -> u64 {
+        let text = |text: u32| 1 << 32 | u64::from(prints.get(text as usize).copied().unwrap_or(0));
+        let texts = self.texts.iter().enumerate().filter(|(part, _)| *part != Part::Folder as usize);
+        let texts = texts.map(|(_, index)| index.map_or(0, text));
+        let sites = [self.urls.len() as u64].into_iter().chain(self.urls.iter().map(|url| text(*url)));
+        let code = self.totp.iter().flat_map(|(secret, how, period)| [text(*secret), u64::from(*how), *period]);
+        let fields = self.fields.iter().flat_map(|(name, value)| [text(*name), text(*value)]);
+        texts.chain(sites).chain(code).chain(fields).fold(0xcbf2_9ce4_8422_2325, |print, part| {
+            (print ^ part).wrapping_mul(0x0100_0000_01b3).rotate_left(23)
+        })
     }
-    Ok(total)
+}
+
+/// Writes the logins of `other` after the ones that are there, and gives how
+/// large it is then. One that is there just like that does not come again; with
+/// another password it does, so nothing of either is lost. Nothing is written
+/// when all of them are there.
+pub fn join(from: &mut dyn Pieces, other: &mut dyn Pieces, most: usize) -> Result<Option<usize>> {
+    let mut reader = Reader::new(from);
+    let old = head(&mut reader)?;
+    let logins = many(&mut reader, &old)?;
+    let mut here: Vec<u64> = room(logins)?;
+    if logins > 0 {
+        let prints = prints(&mut reader, &old)?;
+        each(&mut reader, &old, |login| here.push(login.print(&prints)))?;
+        here.sort_unstable();
+    }
+    reader.rest();
+
+    let mut added = Reader::new(other);
+    let new = head(&mut added)?;
+    let count = many(&mut added, &new)?;
+    // Which logins come, and which texts they need.
+    let mut comes: Vec<bool> = room(count)?;
+    let mut needed: Vec<bool> = room(new.texts as usize)?;
+    needed.resize(new.texts as usize, false);
+    let mut whole = true;
+    if count > 0 {
+        let prints = prints(&mut added, &new)?;
+        each(&mut added, &new, |login| {
+            let come = here.binary_search(&login.print(&prints)).is_err();
+            comes.push(come);
+            for text in login.all().filter(|_| come) {
+                match needed.get_mut(text as usize) {
+                    Some(needed) => *needed = true,
+                    None => whole = false,
+                }
+            }
+        })?;
+    }
+    drop(here);
+    if !whole {
+        return Err(DAMAGED);
+    }
+    let coming = comes.iter().filter(|come| **come).count() as u64;
+    if coming == 0 {
+        return Ok(None);
+    }
+
+    let mut often = [0u32; 256];
+    bytes(&mut added, &new, |text, byte| {
+        often[usize::from(byte)] += u32::from(needed[text as usize]);
+        Ok(true)
+    })?;
+    added.rest();
+    bytes(&mut reader, &old, |_, byte| {
+        often[usize::from(byte)] += 1;
+        Ok(true)
+    })?;
+    let before = |text: u32| needed[..text as usize].iter().filter(|needed| **needed).count() as u32;
+    let texts = u64::from(old.texts) + u64::from(before(new.texts));
+    let (mut out, mut packer) = Writer::start(reader.from, most, old.next + coming, texts, &often)?;
+    if old.texts > 0 {
+        reader.at = old.packed;
+        let mut unpacker = Unpacker::new(&old.lengths)?;
+        let mut text = 0;
+        while text < old.texts {
+            let byte = unpacker.next(&mut reader)?;
+            packer.add(&mut out, reader.from, byte)?;
+            text += u32::from(byte == 0);
+        }
+    }
+    reader.rest();
+    bytes(&mut added, &new, |text, byte| {
+        if needed[text as usize] {
+            packer.add(&mut out, reader.from, byte)?;
+        }
+        Ok(true)
+    })?;
+    added.rest();
+    packer.end(&mut out, reader.from)?;
+    out.number(reader.from, logins as u64 + coming)?;
+    if logins > 0 {
+        reader.at = old.end;
+        for _ in 0..reader.number()? {
+            let login = reader.login()?;
+            out.login(reader.from, &login)?;
+        }
+    }
+    reader.rest();
+    added.at = new.end;
+    added.number()?;
+    let mut id = old.next;
+    for come in comes {
+        let mut login = added.login()?;
+        if !come {
+            continue;
+        }
+        id += 1;
+        login.id = id;
+        let fields = login.fields.iter_mut().flat_map(|(name, value)| [name, value]);
+        let code = login.totp.iter_mut().map(|totp| &mut totp.0);
+        for text in login.texts.iter_mut().flatten().chain(&mut login.urls).chain(code).chain(fields) {
+            *text = old.texts + before(*text);
+        }
+        out.login(reader.from, &login)?;
+    }
+    out.end(reader.from).map(Some)
 }

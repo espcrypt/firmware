@@ -98,14 +98,15 @@ kept never does. The memory card is not erased.
 | Yellow, fast blinking | Busy (unlocking, changing the passphrase, making a key) |
 | Purple, fast blinking | Backup or sync |
 | Light blue, fast blinking | Firmware update |
-| Blue, faint, fading fast | On a charger, reachable over Wi-Fi |
-| Blue, faint, fading slowly | On a charger, reachable over Bluetooth |
+| Blue and green in turn, faint, breathing | On a charger, reachable over Wi-Fi |
+| Blue and white in turn, faint, breathing | On a charger, reachable over Bluetooth |
 | Orange, faint, steady | On a charger, wireless is off |
 | White, blinking | Press BOOT to confirm (`espcrypt` and `espcrypt lite`) |
 | White, fast blinking | Now hold BOOT for two seconds, or five for a reset |
 | Red, three times | Wrong passphrase |
 
-RGB LEDs fade smoothly. Single-color LEDs use the same timing as on/off pulses.
+RGB LEDs fade smoothly. Single-color LEDs use the same timing as on/off pulses,
+and on a charger they fade fast on Wi-Fi and slowly on Bluetooth.
 Only the ESP32-S3 uses its LED. On the ESP32-C3 and ESP32-C6 it is always off.
 
 On a charger (no computer on the cable) one click on BOOT of an ESP32-S3 changes

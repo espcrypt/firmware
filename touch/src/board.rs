@@ -538,6 +538,12 @@ pub enum Problem {
     TooLarge,
     /// A file on the card is not whole, or was changed.
     BadFile,
+    /// It has the name of a backup, but nothing of one in it.
+    NoBackup,
+    /// The end of the backup is gone. What was still in it is on the board.
+    HalfBackup,
+    /// All of the backup is on the board but what only works on another one.
+    NotAll,
     /// It was encrypted with a key that is not in this vault.
     OtherKey,
     /// A photo of a sort that the board cannot read.

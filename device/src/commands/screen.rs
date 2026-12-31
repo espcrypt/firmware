@@ -857,6 +857,15 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
 
     /// Writes the passwords again with this change, next to what is there.
     fn change_logins(&mut self, change: Change<'_>) -> core::result::Result<(), &'static str> {
+        let now = usage::now().unwrap_or(0);
+        self.write_logins(|sides, most| logins::change(sides, change, now, most).map(Some))
+    }
+
+    /// `write` gives how large it is, or nothing when all of it can stay.
+    pub(super) fn write_logins(
+        &mut self,
+        write: impl FnOnce(&mut dyn logins::Pieces, usize) -> core::result::Result<Option<usize>, &'static str>,
+    ) -> core::result::Result<(), &'static str> {
         // What a computer is writing goes to the same place, and does not know
         // of this change: it has to begin again.
         self.pw_clear();
@@ -865,13 +874,14 @@ impl<T: esp_nvs::platform::Platform> DeviceCommands<T> {
         pwstore::begin(sides.store, target);
         let room = sides.store.room_bytes();
         let most = pwstore::max_bytes().min(room - room / 16);
-        let written = logins::change(&mut sides, change, usage::now().unwrap_or(0), most).and_then(|total| {
-            pwstore::commit(sides.store, target, total.div_ceil(pwstore::CHUNK), total)
+        let written = write(&mut sides, most).and_then(|total| match total {
+            Some(total) => pwstore::commit(sides.store, target, total.div_ceil(pwstore::CHUNK), total).map(drop),
+            None => Ok(()),
         });
         if written.is_err() && pwstore::parity(sides.store) != target {
             pwstore::begin(sides.store, target);
         }
-        written.map(drop)
+        written
     }
 
     fn logins_done(&mut self, change: Change<'_>) -> Reply {

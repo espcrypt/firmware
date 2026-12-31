@@ -200,6 +200,24 @@ fn fade(ms: u32, cycle: u32) -> u8 {
     (t * t * (3_000 - 2 * t) / 1_000_000 * 255 / 1_000) as u8
 }
 
+/// How long one breath of `FastPulse` takes.
+const BREATH_MS: u32 = 1_200;
+
+/// Quickly in and slowly out, like breathing. It never goes out.
+fn pulse(ms: u32, cycle: u32) -> u8 {
+    const FLOOR: u32 = 40;
+    let rise = cycle * 3 / 14;
+    let phase = ms % cycle;
+    let curve = if phase < rise {
+        let t = phase * 1_000 / rise;
+        t * t * (3_000 - 2 * t) / 1_000_000
+    } else {
+        let rest = (cycle - phase) * 1_000 / (cycle - rise);
+        rest * rest / 1_000
+    };
+    (FLOOR + (255 - FLOOR) * curve / 1_000) as u8
+}
+
 fn brightness(pattern: Pattern, ms: u32) -> u8 {
     match pattern {
         Pattern::SlowBlink => if ms % 1_200 < 180 { 255 } else { 0 },
@@ -218,20 +236,8 @@ fn brightness(pattern: Pattern, ms: u32) -> u8 {
             let triangle = if phase <= 600 { phase } else { 1_200 - phase };
             ((triangle * triangle * 255) / (600 * 600)) as u8
         }
-        Pattern::Pulse => {
-            const FLOOR: u32 = 40;
-            const RISE: u32 = 300;
-            const CYCLE: u32 = 1_400;
-            let phase = ms % CYCLE;
-            let curve = if phase < RISE {
-                let t = phase * 1_000 / RISE;
-                t * t * (3_000 - 2 * t) / 1_000_000
-            } else {
-                let rest = (CYCLE - phase) * 1_000 / (CYCLE - RISE);
-                rest * rest / 1_000
-            };
-            (FLOOR + (255 - FLOOR) * curve / 1_000) as u8
-        }
+        Pattern::Pulse => pulse(ms, 1_400),
+        Pattern::FastPulse => pulse(ms, BREATH_MS),
         Pattern::FastFade => fade(ms, 900),
         Pattern::SlowFade => fade(ms, 3_600),
         Pattern::Solid => 255,
@@ -259,8 +265,14 @@ async fn run_single<'d>(pin: impl esp_hal::gpio::OutputPin + 'd) {
         // long as it is bright.
         if slot >= CHARGER_SLOT && wink_ticks == 0 {
             let level = u64::from(LEVELS[slot].load(Ordering::Relaxed));
+            // One colour cannot tell them apart, so there the speed does.
+            let pattern = match slot - CHARGER_SLOT {
+                0 => Pattern::FastFade,
+                1 => Pattern::SlowFade,
+                _ => config.pattern,
+            };
             for _ in 0..2 {
-                let on = 10_000 * level * u64::from(brightness(config.pattern, ms)) / (255 * 255);
+                let on = 10_000 * level * u64::from(brightness(pattern, ms)) / (255 * 255);
                 if on > 0 {
                     led.set_low();
                     Timer::after_micros(on).await;
@@ -329,7 +341,8 @@ async fn run_rgb(pin: impl esp_hal::gpio::interconnect::PeripheralOutput<'static
         let pattern_level = brightness(config.pattern, ms);
         let level = LEVELS[slot].load(Ordering::Relaxed);
         let scale = (u16::from(level) * u16::from(pattern_level)) / 255;
-        let mut color = config.color.map(|c| ((u16::from(c) * scale) / 255) as u8);
+        let color = if ms / BREATH_MS % 2 == 0 { config.color } else { config.second };
+        let mut color = color.map(|c| ((u16::from(c) * scale) / 255) as u8);
         let requested = WINK_TICKS.load(Ordering::Relaxed);
         if requested > 0 {
             WINK_TICKS.store(0, Ordering::Relaxed);

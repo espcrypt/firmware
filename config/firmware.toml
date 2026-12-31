@@ -55,14 +55,17 @@ pattern = "fast_blink"
 color = "#ffffff"
 pattern = "blink"
 
-# On a charger, or another cable that only gives power.
+# On a charger, or another cable that only gives power. With a second colour
+# every other breath has that one.
 [led.actions.wireless]
 color = "#0030ff"
-pattern = "fast_fade"
+second = "#00ff00"
+pattern = "fast_pulse"
 
 [led.actions.bluetooth]
 color = "#0030ff"
-pattern = "slow_fade"
+second = "#ffffff"
+pattern = "fast_pulse"
 
 [led.actions.radio_off]
 color = "#ff6000"
